@@ -26,8 +26,8 @@ module DependencyTags
   SOURCES = %w[github git].freeze
   ONE_VERSION = /\A\d+(\.\d+)*(-[0-9A-Za-z.-]+)?\z/.freeze
 
-  # How a block or a dependency without content reads: `name:`, `name: ~`.
-  NO_CONTENT = ['', '~', 'null'].freeze
+  # The ways to write YAML's null, without quotes: `name:`, `name: ~`.
+  NULLS = ['', '~', 'null', 'Null', 'NULL'].freeze
 
   # A part of shard.yml that has another shape than a list of dependencies.
   class Unreadable < StandardError; end
@@ -64,14 +64,14 @@ module DependencyTags
   end
 
   # The dependencies in one block of shard.yml. Every value is read as text, so
-  # an unquoted `version: 0.10` stays 0.10. A block that is left out or empty
-  # has none; a block, or a field of a dependency, of another shape is refused.
+  # an unquoted `version: 0.10` stays 0.10. A block is a mapping, or it is left
+  # out or null; every other shape is refused, as is a field that is not one text.
   def dependencies(shard, block)
-    fields_of(shard.fetch(block, ''), block).map do |name, value|
+    fields_of(shard[block], block).map do |name, value|
       fields = fields_of(value, "#{name} in #{block}")
       source = SOURCES.find { |key| fields.key?(key) }
       texts = [source, 'version', 'commit'].map do |key|
-        raise Unreadable, "#{key} of #{name} in #{block} is not one text" unless [NilClass, String].include?(fields[key].class)
+        raise Unreadable, "#{key} of #{name} in #{block} is not one text" if fields.key?(key) && !fields[key].is_a?(String)
 
         fields[key]
       end
@@ -80,7 +80,7 @@ module DependencyTags
   end
 
   def fields_of(value, where)
-    return {} if NO_CONTENT.include?(value)
+    return {} if value.nil?
     raise Unreadable, "#{where} does not hold names with their values" unless value.is_a?(Hash)
 
     value
@@ -104,8 +104,8 @@ module DependencyTags
     shard
   end
 
-  # A text, a Hash or an Array. An alias (`*name`) is refused, as nothing here
-  # would look up what it stands for.
+  # A text, a Hash or an Array; nil for a null under a name. An alias (`*name`)
+  # is refused, as nothing here would look up what it stands for.
   def value_of(node)
     case node
     when Psych::Nodes::Scalar then node.value
@@ -115,12 +115,18 @@ module DependencyTags
         name = value_of(key)
         raise Unreadable, "shard.yml names #{name} twice in one place" if found.key?(name)
 
-        found[name] = value_of(value)
+        found[name] = null?(value) ? nil : value_of(value)
       end
     else raise Unreadable, "shard.yml holds the alias #{node.anchor}; write out what it stands for"
     end
   end
   private_class_method :value_of
+
+  # Quoted, the same letters are a text.
+  def null?(node)
+    node.is_a?(Psych::Nodes::Scalar) && node.plain && NULLS.include?(node.value)
+  end
+  private_class_method :null?
 end
 
 # Runs a program for a limited time.
@@ -129,25 +135,52 @@ module LimitedCommand
     alias_method :success?, :success
   end
 
+  # What a person, a closed terminal or a stopped job sends to end this script.
+  INTERRUPTIONS = %w[INT TERM HUP].freeze
+
   module_function
 
   # What *words* printed and whether it succeeded, or nil when it was still
-  # running after *seconds*. The program leads a process group, so that at the
-  # limit, or when this script is interrupted, all that it started ends with it.
+  # running after *seconds*. The program leads a process group, so that all that
+  # it started ends with it, at the limit and when this script is interrupted.
   def run(*words, seconds:, env: {}, chdir: Dir.pwd)
     Tempfile.create('output') do |output|
       Tempfile.create('error') do |error|
-        group = Process.spawn(env, *words, in: File::NULL, out: output.path, err: error.path, chdir: chdir, pgroup: true)
-        begin
+        done = nil
+        holding_interruptions do |interrupted|
+          group = Process.spawn(env, *words, in: File::NULL, out: output.path, err: error.path, chdir: chdir, pgroup: true)
           leader = Process.detach(group)
-          done = leader.join(seconds)
-          return done && Result.new(output.read, error.read, leader.value.success?)
-        ensure
-          end_group(group) unless done
+          limit = now + seconds
+          nil until leader.join(0.05) || interrupted.call || now > limit
+          if leader.alive?
+            end_group(group)
+          else
+            done = Result.new(output.read, error.read, leader.value.success?)
+          end
         end
+        return done
       end
     end
   end
+
+  # An interruption while the block runs is only noted, so that it cannot come
+  # between the start of a program and its end; the block can ask for it. It
+  # ends this script after the block.
+  def holding_interruptions
+    noted = nil
+    before = {}
+    INTERRUPTIONS.each { |name| before[name] = trap(name) { noted ||= name } }
+    yield -> { noted }
+  ensure
+    before.each { |name, handler| trap(name, handler) }
+    raise SignalException, "SIG#{noted}" if noted
+  end
+  private_class_method :holding_interruptions
+
+  def now
+    Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  end
+  private_class_method :now
 
   # Asks first, so that a program can remove its unfinished files. A signal can
   # miss a program that is just being started, so it is sent until none is left.

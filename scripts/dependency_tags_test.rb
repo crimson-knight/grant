@@ -44,8 +44,8 @@ class DependencyTagsTest < Minitest::Test
     @hub = File.join(@root, 'hub')
     FileUtils.mkdir_p([path('scripts'), path('installed'), @hub])
     FileUtils.cp(File.join(__dir__, 'dependency_tags.rb'), path('scripts'))
-    # Keeps the shard.yml of each app it is asked to install, by the name of its
-    # driver; refuses when a file `refuse` waits.
+    # Keeps the shard.yml of each app it is asked to install, numbered in the
+    # order of the installs; refuses when a file `refuse` waits.
     installer("echo \"shards $*\"\ncp shard.yml #{quoted('installed')}/$(ls #{quoted('installed')} | wc -l | tr -d ' ')\n[ ! -e #{quoted('refuse')} ] || { echo 'No version fits' >&2; exit 1; }\n")
   end
 
@@ -122,6 +122,8 @@ class DependencyTagsTest < Minitest::Test
     put('refuse', '')
     assert_equal [1, "driver 1.0.0: published as v1.0.0\nshards install --skip-postinstall --skip-executables\nNo version fits\n" \
                      "An app with this Grant and driver 1.0.0 does not install\n"], run_script
+    installer("kill -KILL $$\n")
+    assert_equal [1, "driver 1.0.0: published as v1.0.0\nAn app with this Grant and driver 1.0.0 does not install\n"], run_script
     FileUtils.rm(path('shards'))
     status, output = run_script
     assert_equal 1, status
@@ -139,47 +141,106 @@ class DependencyTagsTest < Minitest::Test
     assert_equal [1, "driver 1.2.3-beta_1: names the version 1.2.3-beta_1; name one exact version\n"], run_script
   end
 
-  # The runtime block and the development block, each in every shape.
-  def test_a_block_of_another_shape_stops_the_release_and_an_empty_one_does_not
+  # Every shape that YAML can give a value, and whether it is null, a mapping
+  # or anything else.
+  SHAPES = {
+    'nothing' => ['', :null],
+    'a tilde' => [' ~', :null],
+    'null' => [' null', :null],
+    'Null' => [' Null', :null],
+    'NULL' => [' NULL', :null],
+    'an empty mapping' => [' {}', :mapping],
+    'a mapping' => [' {github: someone/driver, version: 1.0.0}', :mapping],
+    'an empty text' => [' ""', :other],
+    'a quoted tilde' => [' "~"', :other],
+    'a quoted null' => [' "null"', :other],
+    'null in single quotes' => [" 'null'", :other],
+    'null as a block of text' => [" |-\n    null", :other],
+    'null marked as a text' => [' !!str null', :other],
+    'a word' => [' mysql', :other],
+    'a number' => [' 1.0', :other],
+    'an empty list' => [' []', :other],
+    'a list' => [' [null]', :other],
+    'an alias' => [' *one', :alias]
+  }.freeze
+  LINKED = [:stopped, 'shard.yml holds the alias one; write out what it stands for'].freeze
+
+  # The runtime block and the development block, as a whole, as one dependency
+  # and as each field of a dependency, in every shape.
+  def test_every_shape_of_a_block_a_dependency_and_a_field
+    cases = 0
+    %w[dependencies development_dependencies].product(SHAPES.values) do |block, (yaml, kind)|
+      start = "a: &one {}\n#{block}:"
+      other = "does not hold names with their values"
+      whole = { null: [], mapping: yaml == ' {}' ? [] : [:stopped, "github in #{block} #{other}"], other: [:stopped, "#{block} #{other}"], alias: LINKED }
+      assert_equal whole[kind], read("#{start}#{yaml}\n", block), start + yaml
+      one = { null: [[nil, nil, nil]], mapping: yaml == ' {}' ? [[nil, nil, nil]] : [['someone/driver', '1.0.0', nil]],
+              other: [:stopped, "driver in #{block} #{other}"], alias: LINKED }
+      assert_equal one[kind], read("#{start}\n  driver:#{yaml}\n", block), start + yaml
+      cases += 2
+      %w[github version commit].each_with_index do |field, place|
+        text = { ' ""' => '', ' "~"' => '~', ' mysql' => 'mysql', ' 1.0' => '1.0' }.fetch(yaml, 'null')
+        fields = %w[a/b 1.2.3 c].each_with_index.map { |value, index| index == place ? text : value }
+        lines = %w[github version commit].zip(['a/b', '1.2.3', 'c']).map { |name, value| "    #{name}:#{name == field ? yaml.gsub("\n", "\n  ") : " #{value}"}\n" }
+        wanted = kind == :other && !yaml.include?('[') ? [fields] : [:stopped, "#{field} of driver in #{block} is not one text"]
+        assert_equal kind == :alias ? LINKED : wanted, read("#{start}\n  driver:\n#{lines.join}", block), field + yaml
+        cases += 1
+      end
+    end
+    assert_equal 180, cases
+  end
+
+  # The address, version and commit of each dependency, or why it stopped.
+  def read(text, block)
+    DependencyTags.dependencies(DependencyTags.read_shard(text), block).map { |found| [found.address, found.version, found.commit] }
+  rescue DependencyTags::Unreadable => e
+    [:stopped, e.message]
+  end
+
+  def test_a_shard_that_cannot_be_read_stops_the_release_and_an_empty_block_does_not
     %w[dependencies development_dependencies].each do |block|
-      ['', "#{block}:\n", "#{block}: ~\n", "#{block}: null\n", "#{block}: {}\n"].each do |empty|
+      ['', "#{block}:\n"].each do |empty|
         shard(empty)
         assert_equal [0, ''], run_script, empty
       end
-      {
-        "#{block}: [mysql]\n" => "#{block} does not hold names with their values\n",
-        "#{block}: []\n" => "#{block} does not hold names with their values\n",
-        "#{block}: mysql\n" => "#{block} does not hold names with their values\n",
-        "#{block}:\n  driver: [1.0.0]\n" => "driver in #{block} does not hold names with their values\n",
-        "#{block}:\n  driver: 1.0.0\n" => "driver in #{block} does not hold names with their values\n",
-        "#{block}:\n  driver: {github: [a], version: 1.0.0}\n" => "github of driver in #{block} is not one text\n",
-        "#{block}:\n  driver: {github: a/b, version: [1.0.0]}\n" => "version of driver in #{block} is not one text\n",
-        "#{block}:\n  driver: {github: a/b, version: 1.0.0, commit: {a: b}}\n" => "commit of driver in #{block} is not one text\n",
-        "a: &one {}\n#{block}: *one\n" => "shard.yml holds the alias one; write out what it stands for\n",
-        "#{block}:\n  driver:\n#{block}:\n" => "shard.yml names #{block} twice in one place\n"
-      }.each do |broken, message|
-        shard(broken)
-        assert_equal [1, message], run_script, broken
-      end
+      shard("#{block}: \"null\"\n")
+      assert_equal [1, "#{block} does not hold names with their values\n"], run_script
+      shard("#{block}:\n  driver:\n#{block}:\n")
+      assert_equal [1, "shard.yml names #{block} twice in one place\n"], run_script
     end
-    ['', "- name: grant\n", 'grant'].each do |text|
+    ['', "- name: grant\n", 'grant', '~'].each do |text|
       put('shard.yml', text)
       assert_equal [1, "shard.yml does not hold names with their values\n"], run_script, text
     end
   end
 
-  # The repository takes the connection and never answers.
+  # Git connects and gets no answer, or it stops before it connects.
   def test_a_repository_that_does_not_answer_ends_at_the_limit
     server = TCPServer.new('127.0.0.1', 0)
     address = "git://127.0.0.1:#{server.addr[1]}/driver.git"
     shard('', "development_dependencies:\n  driver: {git: \"#{address}\", version: 1.0.0}\n")
-    assert_equal [1, "driver 1.0.0: the tags of #{address} did not come within 1 seconds\n"], run_script(limits: 'tags_within: 1')
-    client = server.accept
-    Timeout.timeout(20) { client.read } # Returns when Git, the other end, is gone.
+    late = [1, "driver 1.0.0: the tags of #{address} did not come within 1 seconds\n"]
+    assert_equal late, run_script(limits: 'tags_within: 1')
+    wait_for_the_end_of_a_connection(server, 20)
+
+    program('git', "echo $$ > #{quoted('running')}\nexec sleep 600\n")
+    assert_equal late, run_script(limits: 'tags_within: 1', programs: "#{@root}:#{ENV['PATH']}")
+    assert_ended 1
+    error = assert_raises(Timeout::Error) { wait_for_the_end_of_a_connection(server, 1) }
+    assert_equal 'no program connected and ended within 1 seconds', error.message
     assert_empty apps
   ensure
-    client&.close
     server&.close
+  end
+
+  # Reading returns when the other end is gone.
+  def wait_for_the_end_of_a_connection(server, seconds)
+    Timeout.timeout(seconds, Timeout::Error, "no program connected and ended within #{seconds} seconds") do
+      client = server.accept
+      client.read
+    ensure
+      client&.close
+    end
   end
 
   # The installer waits for a program of its own, and either ends when it is
@@ -191,10 +252,35 @@ class DependencyTagsTest < Minitest::Test
       installer("#{habit}sleep 600 &\necho $$ $! > #{quoted('running')}\nwait\nwait\n")
       assert_equal [1, "driver 1.0.0: published as v1.0.0\nAn app with this Grant and driver 1.0.0 did not install within 2 seconds\n"],
                    run_script(limits: 'install_within: 2')
-      programs = File.read(path('running')).split.map(&:to_i)
-      assert_equal 2, programs.size
-      assert_empty(programs.select { |program| running?(program) }, habit)
+      assert_ended 2
     end
+  end
+
+  # The signal comes before the script has the number of the installer it just
+  # started, while the installer runs, or a second time while the installer ends.
+  def test_an_interruption_ends_the_installer_with_its_children
+    repository('driver') { |git| git.call('tag', 'v1.0.0') }
+    shard('', "development_dependencies:\n  driver: {github: someone/driver, version: 1.0.0}\n")
+    waits = "sleep 600 &\necho $$ $! > #{quoted('running')}\n"
+    signals = %w[INT TERM HUP]
+    signals.zip(signals.rotate) do |signal, another|
+      stubborn = "trap '' TERM\n#{waits}trap 'kill -#{another} $PPID' TERM\nkill -#{signal} $PPID\nwhile :; do wait; done\n"
+      [["#{waits}wait\n", signal], ["#{waits}kill -#{signal} $PPID\nwait\n", nil], [stubborn, nil]].each do |habit, at_the_start|
+        installer(habit)
+        assert_equal ["ended by SIG#{signal}", "driver 1.0.0: published as v1.0.0\n"], run_script(limits: 'install_within: 600', at_the_start: at_the_start), habit
+        assert_ended 2
+      end
+    end
+  end
+
+  def test_an_interruption_between_two_programs_is_handled_as_before
+    handlers = LimitedCommand::INTERRUPTIONS.map { |name| [name, proc {}] }.to_h
+    before = handlers.map { |name, handler| [name, trap(name, handler)] }.to_h
+    assert LimitedCommand.run('true', seconds: 20).success?
+    assert_raises(Errno::ENOENT) { LimitedCommand.run(path('missing'), seconds: 20) }
+  ensure
+    after = before.map { |name, handler| [name, trap(name, handler)] }.to_h
+    assert_equal handlers, after
   end
 
   # Both use the real installer. Grant pins one commit of `base`, as it does for
@@ -240,8 +326,20 @@ class DependencyTagsTest < Minitest::Test
   end
 
   def installer(text)
-    put('shards', "#!/bin/sh\n#{text}")
-    File.chmod(0o755, path('shards'))
+    program('shards', text)
+  end
+
+  def program(name, text)
+    put(name, "#!/bin/sh\n#{text}")
+    File.chmod(0o755, path(name))
+  end
+
+  # The *count* programs that wrote their numbers down are gone.
+  def assert_ended(count)
+    programs = File.read(path('running')).split.map(&:to_i)
+    assert_equal count, programs.size
+    assert_empty(programs.select { |number| running?(number) })
+    FileUtils.rm(path('running'))
   end
 
   # What each app asked the stand-in installer for, in the order of the installs.
@@ -296,18 +394,38 @@ class DependencyTagsTest < Minitest::Test
     commits
   end
 
-  # The exit status, and what the script printed. Git reads @hub in place of
-  # GitHub, and the real installer keeps its copies in @root. *limits* starts the
-  # check with other time limits than the script's own.
-  def run_script(*words, shards: path('shards'), limits: nil)
+  # Sends the check a signal before it learns the number of the installer that it
+  # has just started.
+  INTERRUPTED_START = <<~RUBY
+    Process.singleton_class.prepend(Module.new do
+      def spawn(*words, **options)
+        number = super
+        return number unless words.include?('install')
+
+        sleep 0.01 until File.size?('%<running>s')
+        Process.kill(:%<signal>s, Process.pid)
+        sleep 0.1
+        number
+      end
+    end)
+  RUBY
+
+  # The exit status or the signal that ended the script, and what it printed. Git
+  # reads @hub in place of GitHub, and the real installer keeps its copies in
+  # @root. *limits* starts the check with other time limits than the script's own.
+  def run_script(*words, shards: path('shards'), limits: nil, at_the_start: nil, programs: ENV['PATH'])
     hub = { 'GIT_CONFIG_COUNT' => '1', 'GIT_CONFIG_KEY_0' => "url.file://#{@hub}/.insteadOf", 'GIT_CONFIG_VALUE_0' => 'https://github.com/' }
     start = [path('scripts/dependency_tags.rb'), *words]
-    start = ['-r', start.first, '-e', "DependencyTagsCheck.new(ARGV.first, #{limits}).run", File.realpath(@root)] if limits
-    # A script that keeps no limit of its own ends here, and has no exit status.
+    if limits
+      before = at_the_start ? format(INTERRUPTED_START, running: path('running'), signal: at_the_start) : ''
+      start = ['-r', start.first, '-e', "#{before}DependencyTagsCheck.new(ARGV.first, #{limits}).run", File.realpath(@root)]
+    end
+    # A script that keeps no limit of its own ends here.
     within = limits ? 15 : 120
-    Open3.popen2e({ 'SHARDS' => shards, 'SHARDS_CACHE_PATH' => path('cache') }.merge(hub), RbConfig.ruby, *start) do |_, output, script|
+    Open3.popen2e({ 'SHARDS' => shards, 'SHARDS_CACHE_PATH' => path('cache'), 'PATH' => programs }.merge(hub), RbConfig.ruby, *start) do |_, output, script|
       Process.kill(:KILL, script.pid) unless script.join(within)
-      [script.value.exitstatus, output.read]
+      ended = script.value
+      [ended.exitstatus || "ended by SIG#{Signal.signame(ended.termsig)}", output.read]
     end
   end
 end
