@@ -65,8 +65,9 @@ jobs:
           0977d549f71dae143b3d47dbff6d2cdcf0dc2ed7b2883b76116b45e2e1df142a  libsqlite3-dev.deb
           e0439770dd06a17a17d7d92fa20fc92a983ef7bb9f421dd87774a2bf8aa7c60a  sqlite3.deb
           SUMS
-          sudo apt-get update
-          sudo apt-get install -y --allow-downgrades ./libsqlite3-0.deb ./libsqlite3-dev.deb ./sqlite3.deb
+          # dpkg installs these files themselves. apt-get would download the same
+          # version again from Ubuntu's index as long as the index has it.
+          sudo dpkg --install ./libsqlite3-0.deb ./libsqlite3-dev.deb ./sqlite3.deb
           test "$(dpkg-query --show --showformat='${Version} ' libsqlite3-0 libsqlite3-dev sqlite3)" = "$SQLITE_BUILD $SQLITE_BUILD $SQLITE_BUILD "
 
       # The pages use crystal-alpha and Minecart, at reviewed tap commits. Their
