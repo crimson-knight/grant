@@ -284,6 +284,12 @@ describe Grant::Counters::DecimalColumn do
       price.assignment(sqlite, "price", BigDecimal.new("0.0051"), 1).last.should eq(["0.01"])
     end
 
+    it "binds hundreds at scale -2, which PostgreSQL allows" do
+      hundreds = Grant::Counters::DecimalColumn.new("price", -2_i16)
+      hundreds.assignment(sqlite, "price", 160, 1).last.should eq(["200"])
+      hundreds.assignment(sqlite, "price", 150, 1).last.should eq(["100", "200"])
+    end
+
     it "rounds at scale 30, the last one of SQLite's ROUND, and past it at the 15th digit" do
       without_a_scale = Grant::Counters::DecimalColumn.new("price", nil).assignment(sqlite, "price", 1, 1).first
       Grant::Counters::DecimalColumn.new("price", 30_i16).assignment(sqlite, "price", 1, 1).first.should contain("MIN(30, ")
