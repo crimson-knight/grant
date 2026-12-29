@@ -158,6 +158,29 @@ require "../../support/statement_recorder"
     accepts_nested_attributes_for nat_publisher : NatPublisher, update_only: true
     enable_nested_saves
   end
+
+  # Two parents, and a callback that may give the first one.
+  class NatJournal < Grant::Base
+    connection {{ adapter_literal }}
+    table nat_journals
+    column id : Int64, primary: true
+    column title : String?
+
+    belongs_to :nat_publisher, class_name: NatPublisher, foreign_key: nat_publisher_id : Int64?, optional: true
+    belongs_to :nat_printer, class_name: NatPublisher, foreign_key: nat_printer_id : Int64?, optional: true
+    accepts_nested_attributes_for nat_publisher : NatPublisher, update_only: true
+    accepts_nested_attributes_for nat_printer : NatPublisher, update_only: true
+    enable_nested_saves
+
+    before_update :take_house_publisher
+    property house_publisher_id : Int64?
+
+    def take_house_publisher : Nil
+      if id = house_publisher_id
+        self.nat_publisher_id = id
+      end
+    end
+  end
 {% end %}
 
 private def nat_publishers : Array({Int64?, String?})
@@ -215,6 +238,7 @@ describe "nested attributes" do
     NatLeaflet.migrator.drop_and_create
     NatPoster.migrator.drop_and_create
     NatEdition.migrator.drop_and_create
+    NatJournal.migrator.drop_and_create
   end
 
   before_each do
@@ -228,6 +252,7 @@ describe "nested attributes" do
     NatLeaflet.clear
     NatPoster.clear
     NatEdition.clear
+    NatJournal.clear
     NatAuthor.clear
     NatPublisher.clear
   end
@@ -662,6 +687,36 @@ describe "nested attributes" do
       leaflet.save.should be_true
       leaflet.errors.should be_empty
       nat_publishers.should eq([{publisher.id, "Zenith"}])
+    end
+
+    it "reports a missing parent until a callback of the save gives the foreign key" do
+      publisher = NatPublisher.create!(name: "Zenith")
+      journal = NatJournal.create!(title: "Monthly")
+      journal.nat_publisher_attributes = {name: "Acme"}
+      journal.save.should be_true
+      nat_errors(journal).should eq([{"nat_publisher", NAT_NOT_FOUND}])
+
+      journal.house_publisher_id = publisher.id
+      journal.save.should be_true
+
+      journal.errors.should be_empty
+      NatJournal.find!(journal.id).nat_publisher_id.should eq(publisher.id)
+    end
+
+    it "reports each of two missing parents until the record is reloaded" do
+      journal = NatJournal.create!(title: "Monthly")
+      journal.nat_publisher_attributes = {name: "Acme"}
+      journal.nat_printer_attributes = {name: "Acme"}
+      journal.save.should be_true
+      nat_errors(journal).should eq([{"nat_publisher", NAT_NOT_FOUND}, {"nat_printer", NAT_NOT_FOUND}])
+
+      journal.nat_printer_id = NatPublisher.create!(name: "Zenith").id
+      journal.save.should be_true
+      nat_errors(journal).should eq([{"nat_publisher", NAT_NOT_FOUND}])
+
+      journal.reload
+      journal.save.should be_true
+      journal.errors.should be_empty
     end
 
     it "reports a missing parent until the key of a destroyed parent is replaced" do

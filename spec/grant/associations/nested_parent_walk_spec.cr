@@ -449,13 +449,13 @@ module NestedParentWalk
     # `holds` says that every rule holds after the move.
     record Outcome, answer : Bool?, state : State, holds : Bool
 
-    # Below 4,000 for the 24 combinations.
+    # Below 8,000 for the 24 combinations.
     getter states : UInt16 = 0_u16
-    # Two for each of the 27 moves from a state at most: up to 216,000.
+    # Two for each of the 30 moves from a state at most: up to 480,000.
     getter cases : UInt32 = 0_u32
-    # A state rules out seven moves at most (four submissions, a new key and
-    # both reloads), for two models: up to 56,000.
-    getter skipped : UInt16 = 0_u16
+    # A state rules out seven moves at most (four submissions, the mark and
+    # both reloads), for two models: up to 112,000.
+    getter skipped : UInt32 = 0_u32
     getter failures : Array(String) = [] of String
 
     def initialize(@connection : DB::Connection)
@@ -713,7 +713,7 @@ describe Grant::NestedAttributes do
       walk = NestedParentWalk::Walk.run
 
       walk.failures.should be_empty
-      {walk.states, walk.cases, walk.skipped}.should eq({2870_u16, 107_348_u32, 12_748_u16})
+      {walk.states, walk.cases, walk.skipped}.should eq({6938_u16, 293_704_u32, 23_336_u32})
     end
   end
 end
