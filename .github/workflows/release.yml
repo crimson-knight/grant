@@ -1,7 +1,8 @@
 name: release
 # Guards a release tag. It publishes nothing: it fails loudly when the tag,
-# shard.yml, CHANGELOG.md and the declared minimum Crystal disagree, or when
-# any required spec, minimum-version or coverage job fails on the tag.
+# shard.yml, CHANGELOG.md and the declared minimum Crystal disagree, when an
+# app cannot install a dependency by the version in shard.yml, or when any
+# required spec, minimum-version or coverage job fails on the tag.
 # The checklist is in docs/RELEASING.md.
 on:
   push:
@@ -19,6 +20,9 @@ jobs:
     needs: [full-matrix]
     if: always()
     runs-on: ubuntu-24.04
+    # Two to three minutes are usual. A program that hangs in the check of the
+    # dependencies ends here.
+    timeout-minutes: 20
     steps:
       - name: Require success and an explicit full-matrix proof
         env:
@@ -31,9 +35,19 @@ jobs:
           fi
       - name: Download source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Check tag, shard.yml version and CHANGELOG.md
+      - name: Refresh apt package index
+        # install-crystal runs apt-get install without an update, and the
+        # runner image's index goes stale.
+        run: sudo apt-get update
+      - name: Install Crystal
+        # For its `shards`, which installs an app with this Grant and a driver.
+        uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1
+        with:
+          crystal: 1.21.0
+      - name: Check tag, shard.yml, CHANGELOG.md and the dependencies' releases
         # Tag must be "v" + shard.yml version; CHANGELOG.md must have that
-        # version's section with "Minimum Crystal: <shard.yml floor>".
+        # version's section with "Minimum Crystal: <shard.yml floor>"; an app
+        # must be able to install every dependency by its version.
         env:
           TAG: ${{ github.ref_name }}
         run: scripts/crystal-floor.sh release-check "$TAG"

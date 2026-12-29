@@ -32,6 +32,9 @@ Grant is a powerful ORM (Object-Relational Mapping) library for Crystal, origina
 
 ## Installation
 
+In an Amber app, first read the newest section of the [changelog](../../CHANGELOG.md): it names the Amber release that
+needs another Grant version.
+
 Create a project (`crystal-alpha init app my_app`, then `cd my_app`) and add Grant to its `shard.yml`:
 
 ```yaml
