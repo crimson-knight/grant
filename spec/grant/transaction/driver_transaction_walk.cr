@@ -28,7 +28,7 @@ module DriverTransactionWalk
     Forget        # raw.begin_transaction, which ends by hand or never
     Commit        # commit on the innermost of those
     Undo          # rollback on it
-    RefuseCommit  # the database refuses the next COMMIT or RELEASE
+    RefuseCommit  # the database refuses the next COMMIT or RELEASE that is not a save's
     RefuseEnds    # it refuses the next end, and the ROLLBACK after a COMMIT or RELEASE
     Save          # Model.create!
     Write         # raw.exec("INSERT ...")
@@ -364,6 +364,18 @@ module DriverTransactionWalk
       end
     end
 
+    # A save takes a savepoint of its own, which ends as it should: the refusal is
+    # for the next end that the app asks for.
+    def keeping_every_end(& : ->) : Nil
+      refusing = @refusing
+      @refusing = nil
+      begin
+        yield
+      ensure
+        @refusing = refusing
+      end
+    end
+
     def write(entry : Log::Entry) : Nil
       return unless refusing = @refusing
       word = entry.message.split(' ').first
@@ -452,7 +464,7 @@ module DriverTransactionWalk
           DATABASE.refusing = move
         elsif move.save?
           number = next_row
-          @list_of_records[number] = DriverTransactionNote.create!(body: number.to_s)
+          DATABASE.keeping_every_end { @list_of_records[number] = DriverTransactionNote.create!(body: number.to_s) }
         elsif move.write?
           DriverTransactionDatabase.write_raw(raw, next_row.to_s)
         elsif move.end?

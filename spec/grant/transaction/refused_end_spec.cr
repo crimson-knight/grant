@@ -9,7 +9,7 @@ private def innermost_handle : Grant::Transaction::Handle
 end
 
 # The savepoints that Grant takes for open, innermost last.
-private def should_list(*handles : Grant::Transaction::Handle) : Nil
+private def should_list(handles : Array(Grant::Transaction::Handle) = [] of Grant::Transaction::Handle) : Nil
   list = Grant::Transaction.current_state_for?(NoteDatabase.adapter).should_not(be_nil).manual_savepoints
   list.size.should eq(handles.size)
   handles.each_with_index { |handle, number| list[number].should be(handle) }
@@ -63,7 +63,7 @@ describe "an end that the database refuses" do
           inner = outer.begin_transaction
           handle = innermost_handle
           Note.create!(body: "inner")
-          should_list(handle)
+          should_list([handle])
           name = NoteDatabase.take_savepoint_away(raw, handle)
 
           should_refuse("RELEASE SAVEPOINT", name) { inner.commit }
@@ -138,7 +138,7 @@ describe "an end that the database refuses" do
 
           should_refuse("RELEASE SAVEPOINT", name) { inner.commit }
           inner.open?.should be_true
-          should_list(inner)
+          should_list([inner])
 
           should_refuse("ROLLBACK TO SAVEPOINT", name) { inner.rollback }
           should_have_ended(inner)
@@ -244,13 +244,13 @@ describe "a savepoint that is open when the one around it ends" do
         first = Note.connection.begin_transaction
         middle = Note.connection.begin_transaction
         inner = Note.connection.begin_transaction
-        should_list(first, middle, inner)
+        should_list([first, middle, inner])
 
         middle.{{ way_out.id }}
 
         should_have_ended(middle)
         should_have_ended(inner)
-        should_list(first)
+        should_list([first])
         outer.rollback
         should_have_ended(first)
         NoteDatabase.number_of_held_connections.should eq(0)
