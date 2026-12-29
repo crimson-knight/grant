@@ -48,6 +48,22 @@ require "../../spec_helper"
     column label : String?
   end
 
+  class WidePriceKey < Grant::Base
+    connection {{ adapter }}
+    table wide_price_keys
+
+    column code : Grant::Decimal128, primary: true, precision: 30, scale: 4, auto: false
+    column label : String?
+  end
+
+  class BigPriceKey < Grant::Base
+    connection {{ adapter }}
+    table big_price_keys
+
+    column code : BigDecimal, primary: true, precision: 12, scale: 2, auto: false
+    column label : String?
+  end
+
   # A column that holds more than its declaration says.
   class PluckedLimit < Grant::Base
     connection {{ adapter }}
@@ -202,6 +218,21 @@ describe "a decimal column read without its model on #{CURRENT_ADAPTER}" do
     end
   end
 
+  describe "the asynchronous calls" do
+    it "give what the calls they are named after give" do
+      LIST_OF_COLUMNS.each do |column|
+        rows = PluckedPrice.where(label: "b").order(:id)
+        shown(rows.async_pluck(column).wait).should eq(shown([amount(column, "100.50"), amount(column, "9.50"), nil]))
+        shown(rows.async_pick(column).wait).should eq(shown(amount(column, "100.50")))
+        shown(rows.async_min(column).wait).should eq(shown(amount(column, "9.50")))
+        shown(rows.async_max(column).wait).should eq(shown(amount(column, "100.50")))
+        shown(PluckedPrice.async_pick(column).wait).should eq(shown(amount(column, "19.99")))
+        shown(PluckedPrice.async_min(column).wait).should eq(shown(amount(column, "9.50")))
+        shown(PluckedPrice.async_max(column).wait).should eq(shown(amount(column, "100.50")))
+      end
+    end
+  end
+
   describe "the assembler's own pluck and pick" do
     it "give the values of the column" do
       LIST_OF_COLUMNS.each do |column|
@@ -336,6 +367,7 @@ describe "a decimal primary key on #{CURRENT_ADAPTER}" do
     shown(PluckedPriceKey.order(:code).ids).should eq(shown(keys))
     chunks = PluckedPriceKey.where(label: ["1.50", "2.25", "10.00"]).order(:code).in_chunks(of: 1_u32)
     shown(chunks.ids).should eq(shown(keys))
+    shown(PluckedPriceKey.order(:code).async_ids.wait).should eq(shown(keys))
   end
 
   it "takes find_each and in_batches over every row once" do
@@ -352,6 +384,36 @@ describe "a decimal primary key on #{CURRENT_ADAPTER}" do
       raise "more rows than the table has: #{seen}" if seen.size > 3
     end
     seen.should eq(["1.50", "2.25", "10.00"])
+  end
+end
+
+describe "a primary key of the other decimal types on #{CURRENT_ADAPTER}" do
+  before_each do
+    # SQLite keeps the wide one as text, and a BigDecimal as a number.
+    {WidePriceKey => {"TEXT", "DECIMAL(30, 4)"}, BigPriceKey => {"REAL", "DECIMAL(12, 2)"}}.each do |model, types|
+      model.adapter.open do |db|
+        db.exec("DROP TABLE IF EXISTS #{model.table_name}")
+        db.exec("CREATE TABLE #{model.table_name} (code #{model.adapter.sqlite? ? types[0] : types[1]} PRIMARY KEY, label VARCHAR(20))")
+      end
+    end
+    ["1.50", "2.25", "3.10"].each do |text|
+      WidePriceKey.create!(code: Grant::Decimal128.parse(text).rescale(4), label: text)
+      BigPriceKey.create!(code: BigDecimal.new(text), label: text)
+    end
+  end
+
+  after_all do
+    [WidePriceKey, BigPriceKey].each { |model| model.adapter.open(&.exec("DROP TABLE IF EXISTS #{model.table_name}")) }
+  end
+
+  it "is read by ids, whole and chunk by chunk" do
+    labels = ["1.50", "2.25", "3.10"]
+    wide = shown(labels.map { |text| amount("wide", text) })
+    shown(WidePriceKey.order(:code).ids).should eq(wide)
+    shown(WidePriceKey.where(label: labels).order(:code).in_chunks(of: 1_u32).ids).should eq(wide)
+    big = shown(labels.map { |text| amount("price", text) })
+    shown(BigPriceKey.order(:code).ids).should eq(big)
+    shown(BigPriceKey.where(label: labels).order(:code).in_chunks(of: 1_u32).ids).should eq(big)
   end
 end
 
@@ -376,9 +438,10 @@ describe "a decimal that its column cannot hold on #{CURRENT_ADAPTER}" do
     nil
   end
 
-  # Every place refuses the value with *reason*, and the same connection then
-  # answers the next statement. Gives the number of places.
+  # Every place refuses the value with *reason* and the way to read it, and the
+  # same connection then answers the next statement. Gives the number of places.
   refuses = ->(column : String, reason : String) do
+    message = "#{reason}. To get it as text, cast it: pluck(\"CAST(price AS TEXT)\"), on MySQL CHAR instead of TEXT"
     [
       -> { PluckedLimit.all.pluck(column); nil },
       -> { PluckedLimit.where(id: 1_i64).pick(column); nil },
@@ -388,9 +451,11 @@ describe "a decimal that its column cannot hold on #{CURRENT_ADAPTER}" do
       -> { PluckedLimit.group(column).sum(:id); nil },
       -> { PluckedLimit.all.assembler.pluck(column); nil },
       -> { PluckedLimit.all.assembler.pick(column); nil },
+      -> { PluckedLimit.async_pluck(column).wait; nil },
     ].count do |read|
       PluckedLimit.transaction do
-        expect_raises(Grant::DecimalReadError, reason) { read.call }
+        error = expect_raises(Grant::DecimalReadError, message) { read.call }
+        error.message.should eq(message)
         PluckedLimit.all.pluck(:label).should eq([["row"]])
       end
       true
@@ -410,33 +475,33 @@ describe "a decimal that its column cannot hold on #{CURRENT_ADAPTER}" do
   context "just past the boundary: 39 digits" do
     it "names the limit, and gives the text of a cast" do
       add.call("amount", "'#{"9" * 39}'")
-      refuses.call("amount", "Cannot read the decimal #{"9" * 39}#{".000" if CURRENT_ADAPTER == "mysql"}: a Grant::Decimal128 holds up to 38 digits. To get it as text, cast it").should eq(8)
+      refuses.call("amount", "Cannot read the decimal #{"9" * 39}#{".000" if CURRENT_ADAPTER == "mysql"}: a Grant::Decimal128 holds up to 38 digits").should eq(9)
       text = PluckedLimit.all.pluck("CAST(amount AS #{CURRENT_ADAPTER == "mysql" ? "CHAR" : "TEXT"})").first.first
       text.should eq("#{"9" * 39}#{".000" if CURRENT_ADAPTER == "mysql"}")
     end
 
     it "refuses a digit past the scale of the column" do
       add.call("amount", "'0.001'")
-      refuses.call("amount", "Cannot read the decimal 0.001: the column declares scale 2, and the number has more digits after the point").should eq(8)
+      refuses.call("amount", "Cannot read the decimal 0.001: the column declares scale 2, and the number has more digits after the point").should eq(9)
     end
   end
 
   if CURRENT_ADAPTER == "sqlite"
     it "refuses a floating-point number in a Decimal128 column" do
       add.call("small", "19.99")
-      refuses.call("small", "Cannot read the decimal 19.99: a Grant::Decimal128 column holds a floating-point number, and its exact digits are lost").should eq(8)
+      refuses.call("small", "Cannot read the decimal 19.99: a Grant::Decimal128 column holds a floating-point number, and its exact digits are lost").should eq(9)
     end
 
     it "refuses a text that is no number" do
       add.call("amount", "'seven'")
-      refuses.call("amount", "Cannot read the decimal seven: it is not a number").should eq(8)
+      refuses.call("amount", "Cannot read the decimal seven: it is not a number").should eq(9)
     end
   end
 
   if CURRENT_ADAPTER == "pg"
     it "refuses NaN" do
       add.call("amount", "'NaN'")
-      refuses.call("amount", "Cannot read the decimal NaN: it is not a number").should eq(8)
+      refuses.call("amount", "Cannot read the decimal NaN: it is not a number").should eq(9)
     end
   end
 end

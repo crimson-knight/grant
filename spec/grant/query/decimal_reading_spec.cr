@@ -90,12 +90,15 @@ describe Grant::Query::DecimalReading do
 
     context "just past the boundary: a digit more than the declaration holds" do
       it "refuses it, and says how to read it" do
-        message = "Cannot read the decimal 0.001: the column declares scale 2, and the number has more digits after the point. " \
-                  "To get it as text, cast it: pluck(\"CAST(price AS TEXT)\"), on MySQL CHAR instead of TEXT"
-        expect_raises(Grant::DecimalReadError, message) { Reading.value(Walk.server("0.001"), Walk::NARROW) }
-        expect_raises(Grant::DecimalReadError, "of scale 2 holds up to 36 digits before the point") { Reading.value(Walk.server("1" + "0" * 36), Walk::WIDE) }
+        advice = ". To get it as text, cast it: pluck(\"CAST(price AS TEXT)\"), on MySQL CHAR instead of TEXT"
+        expect_raises(Grant::DecimalReadError, "Cannot read the decimal 0.001: the column declares scale 2, and the number has more digits after the point#{advice}") do
+          Reading.value(Walk.server("0.001"), Walk::NARROW)
+        end
+        expect_raises(Grant::DecimalReadError, "Cannot read the decimal 1#{"0" * 36}: a Grant::Decimal128 of scale 2 holds up to 36 digits before the point#{advice}") do
+          Reading.value(Walk.server("1" + "0" * 36), Walk::WIDE)
+        end
         # An integer that SQLite holds in a column whose scale leaves it no room.
-        expect_raises(Grant::DecimalReadError, "of scale 38 holds up to 0 digits before the point") do
+        expect_raises(Grant::DecimalReadError, "Cannot read the decimal 1: a Grant::Decimal128 of scale 38 holds up to 0 digits before the point#{advice}") do
           Reading.value(1_i64, Reading::Declaration.new(:fixed, 38_u8, 38_u8))
         end
       end
