@@ -59,6 +59,7 @@ require "../../support/statement_recorder"
     table nat_publishers
     column id : Int64, primary: true
     column name : String?
+    has_many :nat_leaflets, class_name: NatLeaflet, foreign_key: :nat_publisher_id
     validates_presence_of :name
   end
 
@@ -677,6 +678,69 @@ describe "nested attributes" do
 
       leaflet.errors.should be_empty
       NatLeaflet.find!(leaflet.id).nat_publisher_id.should eq(publisher.id)
+    end
+
+    it "reports a missing parent until the key is replaced and the parent read again" do
+      publisher = NatPublisher.create!(name: "Zenith")
+      {% for read_again in ["reload_nat_publisher", "reload_association(:nat_publisher)", "reset_nat_publisher"] %}
+        leaflet = NatLeaflet.create!(title: "Small")
+        leaflet.nat_publisher_attributes = {name: "Acme"}
+        leaflet.{{read_again.id}}
+        leaflet.save.should be_true
+        nat_errors(leaflet).should eq([{"nat_publisher", NAT_NOT_FOUND}])
+
+        leaflet.nat_publisher_id = publisher.id
+        leaflet.{{read_again.id}}
+        leaflet.save.should be_true
+        leaflet.errors.should be_empty
+        NatLeaflet.find!(leaflet.id).nat_publisher_id.should eq(publisher.id)
+      {% end %}
+      nat_publishers.should eq([{publisher.id, "Zenith"}])
+    end
+
+    it "reports a missing parent until the key is replaced, also when the save destroys the new parent" do
+      leaflet = NatLeaflet.create!(title: "Small")
+      leaflet.nat_publisher_attributes = {name: "Acme"}
+      leaflet.nat_publisher_id = NatPublisher.create!(name: "Zenith").id
+      leaflet.reload_nat_publisher.not_nil!.mark_for_destruction
+
+      leaflet.save.should be_true
+
+      leaflet.errors.should be_empty
+      leaflet.nat_publisher_id.should be_nil
+      nat_publishers.should be_empty
+    end
+
+    it "reports a missing parent until a new publisher takes the record as its child" do
+      leaflet = NatLeaflet.create!(title: "Small")
+      leaflet.nat_publisher_attributes = {name: "Acme"}
+      leaflet.save.should be_true
+      nat_errors(leaflet).should eq([{"nat_publisher", NAT_NOT_FOUND}])
+
+      publisher = NatPublisher.new(name: "Zenith")
+      publisher.nat_leaflets << leaflet
+      leaflet.save.should be_true
+
+      leaflet.errors.should be_empty
+      NatLeaflet.find!(leaflet.id).nat_publisher_id.should eq(publisher.id)
+      nat_publishers.should eq([{publisher.id, "Zenith"}])
+    end
+
+    it "forgets a missing and a submitted parent when the record is locked" do
+      leaflet = NatLeaflet.create!(title: "Small")
+      leaflet.nat_publisher_attributes = {name: "Acme"}
+      leaflet.with_lock { nil }
+      leaflet.nat_publisher_nested_attributes.should be_nil
+      leaflet.save.should be_true
+      leaflet.errors.should be_empty
+
+      poster = NatPoster.create!(title: "Large", nat_publisher_id: NatPublisher.create!(name: "Acme").id)
+      poster.nat_publisher_attributes = {id: poster.nat_publisher_id, name: "Zenith"}
+      publisher = poster.nat_publisher
+      poster.with_lock { nil }
+      poster.nat_publisher = publisher
+      poster.save.should be_true
+      nat_publishers.should eq([{poster.nat_publisher_id, "Acme"}])
     end
 
     it "reports a missing parent also after the save has written the key of the parent it holds" do

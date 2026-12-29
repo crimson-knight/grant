@@ -63,6 +63,14 @@ module Grant::Autosave
     @_marked_for_destruction = false
     @_autosave_staged = nil
     self.destroyed_by_association = nil
+    _forget_nested_parents
+  end
+
+  # Forgets what nested attributes gave to a `belongs_to` association. Each
+  # `accepts_nested_attributes_for` such an association adds its own.
+  #
+  # :nodoc:
+  def _forget_nested_parents : Nil
   end
 
   # True when saving this record through an association would write something:

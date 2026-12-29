@@ -194,7 +194,6 @@ module Grant::NestedAttributes
     end
 
     {% if assoc_type == :belongs_to %}
-      {% foreign_key_columns = relationship[:foreign_key].id.stringify.split(",") %}
       {% setter = @type.methods.find { |candidate| candidate.name.stringify == "#{assoc_name.id}=" } %}
 
       # Why the submitted attributes of a missing parent changed nothing. Each
@@ -206,7 +205,18 @@ module Grant::NestedAttributes
       # The foreign key at the submission that found no parent.
       @[JSON::Field(ignore: true)]
       @[YAML::Field(ignore: true)]
-      @_{{assoc_name.id}}_nested_parent_key : Array(Grant::Columns::Type)?
+      @_{{assoc_name.id}}_nested_parent_key : Grant::Columns::Type = nil
+
+      # The foreign key that this record's own save left since: the key of a
+      # parent it stored, or none after it destroyed one.
+      @[JSON::Field(ignore: true)]
+      @[YAML::Field(ignore: true)]
+      @_{{assoc_name.id}}_nested_parent_saved_key : Grant::Columns::Type = nil
+
+      # The parent in memory at the submission that found no parent to change.
+      @[JSON::Field(ignore: true)]
+      @[YAML::Field(ignore: true)]
+      @_{{assoc_name.id}}_nested_parent_beside : {{target_class.id}}?
 
       # The parent that took submitted attributes last. It is saved also when
       # the association was declared with `autosave: false`.
@@ -240,22 +250,39 @@ module Grant::NestedAttributes
         previous_def
       end
 
-      # Forgets the submitted attributes and the parent that took them. Without
-      # attributes there is no missing parent to report.
+      # Forgets the submitted attributes, the parent that took them and the
+      # error of a parent they did not find.
       #
       # :nodoc:
-      def _autosave_reset_for_reload : Nil
-        {% if @type.methods.any? { |candidate| candidate.name == "_autosave_reset_for_reload" } %}
+      def _forget_nested_parents : Nil
+        {% if @type.methods.any? { |candidate| candidate.name == "_forget_nested_parents" } %}
           previous_def
         {% else %}
           super
         {% end %}
         @_nested_attributes_data.try(&.delete({{ assoc_name.stringify }}))
         @_{{assoc_name.id}}_nested_parent = nil
+        @_{{assoc_name.id}}_nested_parent_error = nil
+        @_{{assoc_name.id}}_nested_parent_beside = nil
       end
 
-      private def _{{assoc_name.id}}_nested_foreign_key : Array(Grant::Columns::Type)
-        [{% for column in foreign_key_columns %}read_attribute({{column}}), {% end %}] of Grant::Columns::Type
+      # Only `previous_def` writes the foreign key for this record's own save.
+      # What is new before it came from the caller.
+      private def _autosave_before_save_{{assoc_name.id}} : Nil
+        _forget_nested_{{assoc_name.id}}_error_if_replaced
+        previous_def
+        @_{{assoc_name.id}}_nested_parent_saved_key = read_attribute({{ relationship[:foreign_key].id.stringify }})
+      end
+
+      # Ends the error of a missing parent once the caller replaced the parent:
+      # by another foreign key, or by a new parent, which has no key yet.
+      private def _forget_nested_{{assoc_name.id}}_error_if_replaced : Nil
+        return unless @_{{assoc_name.id}}_nested_parent_error
+        foreign_key = read_attribute({{ relationship[:foreign_key].id.stringify }})
+        same_key = foreign_key == @_{{assoc_name.id}}_nested_parent_key || foreign_key == @_{{assoc_name.id}}_nested_parent_saved_key
+        held = _autosave_record_{{assoc_name.id}}
+        new_parent = !held.nil? && held.new_record? && !held.same?(@_{{assoc_name.id}}_nested_parent_beside)
+        @_{{assoc_name.id}}_nested_parent_error = nil if new_parent || !same_key
       end
 
       private def assign_nested_{{assoc_name.id}}_parent(attrs : Hash(String, Grant::Columns::Type)?) : Nil
@@ -273,7 +300,7 @@ module Grant::NestedAttributes
           # A parent that an earlier save destroyed is gone. The foreign key
           # may name another one by now.
           reset_association({{ assoc_name.stringify }})
-          current = _{{assoc_name.id}}_nested_foreign_key.any?(&.nil?) ? nil : self.{{assoc_name.id}}
+          current = read_attribute({{ relationship[:foreign_key].id.stringify }}).nil? ? nil : self.{{assoc_name.id}}
         end
         if current && (update_only || (id && current.primary_key_value.to_s == id.to_s))
           self.{{assoc_name.id}} = current
@@ -295,7 +322,10 @@ module Grant::NestedAttributes
           @_{{assoc_name.id}}_nested_parent = parent
         elsif update_only || attrs.has_key?("id")
           @_{{assoc_name.id}}_nested_parent_error = destroy_requested ? "Nested record is not associated with this record" : "Associated record not found for update_only nested attributes"
-          @_{{assoc_name.id}}_nested_parent_key = _{{assoc_name.id}}_nested_foreign_key
+          foreign_key = read_attribute({{ relationship[:foreign_key].id.stringify }})
+          @_{{assoc_name.id}}_nested_parent_key = foreign_key
+          @_{{assoc_name.id}}_nested_parent_saved_key = foreign_key
+          @_{{assoc_name.id}}_nested_parent_beside = current
         end
       end
     {% elsif assoc_type == :has_many || assoc_type == :has_one %}
@@ -391,24 +421,11 @@ module Grant::NestedAttributes
     # The association's autosave has stored, updated or destroyed the parent
     # before this record was written. Only an error is left to report.
     private def save_nested_{{assoc_name.id}} : Bool
+      # A callback of this save may have replaced the parent, too.
+      _forget_nested_{{assoc_name.id}}_error_if_replaced
       return true unless message = @_{{assoc_name.id}}_nested_parent_error
-      if _{{assoc_name.id}}_nested_foreign_key_replaced?
-        @_{{assoc_name.id}}_nested_parent_error = nil
-        return true
-      end
       self.errors << Grant::Error.new("{{ assoc_name.id }}", message)
       false
-    end
-
-    # True when the foreign key got a new value after the submission that found
-    # no parent. What this record's own save writes is no new value: the key of
-    # the parent it holds, or none once that parent is destroyed.
-    private def _{{assoc_name.id}}_nested_foreign_key_replaced? : Bool
-      return false if _{{assoc_name.id}}_nested_foreign_key == @_{{assoc_name.id}}_nested_parent_key
-      foreign_key = read_attribute({{ relationship[:foreign_key].id.stringify }})
-      return true unless held = _autosave_record_{{assoc_name.id}}
-      return !foreign_key.nil? if held.destroyed?
-      held.read_attribute({{ relationship[:primary_key].id.stringify }}).to_s != foreign_key.to_s
     end
     {% else %}
     # Resolve IDs through this owner's association so another parent's
