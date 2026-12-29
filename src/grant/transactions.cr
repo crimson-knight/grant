@@ -927,7 +927,7 @@ module Grant::Transactions
       end
       raise ArgumentError.new("Cannot add the BigDecimal #{by} to #{attribute_name}, which holds no decimal") if by.is_a?(BigDecimal)
     {% end %}
-    write_attribute(attribute_name, ((current.nil? ? 0 : current) + by).as(Grant::Columns::Type))
+    write_attribute(attribute_name, (current.nil? ? 0 : current) + by)
   end
 
   # Increments a numeric *field* by *by* (default `1`) and persists only that
