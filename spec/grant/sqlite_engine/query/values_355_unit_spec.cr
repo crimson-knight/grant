@@ -129,8 +129,8 @@ describe Grant::SQLiteEngine::Query::Json::Document do
           document.lookup(0, Q::Json::Bytes0.new(nesting.path(1000_u16).lchop('$').to_slice)).should eq(Q::Json::LOOKUP_TOODEEP)
           document.lookup(0, Q::Json::Bytes0.new(nesting.path(1_u16).lchop('$').to_slice), depth: 999_u16).should eq(Q::Json::LOOKUP_TOODEEP)
         end
-        document = deep_document(JsonNesting::Objects, 1_u16)
-        document.lookup(0, Q::Json::Bytes0.new(".a[x]".to_slice)).should eq(Q::Json::LOOKUP_PATHERROR)
+        document = deep_document(JsonNesting::Arrays, 1_u16)
+        document.lookup(0, Q::Json::Bytes0.new("[x]".to_slice)).should eq(Q::Json::LOOKUP_PATHERROR)
       end
     end
   end
