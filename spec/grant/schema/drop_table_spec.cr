@@ -56,22 +56,33 @@ private def check_comments(db : DB::Connection) : Nil
   db.scalar("PRAGMA foreign_keys").should eq 1_i64
 end
 
+private def expect_drop_refusal(action : String = "CASCADE", parent : String = %("main"."posts"), child : String = %("comments"), &) : Nil
+  error = expect_raises(Grant::Schema::ReferencedTableError, "Cannot drop") { yield }
+  error.message.should eq %(Cannot drop #{parent} with SQLite foreign keys on. Referencing rows in #{child} (ON DELETE #{action}). Run PRAGMA foreign_keys = OFF before the change and PRAGMA foreign_keys = ON afterward, or pass allow_foreign_key_actions: true to drop_table.)
+end
+
 private def check_refusal(action : String) : Array(String)
   with_drop_database do |adapter, db, _|
     seed_posts(db, action)
     check_comments(db)
     context = Grant::Schema::MigrationContext.for(adapter, DropPostsOutsideTransaction, verbose: false)
+    Grant::Schema::SchemaMigration.new(adapter).create_table
+    M03Fixture.versions(adapter).should be_empty
+    catalog = "SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name"
+    before = db.query_all(catalog, as: {String, String})
     list_of_drops = [] of String
     handler = ->(event : Grant::Events::SQL) { list_of_drops << event.sql if event.sql.starts_with?("DROP TABLE"); nil }
     Grant::Notifications.subscribed(Grant::Events::SQL, handler) do
-      error = expect_raises(Grant::Schema::ReferencedTableError) { context.migrate }
-      error.message.should eq %(Cannot drop "main"."posts" with SQLite foreign keys on. Referencing rows in "comments" (ON DELETE #{action}). Run PRAGMA foreign_keys = OFF before the change and PRAGMA foreign_keys = ON afterward, or pass allow_foreign_key_actions: true to drop_table.)
+      expect_drop_refusal(action) { context.migrate }
     end
 
+    db.exec "BEGIN"
+    db.query_all(catalog, as: {String, String}).should eq before
     db.query_all("SELECT id, title FROM posts", as: {Int64, String}).should eq [{7_i64, "original"}]
     check_comments(db)
     M03Fixture.versions(adapter).should be_empty
     db.scalar("PRAGMA integrity_check").should eq "ok"
+    db.exec "ROLLBACK"
     list_of_drops
   end
 end
@@ -87,7 +98,54 @@ describe Grant::Schema::SchemaStatements do
     end
   end
 
+  if CURRENT_ADAPTER == "pg" || CURRENT_ADAPTER == "mysql"
+    it "sends the original drop and reports the server refusal on #{CURRENT_ADAPTER}" do
+      M03Fixture.with_second_adapter do |adapter|
+        statements = Grant::Schema::AdapterStatements.new(adapter)
+        statements.execute "CREATE TABLE posts(id INTEGER PRIMARY KEY)"
+        statements.execute "CREATE TABLE comments(post_id INTEGER, CONSTRAINT fk_comments FOREIGN KEY(post_id) REFERENCES posts(id) ON DELETE CASCADE)"
+        statements.execute "INSERT INTO posts VALUES (7)"
+        statements.execute "INSERT INTO comments VALUES (7)"
+        sql = CURRENT_ADAPTER == "pg" ? %(DROP TABLE "posts") : "DROP TABLE `posts`"
+        message = CURRENT_ADAPTER == "pg" ? "cannot drop table posts" : "Cannot drop table 'posts'"
+        native = expect_raises(Grant::StatementInvalid, message) { statements.execute(sql) }
+        error = expect_raises(Grant::StatementInvalid, message) { statements.drop_table(:posts) }
+        error.class.should eq native.class
+        error.message.should eq native.message
+        error.sql.should eq sql
+        adapter.with_connection do |db|
+          db.scalar("SELECT post_id FROM comments").should eq 7
+          db.scalar("SELECT id FROM posts").should eq 7
+        end
+      end
+    end
+  end
+
   if CURRENT_ADAPTER == "sqlite"
+    it "reads table_info from the named database even when main shadows it" do
+      with_drop_database do |_, db, _|
+        db.exec "ATTACH DATABASE ':memory:' AS attached"
+        db.exec "CREATE TABLE t(wrong TEXT)"
+        db.exec "CREATE TABLE attached.t(code INTEGER PRIMARY KEY)"
+        columns = db.query_all("PRAGMA attached.table_info(t)", as: {Int64, String, String, Int64, String?, Int64})
+        columns.should eq [{0_i64, "code", "INTEGER", 0_i64, nil, 1_i64}]
+        db.exec "DROP TABLE attached.t"
+        db.query_all("PRAGMA attached.table_info(t)", as: {Int64, String, String, Int64, String?, Int64}).should be_empty
+      end
+    end
+
+    it "reads foreign_key_list from the named database even when main shadows it" do
+      with_drop_database do |_, db, _|
+        db.exec "ATTACH DATABASE ':memory:' AS attached"
+        db.exec "CREATE TABLE t(wrong TEXT)"
+        db.exec "CREATE TABLE attached.posts(code INTEGER PRIMARY KEY)"
+        db.exec "CREATE TABLE attached.t(link INTEGER REFERENCES posts(code) ON DELETE SET NULL)"
+        keys = db.query_all("PRAGMA attached.foreign_key_list(t)", as: {Int64, Int64, String, String, String, String, String, String})
+        keys.should eq [{0_i64, 0_i64, "posts", "link", "code", "NO ACTION", "SET NULL", "NONE"}]
+        db.query_all("PRAGMA main.foreign_key_list(t)", as: {Int64, Int64, String, String, String, String, String, String}).should be_empty
+      end
+    end
+
     describe "#drop_table" do
       it "records a dry run without a live catalog" do
         recorder = Grant::Schema::RecordingStatements.new(Grant::Schema::Dialect::Sqlite)
@@ -102,7 +160,8 @@ describe Grant::Schema::SchemaStatements do
             db.exec "DELETE FROM comments"
             statements.drop_table(:posts)
             statements.drop_table(:posts, if_exists: true)
-            expect_raises(Grant::StatementInvalid, /no such table/) { statements.drop_table(:posts) }
+            error = expect_raises(Grant::StatementInvalid, "no such table: posts") { statements.drop_table(:posts) }
+            error.message.should eq "no such table: posts"
             db.scalar("SELECT count(*) FROM comments").should eq 0_i64
           end
         end
@@ -145,7 +204,7 @@ describe Grant::Schema::SchemaStatements do
             db.exec "INSERT INTO likes VALUES (7, 7)"
             db.exec "CREATE TABLE drafts(id INTEGER REFERENCES posts)"
             db.exec "INSERT INTO drafts VALUES (NULL)"
-            error = expect_raises(Grant::Schema::ReferencedTableError) { statements.drop_table("POSTS", cascade: true) }
+            error = expect_raises(Grant::Schema::ReferencedTableError, "Cannot drop") { statements.drop_table("POSTS", cascade: true) }
             error.message.should eq %(Cannot drop "main"."posts" with SQLite foreign keys on. Referencing rows in "comments" (ON DELETE CASCADE), "likes" (ON DELETE SET DEFAULT), "likes" (ON DELETE SET NULL). Run PRAGMA foreign_keys = OFF before the change and PRAGMA foreign_keys = ON afterward, or pass allow_foreign_key_actions: true to drop_table.)
             db.query_one("SELECT * FROM likes", as: {Int64, Int64}).should eq({7_i64, 7_i64})
             check_comments(db)
@@ -159,7 +218,7 @@ describe Grant::Schema::SchemaStatements do
             db.exec "INSERT INTO posts(id) VALUES (7)"
             db.exec "CREATE TABLE comments(id INTEGER REFERENCES posts ON DELETE CASCADE)"
             db.exec "INSERT INTO comments VALUES (7)"
-            expect_raises(Grant::Schema::ReferencedTableError, /ON DELETE CASCADE/) { context.rollback }
+            expect_drop_refusal { context.rollback }
             M03Fixture.versions(adapter).should eq [20261222000503_i64]
             db.scalar("SELECT id FROM comments").should eq 7_i64
             db.scalar("SELECT id FROM posts").should eq 7_i64
@@ -175,11 +234,11 @@ describe Grant::Schema::SchemaStatements do
             db.exec %(CREATE TABLE "Other DB"."child.one"("post""id" INTEGER REFERENCES "p""OSTS" ON DELETE CASCADE))
             db.exec %(INSERT INTO "Other DB"."P""osts" VALUES (7))
             db.exec %(INSERT INTO "Other DB"."child.one" VALUES (7))
-            error = expect_raises(Grant::Schema::ReferencedTableError) { statements.drop_table(%(OTHER db.p"OSTS)) }
-            error.message.to_s.should contain %("Other DB"."P""osts")
-            error.message.to_s.should contain %("child.one" (ON DELETE CASCADE))
+            parent = %("Other DB"."P""osts")
+            child = %("child.one")
+            expect_drop_refusal("CASCADE", parent, child) { statements.drop_table(%(OTHER db.p"OSTS)) }
             statements.drop_table(%(p"osts))
-            expect_raises(Grant::Schema::ReferencedTableError, /CASCADE/) { statements.drop_table(%(p"osts)) }
+            expect_drop_refusal("CASCADE", parent, child) { statements.drop_table(%(p"osts)) }
             db.scalar(%(SELECT * FROM "Other DB"."child.one")).should eq 7_i64
           end
         end
@@ -190,7 +249,7 @@ describe Grant::Schema::SchemaStatements do
             db.exec "CREATE TEMP TABLE posts(id INTEGER)"
             statements.drop_table(:posts)
             db.exec "CREATE TABLE spare(id INTEGER)"
-            expect_raises(Grant::Schema::ReferencedTableError, /CASCADE/) { statements.drop_table(:spare, :posts) }
+            expect_drop_refusal { statements.drop_table(:spare, :posts) }
             db.scalar("SELECT count(*) FROM spare").should eq 0_i64
             check_comments(db)
             statements.drop_table(:comments, :posts)
@@ -204,7 +263,7 @@ describe Grant::Schema::SchemaStatements do
             db.exec "INSERT INTO posts VALUES ('Key', 7)"
             db.exec "CREATE TABLE comments(x TEXT, y TEXT, FOREIGN KEY(x,y) REFERENCES posts ON DELETE RESTRICT)"
             db.exec "INSERT INTO comments VALUES ('07', NULL), ('07', 'KEY')"
-            expect_raises(Grant::Schema::ReferencedTableError, /ON DELETE RESTRICT/) { statements.drop_table(:posts) }
+            expect_drop_refusal("RESTRICT") { statements.drop_table(:posts) }
             db.exec "DELETE FROM comments WHERE y IS NOT NULL"
             statements.drop_table(:posts)
             db.query_one("SELECT * FROM comments", as: {String, String?}).should eq({"07", nil})
@@ -235,7 +294,7 @@ describe Grant::Schema::SchemaStatements do
           db.exec "INSERT INTO posts VALUES (7)"
           db.exec "PRAGMA foreign_keys = ON"
           check_comments(db)
-          expect_raises(Grant::Schema::ReferencedTableError) { statements.drop_table(:posts, allow_foreign_key_actions: false) }
+          expect_drop_refusal { statements.drop_table(:posts, allow_foreign_key_actions: false) }
           check_comments(db)
         end
       end
@@ -246,9 +305,9 @@ describe Grant::Schema::SchemaStatements do
           db.exec "INSERT INTO posts VALUES (7, 'article')"
           db.exec "CREATE TABLE comments(code TEXT REFERENCES posts(code))"
           db.exec "INSERT INTO comments VALUES ('article')"
-          expect_raises(Grant::Schema::ReferencedTableError, /ON DELETE NO ACTION/) { statements.drop_table(:posts) }
+          expect_drop_refusal("NO ACTION") { statements.drop_table(:posts) }
           before = GC.stats.total_bytes
-          expect_raises(Grant::Schema::ReferencedTableError, /ON DELETE NO ACTION/) { statements.drop_table(:posts) }
+          expect_drop_refusal("NO ACTION") { statements.drop_table(:posts) }
           (GC.stats.total_bytes - before).should be < 262_144_u64
           db.scalar("SELECT code FROM comments").should eq "article"
         end
@@ -287,7 +346,7 @@ describe Grant::Schema::SchemaStatements do
         with_drop_database do |adapter, db, statements|
           seed_posts(db)
           migration = DropPostsWithActions.new.attach(statements, adapter, verbose: false)
-          expect_raises(Grant::Schema::ReferencedTableError) { migration.drop_table(:posts) { } }
+          expect_drop_refusal { migration.drop_table(:posts) { } }
           check_comments(db)
           migration.drop_table(:posts, allow_foreign_key_actions: true) { }
           db.query_all("SELECT id FROM comments", as: Int64).should eq [2_i64]
@@ -322,7 +381,7 @@ if CURRENT_ADAPTER == "sqlite"
         it "refuses before the replacement" do
           with_drop_database do |_, db, statements|
             seed_posts(db)
-            expect_raises(Grant::Schema::ReferencedTableError, /CASCADE/) { statements.create_table(:posts, force: true) { } }
+            expect_drop_refusal { statements.create_table(:posts, force: true) { } }
             db.scalar("SELECT title FROM posts").should eq "original"
             check_comments(db)
           end
@@ -354,7 +413,7 @@ if CURRENT_ADAPTER == "sqlite"
         it "checks the explicit table name" do
           with_drop_database do |_, db, statements|
             seed_posts(db)
-            expect_raises(Grant::Schema::ReferencedTableError, /CASCADE/) { statements.drop_join_table(:a, :b, table_name: :posts) }
+            expect_drop_refusal { statements.drop_join_table(:a, :b, table_name: :posts) }
             check_comments(db)
           end
         end
@@ -364,11 +423,11 @@ if CURRENT_ADAPTER == "sqlite"
             seed_posts(db)
             recorder = Grant::Schema::CommandRecorder.new
             recorder.create_join_table(:a, :b, table_name: :posts)
-            expect_raises(Grant::Schema::ReferencedTableError) { recorder.commands.last.undo(statements) }
+            expect_drop_refusal { recorder.commands.last.undo(statements) }
             recorder.create_join_table(:a, :b, table_name: :posts) { }
-            expect_raises(Grant::Schema::ReferencedTableError) { recorder.commands.last.undo(statements) }
+            expect_drop_refusal { recorder.commands.last.undo(statements) }
             recorder.drop_join_table(:a, :b, table_name: :posts)
-            expect_raises(Grant::Schema::ReferencedTableError) { recorder.commands.last.apply(statements) }
+            expect_drop_refusal { recorder.commands.last.apply(statements) }
             check_comments(db)
           end
         end
@@ -383,7 +442,7 @@ if CURRENT_ADAPTER == "sqlite"
           seed_posts(db)
           db.exec "BEGIN"
           db.exec "UPDATE posts SET title = 'caller'"
-          expect_raises(Grant::Schema::ReferencedTableError) { statements.drop_table(:posts) }
+          expect_drop_refusal { statements.drop_table(:posts) }
           db.scalar("SELECT title FROM posts").should eq "caller"
           db.exec "ROLLBACK"
           db.scalar("SELECT title FROM posts").should eq "original"
@@ -474,7 +533,7 @@ if CURRENT_ADAPTER == "sqlite"
             recorder = Grant::Schema::CommandRecorder.new
             recorder.drop_table(:posts) { }
             seed_posts(db)
-            expect_raises(Grant::Schema::ReferencedTableError) { recorder.commands.first.apply(statements) }
+            expect_drop_refusal { recorder.commands.first.apply(statements) }
             check_comments(db)
           end
         end
