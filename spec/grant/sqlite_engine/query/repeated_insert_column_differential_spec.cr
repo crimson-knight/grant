@@ -18,15 +18,15 @@ private OVERFLOW = "abs(-9223372036854775808)"
 
 # Runs *statements* after *setup* on both sides and then reads every row.
 private def same(description : String, setup : Array(String), *statements : String) : Nil
-  ReplaceDifferential.check(description, setup + statements.to_a)
+  it description do
+    result = ReplaceDifferential.run(setup + statements.to_a)
+    result.difference.should be_nil
+    result.list_of_named.should be_empty
+  end
 end
 
 # The same for one statement with bound *parameters*.
 private def same_bound(description : String, setup : Array(String), sql : String, parameters : Array(ReplaceDifferential::Value), query : String) : Nil
-  unless SQLiteEngineReferenceLibrary.linked?
-    pending SQLiteEngineReferenceLibrary.pending_reason(description)
-    return
-  end
   it description do
     ReplaceDifferential.with_pair do |pair|
       setup.each { |statement| pair.step(statement).should be_nil }
@@ -36,13 +36,9 @@ private def same_bound(description : String, setup : Array(String), sql : String
   end
 end
 
-# SQLite 3.51 keeps the two writes on a bad rowid here. SQLite 3.55
-# undoes both. Check each connection against the version it implements.
+# A bad rowid leaves both writes in place before 3.55. From 3.55 on,
+# the integer check requires a journal and the statement undoes both.
 private def check_trigger_failure(description : String, setup : Array(String)) : Nil
-  unless SQLiteEngineReferenceLibrary.linked?
-    pending SQLiteEngineReferenceLibrary.pending_reason(description)
-    return
-  end
   it description do
     ReplaceDifferential.with_pair do |pair|
       setup.each { |sql| pair.step(sql).should be_nil }
@@ -55,20 +51,17 @@ private def check_trigger_failure(description : String, setup : Array(String)) :
       pair.autocommit?.should be_false
       pair.session.in_transaction?.should be_true
 
-      read = "SELECT sqlite_version(), changes(), (SELECT count(*) FROM s), (SELECT n FROM s), " \
+      read = "SELECT sqlite_version() < '3.55', changes(), (SELECT count(*) FROM s), (SELECT n FROM s), " \
              "(SELECT count(*) FROM b), (SELECT x FROM b), (SELECT count(*) FROM k)"
-      {pair.c_step(read), pair.engine_step(read)}.each do |result|
-        result.outcome.error.should be_nil
-        rows = result.outcome.list_of_rows
-        case rows.first.first
-        when "3.51.0"
-          rows.should eq([["3.51.0", 0_i64, 1_i64, 5_i64, 1_i64, 1_i64, 0_i64] of ReplaceDifferential::Value])
-        when "3.55.0"
-          rows.should eq([["3.55.0", 0_i64, 0_i64, nil, 0_i64, nil, 0_i64] of ReplaceDifferential::Value])
-        else
-          raise "Unknown SQLite journal behavior for #{rows}"
-        end
-      end
+      old_rows = [[1_i64, 0_i64, 1_i64, 5_i64, 1_i64, 1_i64, 0_i64] of ReplaceDifferential::Value]
+      undone = [[0_i64, 0_i64, 0_i64, nil, 0_i64, nil, 0_i64] of ReplaceDifferential::Value]
+      actual = pair.engine_step(read).outcome
+      actual.error.should be_nil
+      actual.list_of_rows.should eq(old_rows)
+      expected = pair.c_step(read).outcome
+      expected.error.should be_nil
+      rows = expected.list_of_rows
+      rows.should eq(rows.first.first == 1_i64 ? old_rows : undone)
       pair.step("ROLLBACK").should be_nil
       pair.autocommit?.should be_true
       pair.session.in_transaction?.should be_false
@@ -182,6 +175,13 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
       check_trigger_failure "checks the rows after a bad key following #{step}",
         after + ["CREATE TRIGGER r AFTER INSERT ON s BEGIN #{step}; INSERT OR IGNORE INTO k(id) VALUES ('zz'); END"]
     end
+    # A kept function or a source that computes every value requires a
+    # statement journal even though the later bad key alone does not.
+    {"VALUES (abs(1), 2)", "VALUES (1, abs(1)), (2, 3)", "SELECT 1, abs(1)"}.each do |source|
+      same "journals a computed function in #{source}",
+        after + ["CREATE TRIGGER r AFTER INSERT ON s BEGIN INSERT OR IGNORE INTO b(x, x) #{source}; INSERT OR IGNORE INTO k(id) VALUES ('zz'); END"],
+        "BEGIN", "INSERT INTO s VALUES (5)", "SELECT * FROM s", "SELECT * FROM b", "ROLLBACK"
+    end
     check_trigger_failure "checks the rows after a bad key following a view INSERT",
       after + ["CREATE VIEW v AS SELECT x FROM b", "CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN INSERT INTO b VALUES (new.x); END",
                "CREATE TRIGGER r AFTER INSERT ON s BEGIN INSERT INTO v(x, x) VALUES (1, abs(1)); INSERT OR IGNORE INTO k(id) VALUES ('zz'); END"]
@@ -218,7 +218,6 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
     # C writes the first row before it computes the second, and the engine
     # reads them all first, so only the errors are compared.
     it "is computed for several rows" do
-      next pending!(SQLiteEngineReferenceLibrary.pending_reason("is computed for several rows")) unless SQLiteEngineReferenceLibrary.linked?
       errors = ReplaceDifferential.last_errors(TABLE + ["INSERT INTO b(x, x) VALUES (1, 2), (3, #{OVERFLOW})"])
       errors.should eq({"integer overflow", "integer overflow"})
     end
@@ -315,13 +314,11 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
 
   describe "#compile_insert_source" do
     it "leaves the ignored value of one row unread" do
-      next pending!(SQLiteEngineReferenceLibrary.pending_reason("leaves the ignored value of one row unread")) unless SQLiteEngineReferenceLibrary.linked?
       ReplaceDifferential.last_errors(TABLE + ["INSERT INTO b(x, y, x) VALUES (1, 2, #{OVERFLOW})"]).should eq({nil, nil})
     end
 
     context "at the boundary: no column named twice" do
       it "computes every value" do
-        next pending!(SQLiteEngineReferenceLibrary.pending_reason("computes every value")) unless SQLiteEngineReferenceLibrary.linked?
         errors = ReplaceDifferential.last_errors(TABLE + ["INSERT INTO b(x, y) VALUES (1, #{OVERFLOW})"])
         errors.should eq({"integer overflow", "integer overflow"})
       end
@@ -329,7 +326,6 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
 
     context "just past the boundary: a subquery's own VALUES at the ignored index" do
       it "computes the subquery, which fails" do
-        next pending!(SQLiteEngineReferenceLibrary.pending_reason("computes the subquery, which fails")) unless SQLiteEngineReferenceLibrary.linked?
         errors = ReplaceDifferential.last_errors(KEYED + ["INSERT INTO k(id, id) VALUES (1, (SELECT * FROM (VALUES (#{OVERFLOW}))))"])
         errors[1].should_not be_nil
         errors.should eq({"integer overflow", "integer overflow"})
@@ -339,20 +335,17 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
 
   describe "#write_rows" do
     it "writes the first value through a view" do
-      next pending!(SQLiteEngineReferenceLibrary.pending_reason("writes the first value through a view")) unless SQLiteEngineReferenceLibrary.linked?
       ReplaceDifferential.last_errors(VIEW + ["INSERT INTO v(y, x, Y) VALUES (1, 2, 3)"]).should eq({nil, nil})
     end
 
     context "at the boundary: a view's columns once each" do
       it "writes each" do
-        next pending!(SQLiteEngineReferenceLibrary.pending_reason("writes each")) unless SQLiteEngineReferenceLibrary.linked?
         ReplaceDifferential.last_errors(VIEW + ["INSERT INTO v(y, x) VALUES (1, 2)"]).should eq({nil, nil})
       end
     end
 
     context "just past the boundary: more values than names" do
       it "is refused" do
-        next pending!(SQLiteEngineReferenceLibrary.pending_reason("is refused")) unless SQLiteEngineReferenceLibrary.linked?
         errors = ReplaceDifferential.last_errors(VIEW + ["INSERT INTO v(x, x) VALUES (1, 2, 3)"])
         errors[1].should_not be_nil
         errors.should eq({"3 values for 2 columns", "3 values for 2 columns"})
