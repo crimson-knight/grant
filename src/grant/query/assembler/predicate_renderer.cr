@@ -95,6 +95,8 @@ class Grant::Query::Assembler::PredicateRenderer
                 placeholders = array.map { |item| @bind_parameter.call(item.as(Grant::Columns::Type)) }
                 sql << "#{field} #{sql_operator(operator)} (#{placeholders.join(",")})"
               end
+            elsif operator.in?(:in, :nin)
+              sql << "#{field} #{sql_operator(operator)} (#{@bind_parameter.call(value)})"
             else
               sql << "#{field} #{sql_operator(operator)} #{@bind_parameter.call(value)}"
             end

@@ -37,7 +37,30 @@ end
     column id : Int64, primary: true, auto: false
     column owner_code : Grant::Decimal128?, precision: {{ digits }}, scale: 2
     column type : String
+    # The same three rows on an ordinary column: nil, 20 and 2.
+    column number : Int64?
   end
+
+  # What a condition selects by itself and after each step that can follow it.
+  # An error counts as an answer, by its class.
+  {% for column in %w[owner_code number] %}
+    private def {{ column.id }}_answers_{{ digits }}(operator : Symbol, value : Grant::Columns::Type, twenty : Grant::Decimal128 | Int64) : Hash(String, String)
+      condition = -> { {{ kid }}.where(:{{ column.id }}, operator, value) }
+      {
+        "nothing" => -> { condition.call },
+        "rewhere" => -> { condition.call.rewhere({{ column.id }}: twenty) },
+        "merge"   => -> { condition.call.merge({{ kid }}.where({{ column.id }}: twenty)) },
+        "unscope" => -> { condition.call.unscope(where: :{{ column.id }}) },
+        "invert"  => -> { condition.call.invert_where },
+        "not"     => -> { {{ kid }}.all.not { |scope| scope.where(:{{ column.id }}, operator, value) } },
+        "or"      => -> { {{ kid }}.where(id: 1_i64).or { |scope| scope.where(:{{ column.id }}, operator, value) } },
+      }.transform_values do |relation|
+        relation.call.order(:id).ids.to_s
+      rescue error
+        error.class.name
+      end
+    end
+  {% end %}
 
   class {{ sub }} < {{ kid }}
   end
@@ -58,7 +81,7 @@ end
       %w[20 0.20].each_with_index do |text, index|
         amount = Grant::Decimal128.parse(text)
         owner = {{ parent }}.create!(code: amount)
-        {{ sub }}.create!(id: index.to_i64 + 2, owner_code: amount)
+        {{ sub }}.create!(id: index.to_i64 + 2, owner_code: amount, number: index.zero? ? 20_i64 : 2_i64)
         pointer = {{ mark }}.new(id: index.to_i64 + 1)
         pointer.subject = owner
         pointer.save!
@@ -180,6 +203,42 @@ end
         {% end %}
       end
     {% end %}
+
+    # An ordinary column says what each list or single amount answers, alone and
+    # after the next step. Where it refuses the list with an error, the rows are
+    # calculated from the set.
+    it "answers a list of every size as an Int64 column does" do
+      twenty = Grant::Decimal128.new(20)
+      two = [twenty, Grant::Decimal128.parse("0.20")]
+      sizes = {
+        {[] of Grant::Decimal128, { {[] of Grant::Decimal128, [] of String}, [] of Int64 } },
+        {[twenty], { {[twenty], ["20"]}, [20_i64] } },
+        {two, { {two, ["20.0", "0.2"]}, [20_i64, 2_i64] } },
+        {[twenty], { {twenty, "20"}, 20_i64 } },
+      }
+      differences = [] of String
+      {% for op in %w[eq in neq ltgt nin] %}
+        sizes.each do |set, (amounts, numbers)|
+          excludes = {{ %w[neq ltgt nin].includes?(op) }} && !(set.empty? && {{ op != "nin" }})
+          rows = selected_ids(set, excludes)
+          calculated = {
+            "nothing" => rows,
+            "invert"  => selected_ids(set, !excludes),
+            "not"     => selected_ids(set, !excludes),
+            "or"      => (rows | [1_i64]).sort!,
+          }
+          ordinary = number_answers_{{ digits }}(:{{ op.id }}, numbers, 20_i64)
+          amounts.each do |amount|
+            owner_code_answers_{{ digits }}(:{{ op.id }}, amount, twenty).each do |step, answer|
+              expected = ordinary[step]
+              expected = calculated[step].to_s unless expected.starts_with?('[')
+              differences << "{{ op.id }} #{amount} #{step}: #{answer}, expected #{expected}" unless answer == expected
+            end
+          end
+        end
+      {% end %}
+      differences.should eq([] of String)
+    end
 
     it "selects the same rows as a plain set for a list with nil" do
       misfit = Grant::Decimal128.parse("1.011")
