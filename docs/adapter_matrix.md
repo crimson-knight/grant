@@ -72,6 +72,12 @@ hint comments.
 `with_connection { |conn| ... }` yields the raw driver connection for the
 current context (the open transaction's connection when there is one).
 
+Use `Model.transaction` around the whole block when mixing model saves and raw
+SQL on that connection. For a nested savepoint, use `Model.transaction(requires_new: true)`.
+If a Grant transaction is open, `conn.transaction` and `conn.begin_transaction`
+raise `Grant::TransactionConflictError`. The same error occurs when a Grant
+transaction or save starts inside a crystal-db transaction on that connection.
+
 ## Error translation
 
 Driver failures are translated in the `rescue` path only, so a statement that
