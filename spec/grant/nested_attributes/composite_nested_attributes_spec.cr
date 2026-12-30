@@ -455,7 +455,7 @@ end
 
 describe Grant::CompositeCollection do
   describe "#records_for_ids" do
-    it "gives only the owner's own records, read or loaded, and none for a new owner" do
+    it "gives only the owner's own records, read or loaded" do
       CompositeNested::Two.with_tables do
         order = CompositeNested::Two.stored(CompositeNested::Two::Order, CompositeNested::Two.key)
         own = CompositeNested::Two.stored(CompositeNested::Two::Line, CompositeNested::Two.key)
@@ -463,8 +463,26 @@ describe Grant::CompositeCollection do
         CompositeNested::Two.each_other { |key| ids << CompositeNested::Two.stored(CompositeNested::Two::Line, key).id }
         order.lines.records_for_ids(ids).map(&.id).should eq([own.id])
         CompositeNested::Two::Order.includes(:lines).first!.lines.records_for_ids(ids).map(&.id).should eq([own.id])
-        order.lines.records_for_ids([] of Grant::Columns::Type).should be_empty
-        CompositeNested::Two::Order.new.lines.records_for_ids(ids).should be_empty
+      end
+    end
+
+    context "at the boundary of an empty list" do
+      it "gives nothing" do
+        CompositeNested::Two.with_tables do
+          order = CompositeNested::Two.stored(CompositeNested::Two::Order, CompositeNested::Two.key)
+          CompositeNested::Two.stored(CompositeNested::Two::Line, CompositeNested::Two.key)
+          order.lines.records_for_ids([] of Grant::Columns::Type).should be_empty
+        end
+      end
+    end
+
+    context "just past the boundary, for an owner that lacks a part of its key" do
+      it "gives nothing" do
+        CompositeNested::Two.with_tables do
+          line = CompositeNested::Two.stored(CompositeNested::Two::Line, CompositeNested::Two.key)
+          order = CompositeNested::Two::Order.new(shop_id: 1_i64)
+          order.lines.records_for_ids([line.id] of Grant::Columns::Type).should be_empty
+        end
       end
     end
   end
