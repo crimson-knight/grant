@@ -112,6 +112,87 @@ describe Grant::Tasks::Database do
         M04Tasks.table?(tasks, "m04_purge_me").should be_false
       end
     end
+
+    if CURRENT_ADAPTER == "sqlite"
+      context "at the boundary with a parent whose rows are still referenced when it goes" do
+        # The first table by name is the parent.
+        ["CASCADE", "RESTRICT", "NO ACTION"].each do |action|
+          [1_i64, 0_i64].each do |enforced|
+            it "empties an in-memory database with rows that reference each other ON DELETE #{action}, foreign keys at #{enforced}" do
+              tasks = Grant::Tasks::Database.new("sqlite3::memory:", "development", **m04_options)
+              tasks.adapter.with_connection do |db|
+                db.exec "PRAGMA foreign_keys = #{enforced}"
+                db.exec "CREATE TABLE authors(id INTEGER PRIMARY KEY)"
+                db.exec "CREATE TABLE books(author_id INTEGER REFERENCES authors(id) ON DELETE #{action})"
+                db.exec "INSERT INTO authors VALUES (7)"
+                db.exec "INSERT INTO books VALUES (7)"
+
+                tasks.purge
+                db.scalar("SELECT count(*) FROM sqlite_master WHERE type = 'table'").should eq 0_i64
+                db.scalar("PRAGMA foreign_keys").should eq enforced
+              end
+            end
+          end
+        end
+      end
+
+      context "just past the boundary, when the database refuses a drop" do
+        it "restores the foreign key setting when a drop fails" do
+          tasks = Grant::Tasks::Database.new("sqlite3::memory:", "development", **m04_options)
+          tasks.adapter.with_connection do |db|
+            db.exec "PRAGMA foreign_keys = ON"
+            db.exec "CREATE TABLE authors(id INTEGER PRIMARY KEY)"
+            db.exec "PRAGMA query_only = ON"
+            expect_raises(Grant::Transaction::ReadOnlyError, "attempt to write a readonly database") { tasks.purge }
+            db.scalar("PRAGMA foreign_keys").should eq 1_i64
+            db.scalar("SELECT count(*) FROM authors").should eq 0_i64
+          end
+        end
+      end
+    end
+  end
+
+  if CURRENT_ADAPTER == "sqlite"
+    # A database in memory has no file to delete, so each of its tables goes.
+    describe "#drop" do
+      it "empties a database in memory" do
+        tasks = Grant::Tasks::Database.new("sqlite3::memory:", "development", **m04_options)
+        tasks.adapter.with_connection do |db|
+          db.exec "CREATE TABLE authors(id INTEGER PRIMARY KEY)"
+          db.exec "CREATE VIEW list_of_authors AS SELECT id FROM authors"
+          tasks.drop.should be_true
+          db.query_all("SELECT name FROM sqlite_master", as: String).should eq ["list_of_authors"]
+        end
+      end
+
+      context "at the boundary with a parent whose rows are still referenced when it goes" do
+        it "empties a database in memory and keeps foreign keys on" do
+          tasks = Grant::Tasks::Database.new("sqlite3::memory:", "development", **m04_options)
+          tasks.adapter.with_connection do |db|
+            db.exec "PRAGMA foreign_keys = ON"
+            db.exec "CREATE TABLE authors(id INTEGER PRIMARY KEY)"
+            db.exec "CREATE TABLE books(author_id INTEGER REFERENCES authors(id) ON DELETE RESTRICT)"
+            db.exec "INSERT INTO authors VALUES (7)"
+            db.exec "INSERT INTO books VALUES (7)"
+            tasks.drop.should be_true
+            db.scalar("SELECT count(*) FROM sqlite_master").should eq 0_i64
+            db.scalar("PRAGMA foreign_keys").should eq 1_i64
+          end
+        end
+      end
+
+      context "just past the boundary, when the database refuses a drop" do
+        it "keeps the tables of a database in memory" do
+          tasks = Grant::Tasks::Database.new("sqlite3::memory:", "development", **m04_options)
+          tasks.adapter.with_connection do |db|
+            db.exec "CREATE TABLE authors(id INTEGER PRIMARY KEY)"
+            db.exec "PRAGMA query_only = ON"
+            expect_raises(Grant::Transaction::ReadOnlyError, "attempt to write a readonly database") { tasks.drop }
+            db.scalar("SELECT count(*) FROM authors").should eq 0_i64
+          end
+        end
+      end
+    end
   end
 
   describe "migrations" do
