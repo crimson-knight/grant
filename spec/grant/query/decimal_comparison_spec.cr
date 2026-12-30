@@ -362,3 +362,38 @@ describe "Money assignments" do
     stored_fee.should eq(before)
   end
 end
+
+describe "#update_counters" do
+  before_each do
+    QuoteItem.migrator.drop_and_create
+    QuoteItem.create!(id: 1_i64, fee: Grant::Money.new("5", "USD"))
+    QuoteItem.create!(id: 2_i64, fee: Grant::Money.new("10", "EUR"))
+  end
+  after_all { QuoteItem.migrator.drop }
+
+  it "clears the amount and code together" do
+    QuoteItem.update_counters(1_i64, {:fee => nil}).should eq(1)
+    stored_fee.first.should eq({nil, nil})
+  end
+
+  context "at the boundary of one id slice" do
+    it "applies the delta once when exactly one row matches the first 10000 ids" do
+      ids = Array(Int64).new(10_000_u16, 1_i64)
+      QuoteItem.update_counters(ids, {:fee => Grant::Money.new("1", "USD")}).should eq(1)
+      QuoteItem.find!(1_i64).fee.should eq(Grant::Money.new("6", "USD"))
+    end
+  end
+
+  context "just past the boundary of one id slice" do
+    it "rolls back the first slice when id 10001 has a different currency" do
+      ids = Array(Int64).new(10_000_u16, 1_i64)
+      ids << 2_i64
+      before = stored_fee
+      expect_raises(ArgumentError, "cannot add USD to fee in EUR") do
+        QuoteItem.update_counters(ids, {:fee => Grant::Money.new("1", "USD")})
+      end
+      stored_fee.should eq(before)
+      QuoteItem.find!(1_i64).fee.should eq(Grant::Money.new("5", "USD"))
+    end
+  end
+end

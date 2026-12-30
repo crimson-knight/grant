@@ -45,6 +45,17 @@ module Grant::Counters
 
       # One statement per slice keeps very long lists under the bind-parameter
       # limit of every adapter; ordinary lists are a single statement.
+      if ids.size > MAX_IDS_PER_STATEMENT && counters.each_value.any?(Grant::Money)
+        # A later slice can still reject a different currency. Roll the
+        # earlier slices back even if the caller rescues in a transaction.
+        return transaction(requires_new: true) do
+          __write_counter_slices(ids, counters, touch)
+        end || raise Grant::ErrorBase.new("Money update rolled back")
+      end
+      __write_counter_slices(ids, counters, touch)
+    end
+
+    private def __write_counter_slices(ids : Array(I), counters : Hash(K, T), touch : Bool | Symbol | Array(Symbol)) : Int64 forall I, K, T
       affected = 0_i64
       ids.each_slice(MAX_IDS_PER_STATEMENT) do |slice|
         affected += __apply_counter_update(current_scope.where(primary_name, :in, slice), counters, touch)
