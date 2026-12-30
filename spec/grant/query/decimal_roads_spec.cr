@@ -12,6 +12,12 @@ class RoadProduct < Grant::Base
     {% text = places == 18 ? "0.5" : "10" %}
     column decimal_{{ places }} : Grant::Decimal128? = Grant::Decimal128.parse({{ text }}), precision: 18, scale: {{ places }}
     column money_{{ places }} : Grant::Money? = Grant::Money.new({{ text }}, "USD"), precision: 18, scale: {{ places }}
+    {% for precision in [18, 19, 38] %}
+      {% if precision > 18 %}
+        column money_{{ precision }}_{{ places }} : Grant::Money? = Grant::Money.new({{ text }}, "USD"), precision: {{ precision }}, scale: {{ places }}
+      {% end %}
+      column fixed_{{ precision }}_{{ places }} : Grant::Money? = Grant::Money.new({{ text }}, "USD"), precision: {{ precision }}, scale: {{ places }}, currency: "USD"
+    {% end %}
   {% end %}
 end
 
@@ -44,8 +50,15 @@ private struct DecimalRoad
   @value : Value
   @wrong = [] of String
 
-  def initialize(@scale : UInt8, @money : Bool, @kind : Symbol, @absent : Bool = false, @replace : Bool = false)
-    @field = "#{money? ? "money" : "decimal"}_#{scale}"
+  def initialize(@scale : UInt8, @money : Bool, @kind : Symbol, @absent : Bool = false, @replace : Bool = false,
+                 @precision : UInt8 = 18_u8, @fixed : Bool = false)
+    @field = if @fixed
+               "fixed_#{@precision}_#{scale}"
+             elsif @precision > 18
+               "money_#{@precision}_#{scale}"
+             else
+               "#{money? ? "money" : "decimal"}_#{scale}"
+             end
     @factor = 10_i64 ** scale
     @target = target_coefficient unless kind == :nil
     @value = input
@@ -126,6 +139,11 @@ private struct DecimalRoad
   private def saved(record : RoadProduct) : String
     value = record.read_attribute(field)
     return number(value) unless money?
+    if @fixed
+      return "NULL" if value.nil?
+      raise "Expected a Money value" unless value.is_a?(Grant::Money)
+      return "#{number(value)} #{value.currency.code}"
+    end
     code = record.read_attribute("#{field}_currency")
     return "NULL" if value.nil? && code.nil?
     "#{number(value)} #{code}"
@@ -133,8 +151,13 @@ private struct DecimalRoad
 
   private def written(units : Int64?, raw : Bool = false) : String
     return "NULL" unless units
-    text = raw && CURRENT_ADAPTER == "sqlite" ? units.to_s : digits(units)
+    text = raw && coefficient? ? units.to_s : digits(units)
+    return text if raw && @fixed
     money? ? "#{text} #{code}" : text
+  end
+
+  private def coefficient? : Bool
+    CURRENT_ADAPTER == "sqlite" && @precision == 18
   end
 
   private def expected_read(road : Symbol) : String
@@ -179,7 +202,7 @@ private struct DecimalRoad
   end
 
   private def restriction(road : Symbol) : {String, String}?
-    if road == :raw_update && scale == 18 && kind == :int
+    if road == :raw_update && @precision == 18 && scale == 18 && kind == :int
       case CURRENT_ADAPTER
       when "pg"    then return {"Grant::StatementInvalid", "numeric field overflow"}
       when "mysql" then return {"Grant::StatementInvalid", "Out of range value for column"}
@@ -196,16 +219,15 @@ private struct DecimalRoad
   end
 
   private def assignment_error(road : Symbol) : {String, String}?
-    if @replace && road == :update_counters
-      return {"ArgumentError", "cannot add EUR to #{field} in USD"}
-    end
-    return if kind == :own || kind == :nil
+    return replacement_error(road) if @replace
+    return if {:own, :nil}.includes?(kind)
     if money? && BULK.includes?(road)
       return {"ArgumentError", "give Grant::Money for #{field}"}
     end
     if {:update_column, :update_columns}.includes?(road)
       return {"Exception", "Type mismatch for #{field}:"}
     end
+    return if @fixed && kind == :text
     if {:create, :save, :update}.includes?(road) && (money? || kind == :big)
       reason = kind == :text ? "names no currency" : "Expected #{field} to be"
       return {"Grant::RecordInvalid", reason}
@@ -213,10 +235,21 @@ private struct DecimalRoad
     nil
   end
 
+  private def replacement_error(road : Symbol) : {String, String}?
+    if @fixed
+      case road
+      when :save, :import_update then return {"Grant::DecimalColumnError", "holds USD only"}
+      when :update               then return {"Grant::RecordInvalid", "holds USD only"}
+      else                            return {"ArgumentError", "#{field} requires Grant::Money in USD"}
+      end
+    end
+    {"ArgumentError", "cannot add EUR to #{field} in USD"} if road == :update_counters
+  end
+
   private def expected_units(road : Symbol) : Int64?
     target = @target
     if road == :raw_update && target
-      step = CURRENT_ADAPTER == "sqlite" ? 1_i64 : @factor
+      step = coefficient? ? 1_i64 : @factor
       return scale == 18 ? target - step : target + step
     end
     target
@@ -354,25 +387,28 @@ private struct DecimalRoad
     end
   end
 
+  private def money_field : Symbol
+    {% for column in RoadProduct.instance_vars %}
+      {% if (ann = column.annotation(Grant::Column)) && ann[:money] %}
+        return :{{ column.name }} if field == {{ column.name.stringify }}
+      {% end %}
+    {% end %}
+    raise "Expected a Money column"
+  end
+
   # Import takes already typed records. Keep the duplicate-key selection
   # explicit so amount and currency must travel through that list together.
   private def model_write(road : Symbol, id : Int64) : Nil
     attrs = attributes(id, @value)
     if road == :upsert_only
-      currency_fields = case field
-                        when "money_0"  then [:money_0]
-                        when "money_2"  then [:money_2]
-                        when "money_4"  then [:money_4]
-                        when "money_18" then [:money_18]
-                        else                 raise "Expected a Money column"
-                        end
-      RoadProduct.upsert_all([attrs], update_only: currency_fields)
+      RoadProduct.upsert_all([attrs], update_only: [money_field])
       return
     end
-    record = road == :import_default ? RoadProduct.new(id: id) : RoadProduct.new(attrs)
+    record = RoadProduct.new(id: id)
+    record.write_attribute(field, @value) unless road == :import_default
     # Isolate this column. An unconverted half in another column would
     # prevent even a correct price from being read back on an older version.
-    {"money_18", "decimal_18"}.each { |other| record.write_attribute(other, nil) unless other == field }
+    {"money_18", "decimal_18", "fixed_18_18"}.each { |other| record.write_attribute(other, nil) unless other == field }
     case road
     when :import_ignore then RoadProduct.import([record], ignore_on_duplicate: true)
     when :import_update then RoadProduct.import([record], update_on_duplicate: true, columns: [field])
@@ -404,7 +440,7 @@ private struct DecimalRoad
   # Each snapshot includes every row, so a wrong target cannot hide a write.
   private def snapshot : Array(Physical)
     cast = CURRENT_ADAPTER == "mysql" ? "CHAR" : "TEXT"
-    currency = money? ? "#{field}_currency" : "NULL"
+    currency = money? && !@fixed ? "#{field}_currency" : "NULL"
     sql = "SELECT id, CAST(#{field} AS #{cast}), #{currency}, marked FROM road_products ORDER BY id"
     RoadProduct.adapter.open(&.query_all(sql, as: {Int64, String?, String?, String?}))
   end
@@ -412,14 +448,27 @@ private struct DecimalRoad
   private def stored(state : Array(Physical)) : String
     row = state.find { |entry| entry[0] == 8 }
     return "absent" unless row
-    text = row[1] || "NULL"
+    text = row[1].try { |amount| stored_amount(amount) } || "NULL"
+    return text if @fixed
     return text unless money? && (row[1] || row[2])
     "#{text} #{row[2] || "NULL"}"
+  end
+
+  # SQLite can drop trailing zeros when written SQL does arithmetic on TEXT.
+  private def stored_amount(text : String) : String
+    return text unless @precision > 18 && CURRENT_ADAPTER == "sqlite"
+    whole, _, fraction = text.partition('.')
+    places = fraction.rstrip('0')
+    scale.zero? && places.empty? ? whole : "#{whole}.#{places.ljust(scale.to_i32, '0')}"
   end
 
   private def mismatch(label : String, expected : String, actual : String, mark : String = "") : Nil
     return if expected == actual && mark.empty?
     start = @replace ? "replace_" : (@absent ? "collision_" : "")
+    if supplement?
+      @wrong << "WIDE|#{label}|#{start}#{kind}|#{@precision}|#{scale}|#{@fixed ? "fixed" : "separate"}|#{expected}|#{actual.gsub('|', '/')}|#{mark}"
+      return
+    end
     @wrong << "CELL|#{label}|#{start}#{kind}|#{money? ? "Money" : "Decimal128"}|#{scale}|#{expected}|#{actual.gsub('|', '/')}|#{mark}"
   end
 
@@ -441,7 +490,7 @@ private struct DecimalRoad
       got = physical_result(label, after)
       mismatch("sql.#{label}", answer, got, "#{got == answer ? "correct" : "wrong"} after #{ex.class}")
       if WRITES.includes?(road)
-        check_model_read(label, written(expected_units(road)), after, ex.class.to_s)
+        check_model_read(road, written(expected_units(road)), after, ex.class.to_s)
       end
     end
   end
@@ -489,19 +538,38 @@ private struct DecimalRoad
       return refused(road, road.to_s, ex, before, written(units, true))
     end
     state = snapshot
-    mismatch("sql.#{road}", refusal_text(road, written(units, true)), stored(state))
-    check_model_read(road.to_s, refusal_text(road, written(units)), state)
+    check_write(road, "sql.#{road}", written(units, true), stored(state))
+    check_model_read(road, written(units), state)
   end
 
-  private def check_model_read(label : String, answer : String, state : Array(Physical), error : String = "") : Nil
+  private def check_model_read(road : Symbol, answer : String, state : Array(Physical), error : String = "") : Nil
     begin
       result = saved(RoadProduct.find!(8_i64))
     rescue ex : Exception
       raise "read changed storage" unless state == snapshot
       result = "#{ex.class} #{ex.message.to_s.lines.first?}"
     end
-    mark = error.empty? ? "" : "model #{result == answer ? "correct" : "wrong"} following #{error}"
-    mismatch(label, answer, result, mark)
+    if error.empty?
+      check_write(road, road.to_s, answer, result)
+    else
+      mismatch(road.to_s, answer, result, "model #{result == answer ? "correct" : "wrong"} following #{error}")
+    end
+  end
+
+  # Score the code independently of the amount. A fixed code exists only
+  # on the model. SQL still verifies the amount and the pre-error snapshot.
+  private def check_write(road : Symbol, label : String, answer : String, result : String) : Nil
+    if restriction(road) || !supplement? || (@fixed && label.starts_with?("sql."))
+      return mismatch(label, refusal_text(road, answer), result)
+    end
+    amount, _, currency = answer.partition(' ')
+    actual, _, code = result.partition(' ')
+    mismatch("#{label}.amount", amount, actual)
+    mismatch("#{label}.currency", currency, code)
+  end
+
+  private def supplement? : Bool
+    @fixed || @precision > 18
   end
 
   private def check_reads : Nil
@@ -528,7 +596,26 @@ private struct DecimalRoad
     end
   end
 
+  # Known wide-column issue. SQLite orders TEXT lexically, so "100.00"
+  # sorts before "9.50". Pin the three results until that issue is fixed.
+  private def check_wide_order : Nil
+    low = native(950_i64)
+    high = native(10_000_i64)
+    RoadProduct.create!(attributes(1_i64, low))
+    RoadProduct.create!(attributes(2_i64, high))
+    text_order = CURRENT_ADAPTER == "sqlite"
+    mismatch("order", text_order ? "2,1" : "1,2", RoadProduct.order(field, :asc).ids.join(','))
+    mismatch("gteq", text_order ? "1" : "1,2", ids(RoadProduct.where(field, :gteq, low)))
+    mismatch("range", text_order ? "" : "1,2", ids(RoadProduct.where({field => low..high})))
+  end
+
   def check : Array(String)
+    if supplement?
+      RoadProduct.all.delete_all
+      check_wide_order if @precision > 18 && scale == 2 && kind == :own && !@replace
+      check_writes
+      return @wrong
+    end
     prepare
     check_reads unless @replace
     return @wrong if @absent
@@ -552,9 +639,25 @@ describe "decimal amounts through public reads and writes" do
           end
         end
         wrong.concat(DecimalRoad.new(places, money, :own, replace: true).check) if money
-        fail wrong.join('
-') unless wrong.empty?
+        fail wrong.join('\n') unless wrong.empty?
         wrong.should be_empty
+      end
+    end
+  end
+
+  {18_u8, 19_u8, 38_u8}.each do |precision|
+    {false, true}.each do |fixed|
+      next if precision == 18 && !fixed # Already covered above.
+      {0_u8, 2_u8, 4_u8, 18_u8}.each do |places|
+        it "keeps amount and currency together for every Money column (#{precision}, #{places}, fixed=#{fixed})" do
+          wrong = [] of String
+          DecimalRoad::INPUTS.each do |kind|
+            wrong.concat(DecimalRoad.new(places, true, kind, precision: precision, fixed: fixed).check)
+          end
+          wrong.concat(DecimalRoad.new(places, true, :own, replace: true, precision: precision, fixed: fixed).check)
+          fail wrong.join('\n') unless wrong.empty?
+          wrong.should be_empty
+        end
       end
     end
   end

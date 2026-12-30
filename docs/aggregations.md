@@ -381,12 +381,17 @@ Pass amounts directly to structured filters and assignments. Check existing
 rows against the original records. The upgrade changes future operations and
 leaves previously stored values in place.
 
-For a Money column, use `Grant::Money` for a bulk write or a direct column
-assignment. Grant writes its currency with its amount. Passing `nil` clears
-both. A column with a fixed currency accepts amounts in that currency.
-Check the currency code as well as the amount when reviewing older rows.
+For every Money column, use `Grant::Money` for a bulk write or a direct column
+assignment. Grant writes the amount and its currency together, including
+when it saves a default or updates an existing row during import. Passing
+`nil` clears a nullable value and its separate currency code. A replacement
+can change a separate currency. A fixed currency stays the same. Check
+the amount and code together when reviewing older rows.
 
-A replacement can change the currency. For arithmetic on a Money column,
-give `update_counters` a Money delta in the current currency. Grant checks
-the selected balances in the write transaction. A different currency raises
-`ArgumentError` and leaves the selected balances unchanged.
+On SQLite, columns with 19 to 38 digits still hold amounts as text.
+Ordering or filtering by range can put 100.00 before 9.50.
+
+For arithmetic on a Money column, give `update_counters` a Money delta in
+the current currency. Grant checks the selected balances in the write
+transaction. A different currency raises `ArgumentError` and leaves the
+selected balances unchanged.

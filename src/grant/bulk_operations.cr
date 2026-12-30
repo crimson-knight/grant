@@ -132,7 +132,7 @@ module Grant::BulkOperations
         {% app_type = ivar.type.union_types.reject { |type| type == Nil }.first %}
       when {{ ivar.name.stringify }}
         {% if ann[:money] %}
-          if __decimal_declaration(column).integer_on_sqlite? && value.is_a?(Grant::Columns::Type)
+          if value.is_a?(Grant::Columns::Type)
             Grant::MoneyWrite.code(column, value)
           end
         {% end %}

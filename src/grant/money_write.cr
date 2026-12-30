@@ -31,12 +31,18 @@ module Grant::MoneyWrite
     raise ArgumentError.new("give Grant::Money for #{field} to write its amount and currency together, or nil to clear both")
   end
 
+  # Validates a fixed currency before an assignment, addition or default.
+  # collar: none, the model supplies the fixed code. decimal_comparison_spec.cr checks the first incompatible input.
+  def self.check_fixed!(field : String, currency : String?, fixed : String) : Nil
+    raise ArgumentError.new("#{field} requires Grant::Money in #{fixed}") if currency && fixed != currency
+  end
+
   # Completes an assignment, rejecting conflicting input before either column changes.
   # collar: none, the generated model methods call this. decimal_roads_spec.cr checks insert, replacement and clearing.
   def self.pair!(values : Grant::ModelArgs, field : String, fixed : String?) : Nil
     currency = code(field, values[field])
     if fixed
-      raise ArgumentError.new("#{field} requires Grant::Money in #{fixed}") if currency && fixed != currency
+      check_fixed!(field, currency, fixed)
       return
     end
     companion = "#{field}_currency"
@@ -48,13 +54,13 @@ module Grant::MoneyWrite
 end
 
 module Grant::Normalization::ClassMethods
-  # Names a separate currency column on a narrow Money declaration.
+  # Names a separate currency column on a Money declaration.
   # :nodoc:
   # collar: none, the write paths use the model's declarations. decimal_roads_spec.cr includes ordinary decimals.
   def __money_companion(field : String) : String?
     {% for column in @type.instance_vars %}
       {% if (ann = column.annotation(Grant::Column)) && ann[:money] && !ann[:money_currency] %}
-        if field == {{ column.name.stringify }} && __decimal_declaration(field).integer_on_sqlite?
+        if field == {{ column.name.stringify }}
           return "#{field}_currency"
         end
       {% end %}
@@ -68,12 +74,10 @@ module Grant::Normalization::ClassMethods
   def __money_delta(field : String, value : Grant::Columns::Type) : {String, String?}?
     {% for column in @type.instance_vars %}
       {% if (ann = column.annotation(Grant::Column)) && ann[:money] %}
-        if field == {{ column.name.stringify }} && __decimal_declaration(field).integer_on_sqlite?
+        if field == {{ column.name.stringify }}
           code = Grant::MoneyWrite.code(field, value)
           {% if ann[:money_currency] %}
-            if code && code != {{ ann[:money_currency] }}
-              raise ArgumentError.new("#{field} requires Grant::Money in " + {{ ann[:money_currency] }})
-            end
+            Grant::MoneyWrite.check_fixed!(field, code, {{ ann[:money_currency] }})
           {% else %}
             return {"#{field}_currency", code}
           {% end %}
@@ -90,7 +94,7 @@ module Grant::Normalization::ClassMethods
     {% for column in @type.instance_vars %}
       {% if (ann = column.annotation(Grant::Column)) && ann[:money] %}
         {% field = column.name.stringify %}
-        if values.has_key?({{ field }}) && __decimal_declaration({{ field }}).integer_on_sqlite?
+        if values.has_key?({{ field }})
           Grant::MoneyWrite.pair!(values, {{ field }}, {{ ann[:money_currency] }})
         end
       {% end %}

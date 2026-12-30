@@ -196,6 +196,13 @@ module Grant::Transactions
       records
     end
 
+    # Check the last record before inserting the first batch.
+    private def __check_import_currencies(records : Array(self) | Grant::Collection(self)) : Nil
+      {% if @type.instance_vars.any? { |column| column.has_default_value? && (ann = column.annotation(Grant::Column)) && ann[:money_currency] } %}
+        records.each(&.__check_default_currency)
+      {% end %}
+    end
+
     # Bulk-inserts every record in *model_array* using batched `INSERT`
     # statements — far faster than calling `#save` per record.
     #
@@ -222,6 +229,7 @@ module Grant::Transactions
     # ```
     def import(model_array : Array(self) | Grant::Collection(self), batch_size : Int32 = model_array.size) : Nil
       guard_writes!
+      __check_import_currencies(model_array)
       {% begin %}
         {% primary_key = @type.instance_vars.find { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:primary] } %}
         {% raise raise "A primary key must be defined for #{@type.name}." unless primary_key %}
@@ -267,6 +275,7 @@ module Grant::Transactions
     # ```
     def import(model_array : Array(self) | Grant::Collection(self), update_on_duplicate : Bool, columns : Array(String), batch_size : Int32 = model_array.size) : Nil
       guard_writes!
+      __check_import_currencies(model_array)
       columns = columns.dup
       __pair_money_update!(columns)
       {% begin %}
@@ -312,6 +321,7 @@ module Grant::Transactions
     # ```
     def import(model_array : Array(self) | Grant::Collection(self), ignore_on_duplicate : Bool, batch_size : Int32 = model_array.size) : Nil
       guard_writes!
+      __check_import_currencies(model_array)
       {% begin %}
         {% primary_key = @type.instance_vars.find { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:primary] } %}
         {% raise raise "A primary key must be defined for #{@type.name}." unless primary_key %}
@@ -337,6 +347,17 @@ module Grant::Transactions
     end
   end
 
+  # A typed default bypasses the setter that checks the fixed currency.
+  # :nodoc:
+  # collar: none, called before save or import. decimal_comparison_spec.cr checks a later invalid batch.
+  def __check_default_currency : Nil
+    {% for column in @type.instance_vars %}
+      {% if column.has_default_value? && (ann = column.annotation(Grant::Column)) && ann[:money_currency] %}
+        Grant::MoneyWrite.check_fixed!({{ column.name.stringify }}, @{{ column.id }}.try(&.currency.code), {{ ann[:money_currency] }})
+      {% end %}
+    {% end %}
+  end
+
   # Supplies companion codes for defaults before save or import.
   # :nodoc:
   # collar: none, save and import call this on a new record. decimal_roads_spec.cr exercises both.
@@ -345,9 +366,8 @@ module Grant::Transactions
     # that normally supplies the companion currency.
     {% for column in @type.instance_vars %}
       {% if column.has_default_value? && (definition = column.annotation(Grant::Column)) && definition[:money] && !definition[:money_currency] %}
-        if self.class.__decimal_declaration({{ column.name.stringify }}).integer_on_sqlite?
-          @{{ column.id }}_currency = @{{ column.id }}.try(&.currency.code)
-        end
+        # Currency belongs to the Money value at every precision.
+        @{{ column.id }}_currency = @{{ column.id }}.try(&.currency.code)
       {% end %}
     {% end %}
   end
@@ -655,6 +675,7 @@ module Grant::Transactions
           else
             __run_around_create do
               __before_create
+              __check_default_currency
               __prepare_currency_defaults
               __create(skip_timestamps: skip_timestamps)
               __after_create

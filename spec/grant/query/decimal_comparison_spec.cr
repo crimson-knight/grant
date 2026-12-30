@@ -397,3 +397,51 @@ describe "#update_counters" do
     end
   end
 end
+
+class FixedDefaultPrice < Grant::Base
+  connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+  table fixed_default_prices
+  column id : Int64, primary: true
+  column price : Grant::Money? = Grant::Money.new("5.00", "EUR"), precision: 24, scale: 2, currency: "USD"
+end
+
+private def stored_default_prices : Array(String?)
+  cast = CURRENT_ADAPTER == "mysql" ? "CHAR" : "TEXT"
+  FixedDefaultPrice.adapter.open(&.query_all("SELECT CAST(price AS #{cast}) FROM fixed_default_prices ORDER BY id", as: String?))
+end
+
+describe "a fixed currency also constrains a Money default" do
+  before_all { FixedDefaultPrice.migrator.drop_and_create }
+  before_each { FixedDefaultPrice.clear }
+  after_all { FixedDefaultPrice.migrator.drop }
+
+  it "checks the actual value on save, allowing a compatible override or nil" do
+    stored_default_prices.should be_empty
+    expect_raises(ArgumentError, "price requires Grant::Money in USD") { FixedDefaultPrice.new(id: 1_i64).save! }
+    stored_default_prices.should be_empty
+    FixedDefaultPrice.new(id: 1_i64, price: Grant::Money.new("5.00", "USD")).save!
+    FixedDefaultPrice.new(id: 2_i64, price: nil).save!
+    stored_default_prices.should eq(["5.00", nil])
+    FixedDefaultPrice.find!(1_i64).price.should eq(Grant::Money.new("5.00", "USD"))
+    FixedDefaultPrice.find!(2_i64).price.should be_nil
+  end
+
+  {:import, :import_ignore, :import_update}.each do |road|
+    it "checks a later default before the first batch of #{road}" do
+      good = FixedDefaultPrice.new(id: 1_i64, price: Grant::Money.new("5.00", "USD"))
+      bad = FixedDefaultPrice.new(id: 2_i64)
+      stored_default_prices.should be_empty
+      expect_raises(DB::Error, "price requires Grant::Money in USD") do
+        case road
+        when :import_ignore then FixedDefaultPrice.import([good, bad], ignore_on_duplicate: true, batch_size: 1)
+        when :import_update then FixedDefaultPrice.import([good, bad], update_on_duplicate: true, columns: ["price"], batch_size: 1)
+        else                     FixedDefaultPrice.import([good, bad], batch_size: 1)
+        end
+      end
+      stored_default_prices.should be_empty
+      bad.price = nil
+      FixedDefaultPrice.import([good, bad], batch_size: 1)
+      stored_default_prices.should eq(["5.00", nil])
+    end
+  end
+end
