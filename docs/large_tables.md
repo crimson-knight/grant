@@ -197,6 +197,24 @@ This is the "safe way to fail from optimized query patterns": you can sprinkle
 hints for performance and trust that a typo'd or dropped index can never break
 production — it just falls back to the planner's default.
 
+### A partial index on SQLite
+
+SQLite uses a partial index only when the query proves the index's `WHERE`, and
+refuses a hint to any other one with `no query solution`, in every
+`index_hint_mode`. Repeat the index's condition in the query:
+
+```crystal
+# CREATE INDEX idx_open ON todos (due_on) WHERE priority > 5
+Todo.where("priority > ?", 5).use_index("idx_open") # refused: the bound value is no proof
+Todo.where("priority > 5").use_index("idx_open")    # uses the index
+```
+
+Two rules help: any comparison except `IS` and `IS NOT` proves
+`column IS NOT NULL`, and an `OR` needs the proof on both sides. Grant's own
+engine refuses the same hints in the common cases. It still runs some that
+SQLite refuses, among them a hint inside a view, and then reads the table
+without the index.
+
 ### What to expect / EXPLAIN / index
 
 Hints only matter if the index exists. Add the composite index first (§1), then

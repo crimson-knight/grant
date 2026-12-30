@@ -237,7 +237,7 @@ module Grant::SQLiteEngine::Query
       slot = allocate_slot
       entry = FromEntry.new(alias_name, slot, table.list_of_source_columns, table)
       if indexed_by = reference.indexed_by
-        unless table.list_of_indexes.any? { |index| index.entry.object_name.compare(indexed_by.value, case_insensitive: true) == 0 }
+        unless table.index_named(indexed_by.value)
           raise SQLError.new("no such index: #{indexed_by.value}")
         end
         entry.indexed_by = indexed_by.value

@@ -322,7 +322,10 @@ module Grant::SQLiteEngine::Query
       @statement = statement
       @table = WritableTarget.check(@session, statement.table)
       info = @table.table_info
-      @targets = TargetRows.new(@session, info, statement.table, statement.indexed_by, statement.not_indexed,
+      hint = statement.indexed_by
+      # Clearing the table reads no index, so the name only has to exist.
+      hint = nil if hint && info.index_named(hint.value) && can_clear?
+      @targets = TargetRows.new(@session, info, statement.table, hint, statement.not_indexed,
         [] of SQL::ResultColumn, nil, statement.where, statement.with_clause)
       if returning = statement.returning
         # RETURNING names the table, never its alias.
@@ -366,7 +369,7 @@ module Grant::SQLiteEngine::Query
     # sqlite3DeleteFrom uses OP_Clear only when no row-level work is
     # required. RETURNING, triggers and foreign keys still see each row.
     private def can_clear? : Bool
-      return false if @statement.where || @returning
+      return false if @statement.where || @statement.returning
       return false if @table.has_triggers_for?(@session, SQL::TriggerEvent::Delete)
       return true unless @session.foreign_keys?
       @table.list_of_foreign_keys.empty? && @session.list_of_child_tables(@table).empty?

@@ -32,6 +32,99 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # Whether the partial index *layout* is out of the question: some AND
+    # term of its WHERE has no term in *terms* that may imply it. INDEXED BY
+    # such an index has no plan.
+    def self.never_usable?(layout : IndexLayout, entry : FromEntry, terms : Array(Expr)) : Bool
+      where = where_of(layout)
+      table = entry.table
+      return false unless where && table
+      conjuncts(where).any? do |part|
+        terms.none? { |term| may_imply?(term, part, entry, table) }
+      end
+    end
+
+    # False when C certainly finds no proof of *part* in *term*, and true
+    # for every form these rules do not settle:
+    #
+    # - An OR has to imply the part in both arms. A constant arm may drop out.
+    # - A term that reads no column of the part says nothing about it.
+    # - An OR in the index is implied through one of its arms.
+    # - `column` and `column IS NULL` are implied by themselves alone.
+    # - `column IS NOT NULL` is not implied by IS, IS NOT or a NULL test.
+    # - `column < 5` is implied by the same comparison with the same literal.
+    #   Inside an OR any operator may do, since C joins `= 5 OR < 5` to `<= 5`.
+    def self.may_imply?(term : Expr, part : SQL::Expression, entry : FromEntry, table : TableInfo, inside_or : Bool = false) : Bool
+      return true if same?(term, part, entry, table)
+      if term.is_a?(LogicalExpr) && !term.conjunction?
+        return {term.left, term.right}.all? do |arm|
+          ExpressionWalk.constant_term?(arm) ||
+            ExpressionWalk.conjuncts(arm).any? { |arm_term| may_imply?(arm_term, part, entry, table, inside_or: true) }
+        end
+      end
+      columns = columns_in(part, table)
+      return true if columns.nil? || columns.empty?
+      return false unless reads_any?(term, columns, entry)
+      if part.is_a?(SQL::BinaryOperation) && part.operator.or?
+        return may_imply?(term, part.left, entry, table, inside_or) || may_imply?(term, part.right, entry, table, inside_or)
+      end
+      return true unless term.is_a?(ComparisonExpr) || term.is_a?(InListExpr) || term.is_a?(NullTestExpr) ||
+                         term.is_a?(ColumnExpr) || term.is_a?(RowidExpr)
+      return false if part.is_a?(SQL::ColumnReference)
+      if operand = null_operand(part)
+        return !operand.is_a?(SQL::ColumnReference)
+      end
+      if operand = not_null_operand(part)
+        return true unless operand.is_a?(SQL::ColumnReference)
+        return !(term.is_a?(NullTestExpr) || (term.is_a?(ComparisonExpr) && term.operator.null_safe?))
+      end
+      may_repeat_comparison?(term, part, columns, entry, inside_or)
+    end
+
+    # Whether *term* compares the column of `column OP literal` with that
+    # literal, on either side; true for a part of another form.
+    private def self.may_repeat_comparison?(term : Expr, part : SQL::Expression, columns : Array(Int32), entry : FromEntry,
+                                            any_operator : Bool) : Bool
+      return true unless part.is_a?(SQL::BinaryOperation) && part.left.is_a?(SQL::ColumnReference)
+      operator = comparison_for(part.operator)
+      literal = part.right
+      return true unless operator && literal.is_a?(SQL::Literal) && settled_literal?(literal)
+      return false unless term.is_a?(ComparisonExpr)
+      { {term.left, term.operator, term.right}, {term.right, term.operator.commuted, term.left} }.any? do |(column, found, constant)|
+        ExpressionWalk.column_of(column, entry) == columns.first && (any_operator || found == operator) &&
+          constant.is_a?(ConstantExpr) && literal_equal?(constant.value, literal)
+      end
+    end
+
+    # A literal `literal_equal?` recognizes in every spelling of a query.
+    private def self.settled_literal?(literal : SQL::Literal) : Bool
+      kind = literal.kind
+      kind.string? || kind.float? || (kind.integer? && NumericText.atoi64(literal.text).code == 0)
+    end
+
+    # The columns *part* names; nil when it calls a function. A name that is
+    # no column is a constant (TRUE, FALSE or a text in double quotes) or the
+    # rowid of a table without an alias for it.
+    private def self.columns_in(part : SQL::Expression, table : TableInfo, into = [] of Int32) : Array(Int32)?
+      return if part.is_a?(SQL::FunctionCall)
+      if part.is_a?(SQL::ColumnReference)
+        name = part.column.value
+        column = table.column_index(name)
+        column ||= table.rowid_alias if RowidName.rowid?(table, name)
+        into << column if column
+      end
+      part.children.each { |child| return unless columns_in(child, table, into) }
+      into
+    end
+
+    private def self.reads_any?(expression : Expr, columns : Array(Int32), entry : FromEntry) : Bool
+      column = ExpressionWalk.column_of(expression, entry)
+      return true if column && columns.includes?(column)
+      return true if expression.is_a?(SubqueryExpr) && expression.list_of_outer_slots.includes?(entry.slot)
+      expression.each_child { |child| return true if reads_any?(child, columns, entry) }
+      false
+    end
+
     private def self.conjuncts(expression : SQL::Expression, into = [] of SQL::Expression) : Array(SQL::Expression)
       if expression.is_a?(SQL::BinaryOperation) && expression.operator.and?
         conjuncts(expression.left, into)

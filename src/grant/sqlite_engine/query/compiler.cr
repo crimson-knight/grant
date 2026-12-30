@@ -791,23 +791,23 @@ module Grant::SQLiteEngine::Query
           ordering << OrderTerm.new(extras[key.position - expanded.size], key.collation, key.descending, key.nulls_first)
         end
       end
+      column_collations = expanded.map { |column| column.collation_sequence || Collation::Binary }
+      if table = simple_count_table(core, steps, order_by)
+        # The one row is in order.
+        return CorePlan.new(TableCountProducer.new(table.database, table), expanded, names, result_columns, sort_keys, true, column_collations)
+      end
       # Rows stop at the LIMIT only when nothing between the scan and the
       # LIMIT keeps them all (no aggregate, no DISTINCT).
       stopping = aggregation.nil? && !distinct ? limit_rows : nil
       source, where, ordered = plan_access(steps, where, context, ordering, stopping)
       presorted = aggregation ? groups_give_order?(aggregation, sort_keys, extras, expanded.size) : ordered
-      column_collations = expanded.map { |column| column.collation_sequence || Collation::Binary }
       row = codes_result ? expanded : Array(Expr).new(expanded.size, ConstantExpr.new(nil))
       core_producer = CoreProducer.new(source, where, row, extras, aggregation, distinct, column_collations,
         streaming: !aggregation.nil? && ordered)
       if @query_depth > 1 && expanded.size == 1
         core_producer.carries_mark = core_keeps_mark?(core, expanded[0], context, steps, aggregate, !order_by.empty?)
       end
-      producer : Producer = core_producer
-      if table = simple_count_table(core, steps, order_by)
-        producer = TableCountProducer.new(table.database, table)
-      end
-      CorePlan.new(producer, expanded, names, result_columns, sort_keys, presorted, column_collations)
+      CorePlan.new(core_producer, expanded, names, result_columns, sort_keys, presorted, column_collations)
     end
 
     NO_ORDERING_TERMS = [] of SQL::OrderingTerm
