@@ -168,7 +168,7 @@ describe "INDEXED BY a partial index, next to C" do
   end
 
   ["k", "k = 1", "k = 9", "b = 1", "k IS 1", "k IS NULL", "k IS NOT NULL", "k = 1 OR b = 2",
-   "(k = 1 AND b = 1) OR k = 9"].each do |condition|
+   "(k = 1 AND b = 1) OR k = 9", "k NOTNULL"].each do |condition|
     it "refuses an index WHERE k > 5 for #{condition}" do
       Fixture.differences(Fixture::ABOVE_FIVE, Fixture.three_statements("WHERE #{condition}"), Fixture::REFUSED).should be_empty
     end
@@ -180,7 +180,7 @@ describe "INDEXED BY a partial index, next to C" do
     end
   end
 
-  ["b = 1", "k IS 1", "k IS NULL", "k = 1 OR b = 2"].each do |condition|
+  ["b = 1", "k IS 1", "k IS NULL", "k ISNULL", "k = 1 OR b = 2"].each do |condition|
     it "refuses an index WHERE k IS NOT NULL for #{condition}" do
       Fixture.differences(Fixture::NOT_EMPTY, Fixture.three_statements("WHERE #{condition}"), Fixture::REFUSED).should be_empty
     end
