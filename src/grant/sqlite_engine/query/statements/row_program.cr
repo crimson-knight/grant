@@ -67,7 +67,8 @@ module Grant::SQLiteEngine::Query
         entry = FromEntry.new(match_name, slot, columns, table)
         entry.not_indexed = true
         entry.excluded_row = pseudo.excluded_row?
-        return {entry, PseudoRowSource.new(slot.to_u32, pseudo).as(RowSource)}
+        source : RowSource = PseudoRowSource.new(slot.to_u32, pseudo)
+        return {entry, source}
       end
       result = previous_def
       note_written_table(result[0].table)

@@ -1152,7 +1152,7 @@
     },
     "src/grant/sqlite_engine/query/expression_compiler.cr": {
       "library/public-method-has-spec": 7,
-      "library/unchecked-cast": 4
+      "library/unchecked-cast": 3
     },
     "src/grant/sqlite_engine/query/expression_data_type.cr": {
       "library/public-method-has-spec": 1
@@ -1248,7 +1248,7 @@
     },
     "src/grant/sqlite_engine/query/statements/row_program.cr": {
       "library/public-method-has-spec": 2,
-      "library/unchecked-cast": 2
+      "library/unchecked-cast": 1
     },
     "src/grant/sqlite_engine/query/statements/schema_alteration.cr": {
       "library/public-method-has-spec": 5,

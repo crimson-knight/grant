@@ -158,9 +158,9 @@ module Grant::SQLiteEngine::Query
         if width > 1
           # A row value: each column read from the first row.
           row = RowSubqueryExpr.new(plan.producer, plan.outer_slots, width.to_i32)
-          columns = (0...width).map do |index|
-            SubqueryColumnExpr.new(row, index.to_i32, plan.list_of_affinities[index],
-              plan.list_of_first_core_columns[index]?.try(&.collation_sequence)).as(Expr)
+          columns = Array(Expr).new(width) do |index|
+            SubqueryColumnExpr.new(row, index, plan.list_of_affinities[index],
+              plan.list_of_first_core_columns[index]?.try(&.collation_sequence))
           end
           SubqueryVectorExpr.new(columns)
         else
