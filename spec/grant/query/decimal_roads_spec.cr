@@ -31,7 +31,7 @@ private struct DecimalRoad
   RECORD_STEPS = {:increment, :decrement}
 
   LOOKUPS      = {:equal, :eq, :neq, :gt, :gteq, :lt, :lteq, :closed, :exclusive, :between, :in, :not_in, :not, :or}
-  REPLACEMENTS = {:save, :update, :update_column, :update_columns, :update_all, :upsert, :upsert_all, :import_update, :upsert_only}
+  REPLACEMENTS = {:save, :update, :update_column, :update_columns, :update_all, :upsert, :upsert_all, :import_update, :upsert_only, :update_counters}
   MODEL_INPUTS = {:import, :import_ignore, :import_update, :import_default, :upsert_only}
   alias Physical = Tuple(Int64, String?, String?, String?)
 
@@ -196,6 +196,9 @@ private struct DecimalRoad
   end
 
   private def assignment_error(road : Symbol) : {String, String}?
+    if @replace && road == :update_counters
+      return {"ArgumentError", "cannot add EUR to #{field} in USD"}
+    end
     return if kind == :own || kind == :nil
     if money? && BULK.includes?(road)
       return {"ArgumentError", "give Grant::Money for #{field}"}
@@ -436,7 +439,10 @@ private struct DecimalRoad
       mismatch(label, refusal_text(road, answer), error, "unchanged #{ex.class}")
     else
       got = physical_result(label, after)
-      mismatch(label, answer, got, "#{got == answer ? "correct" : "wrong"} after #{ex.class}")
+      mismatch("sql.#{label}", answer, got, "#{got == answer ? "correct" : "wrong"} after #{ex.class}")
+      if WRITES.includes?(road)
+        check_model_read(label, written(expected_units(road)), after, ex.class.to_s)
+      end
     end
   end
 
@@ -484,13 +490,18 @@ private struct DecimalRoad
     end
     state = snapshot
     mismatch("sql.#{road}", refusal_text(road, written(units, true)), stored(state))
+    check_model_read(road.to_s, refusal_text(road, written(units)), state)
+  end
+
+  private def check_model_read(label : String, answer : String, state : Array(Physical), error : String = "") : Nil
     begin
       result = saved(RoadProduct.find!(8_i64))
     rescue ex : Exception
       raise "read changed storage" unless state == snapshot
       result = "#{ex.class} #{ex.message.to_s.lines.first?}"
     end
-    mismatch(road.to_s, refusal_text(road, written(units)), result)
+    mark = error.empty? ? "" : "model #{result == answer ? "correct" : "wrong"} following #{error}"
+    mismatch(label, answer, result, mark)
   end
 
   private def check_reads : Nil

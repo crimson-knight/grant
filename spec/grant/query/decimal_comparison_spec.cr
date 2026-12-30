@@ -333,6 +333,27 @@ describe "Money assignments" do
     QuoteItem.find!(1_i64).cash.should be_nil
   end
 
+  it "checks the currency of the full target set before adding a delta" do
+    QuoteItem.create!(id: 2_i64, fee: Grant::Money.new("3.00", "EUR"))
+    before = stored_fee
+    delta = {:fee => Grant::Money.new("1.50", "USD")}
+    expect_raises(ArgumentError, "cannot add USD to fee in EUR") do
+      QuoteItem.update_counters([1_i64, 2_i64], delta)
+    end
+    stored_fee.should eq(before)
+    QuoteItem.update_counters(1_i64, delta).should eq(1)
+    QuoteItem.find!(1_i64).fee.should eq(Grant::Money.new("6.50", "USD"))
+    QuoteItem.find!(2_i64).fee.should eq(Grant::Money.new("3.00", "EUR"))
+  end
+
+  it "checks fixed currencies before binding an amount" do
+    record = QuoteItem.find!(1_i64)
+    expect_raises(ArgumentError, "cash requires Grant::Money in USD") do
+      QuoteItem.update_counters(record.id!, {:cash => Grant::Money.new("1.00", "EUR")})
+    end
+    QuoteItem.adapter.open(&.scalar("SELECT cash FROM quote_items WHERE id = 1")).should be_nil
+  end
+
   it "refuses the final input before inserting the first row" do
     before = stored_fee
     first = {"id" => 2_i64, "fee" => Grant::Money.new("10", "EUR")} of String => Grant::Columns::Type

@@ -81,6 +81,7 @@ module Grant::Counters
       set_clause = [] of String
       set_values = [] of Grant::Columns::Type
       placeholder_index = where_parameters.size
+      currency_checks = nil
 
       counters.each do |column, delta|
         field = column.to_s
@@ -102,11 +103,16 @@ module Grant::Counters
         {% end %}
         # The signed minimum fits the bind, but its magnitude does not.
         set_clause << "#{column_name} = COALESCE(#{column_name}, 0) + #{placeholder}"
+        binding = __money_delta(field, delta)
         set_values << __decimal_operand(field, delta)
-        if currency = __money_companion(field)
+        if binding
+          currency, code = binding
           placeholder_index += 1
           set_clause << "#{quote(currency)} = #{adapter.parameter_placeholder(placeholder_index)}"
-          set_values << Grant::MoneyWrite.code(field, delta)
+          set_values << code
+          if code
+            (currency_checks ||= [] of Grant::MoneyWrite::Balance).push(Grant::MoneyWrite::Balance.new(field, currency, code))
+          end
         end
       end
 
@@ -124,6 +130,16 @@ module Grant::Counters
                end
 
       mark_write_operation
+      if currency_checks
+        return transaction do
+          currency_checks.each { |check| check.verify(adapter, quoted_table_name, where_clause, where_parameters) }
+          __write_counter_values(sql, values)
+        end || raise Grant::ErrorBase.new("Currency check rolled back")
+      end
+      __write_counter_values(sql, values)
+    end
+
+    private def __write_counter_values(sql : String, values : Array(Grant::Columns::Type)) : Int64
       affected = 0_i64
       elapsed_time = Time.measure do
         # Pass the statement so a driver failure is translated with its SQL, and

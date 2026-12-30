@@ -1,6 +1,25 @@
 # Keeps the two physical columns of an amount in one statement.
 # :nodoc:
 module Grant::MoneyWrite
+  # A replacement may change currency. An addition needs the same currency
+  # as every nonempty balance. Hold those rows through the paired UPDATE.
+  record Balance, field : String, companion : String, code : String do
+    # Checks the exact row set and binds of the pending UPDATE.
+    # collar: none, update_counters runs this inside its transaction. decimal_roads_spec.cr checks mixed currencies.
+    def verify(adapter : Grant::Adapter::Base, table : String, predicate : String, binds : Array(Grant::Columns::Type)) : Nil
+      lock = adapter.sqlite? ? "" : " FOR UPDATE"
+      sql = "SELECT #{adapter.quote(companion)} FROM #{table} #{predicate} AND #{adapter.quote(field)} IS NOT NULL#{lock}"
+      adapter.open(sql, binds) do |database|
+        database.query(sql, args: adapter.normalize_bind_values(binds)) do |result|
+          result.each do
+            current = result.read(String?)
+            raise ArgumentError.new("cannot add #{code} to #{field} in #{current || "an unknown currency"}") unless current == code
+          end
+        end
+      end
+    end
+  end
+
   # Returns the code attached to an amount, or nil for a cleared column.
   # collar: none, bulk and direct writes call this through a model. decimal_roads_spec.cr reads both physical columns.
   def self.code(field : String, value : Grant::Columns::Type) : String?
@@ -37,6 +56,27 @@ module Grant::Normalization::ClassMethods
       {% if (ann = column.annotation(Grant::Column)) && ann[:money] && !ann[:money_currency] %}
         if field == {{ column.name.stringify }} && __decimal_declaration(field).integer_on_sqlite?
           return "#{field}_currency"
+        end
+      {% end %}
+    {% end %}
+    nil
+  end
+
+  # Validates the delta before SQL, including the fixed-currency case.
+  # :nodoc:
+  # collar: none, update_counters calls this for each delta. decimal_roads_spec.cr covers all input kinds.
+  def __money_delta(field : String, value : Grant::Columns::Type) : {String, String?}?
+    {% for column in @type.instance_vars %}
+      {% if (ann = column.annotation(Grant::Column)) && ann[:money] %}
+        if field == {{ column.name.stringify }} && __decimal_declaration(field).integer_on_sqlite?
+          code = Grant::MoneyWrite.code(field, value)
+          {% if ann[:money_currency] %}
+            if code && code != {{ ann[:money_currency] }}
+              raise ArgumentError.new("#{field} requires Grant::Money in " + {{ ann[:money_currency] }})
+            end
+          {% else %}
+            return {"#{field}_currency", code}
+          {% end %}
         end
       {% end %}
     {% end %}

@@ -385,3 +385,8 @@ For a Money column, use `Grant::Money` for a bulk write or a direct column
 assignment. Grant writes its currency with its amount. Passing `nil` clears
 both. A column with a fixed currency accepts amounts in that currency.
 Check the currency code as well as the amount when reviewing older rows.
+
+A replacement can change the currency. For arithmetic on a Money column,
+give `update_counters` a Money delta in the current currency. Grant checks
+the selected balances in the write transaction. A different currency raises
+`ArgumentError` and leaves the selected balances unchanged.
