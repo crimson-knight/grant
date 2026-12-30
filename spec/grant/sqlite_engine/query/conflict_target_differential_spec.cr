@@ -3,7 +3,7 @@ require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/write_oracle"
 
 # The reference resolves every target and predicate before selecting a key.
-# Each move changes one input of the INSERT. Updating the same row makes
+# Each move runs one INSERT. Updating the same row makes
 # acceptance visible even after an earlier move failed.
 private module ConflictTargetWalk
   alias Engine = Grant::SQLiteEngine
@@ -52,6 +52,70 @@ private module ConflictTargetWalk
     actual = SQLiteQueryOracle.engine_query(session, sql)
     if difference = SQLiteQueryOracle.difference(expected, actual, ordered: true)
       raise "Resolve the target before choosing a key: #{move} -> #{sql}: #{difference}"
+    end
+  end
+end
+
+private def with_target_session(& : Grant::SQLiteEngine::Query::Session ->) : Nil
+  pager = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")
+  session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.new(pager))
+  begin
+    session.prepare("CREATE TABLE p(a INTEGER PRIMARY KEY, b UNIQUE)").step
+    session.prepare("INSERT INTO p VALUES(1,'x')").step
+    yield session
+  ensure
+    session.database.close
+  end
+end
+
+describe Grant::SQLiteEngine::Query::Compiler do
+  describe "#conflict_target_context" do
+    it "exposes only the INSERT alias and its database" do
+      with_target_session do |session|
+        table = session.write_table("p") || raise "missing p"
+        context = Grant::SQLiteEngine::Query::Compiler.new(session).conflict_target_context(table.table_info, "q")
+        context.list_of_entries.map(&.match_name).should eq(["q"])
+        context.list_of_entries.first.database.should be(session.database)
+        context.parent.should be_nil
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::UpsertPlan do
+  describe ".compile" do
+    it "chooses the named unique key, then the integer primary key" do
+      with_target_session do |session|
+        table = session.write_table("p") || raise "missing p"
+        sql = "INSERT INTO p AS q VALUES(1,'x') ON CONFLICT(q.b) DO NOTHING ON CONFLICT(main.q.a) DO NOTHING"
+        statement = Grant::SQLiteEngine::SQL::Parser.parse(sql)
+        raise "expected an INSERT" unless statement.is_a?(Grant::SQLiteEngine::SQL::Insert)
+        plan = Grant::SQLiteEngine::Query::UpsertPlan.compile(session, table, statement.upserts, "q") || raise "missing plan"
+        plan.list_of_clauses.map(&.targets_rowid?).should eq([false, true])
+        plan.list_of_clauses.first.index_rule.should be(table.list_of_indexes.first)
+      end
+    end
+
+    context "at the boundary of the target alias" do
+      it "accepts a schema-qualified mixed-case alias and resolves its predicate" do
+        with_target_session do |session|
+          session.prepare("INSERT INTO p AS q VALUES(1,'y') ON CONFLICT(main.Q.A) WHERE q.b DO UPDATE SET b='z'").step
+          SQLiteQueryOracle.engine_query(session, "SELECT b FROM p").list_of_rows.should eq([["z"]])
+        end
+      end
+    end
+
+    context "just past the boundary of the target alias" do
+      it "refuses the hidden table, then the missing predicate, before changing the row" do
+        with_target_session do |session|
+          {"p.a" => "p.a", "q.zzz" => "q.zzz", "q.a" => "bogus"}.each do |term, missing|
+            sql = "INSERT INTO p AS q VALUES(1,'y') ON CONFLICT(#{term}) WHERE bogus=1 DO UPDATE SET b='z'"
+            error = expect_raises(Grant::SQLiteEngine::SQLError, "no such column: #{missing}") { session.prepare(sql) }
+            error.message.should eq("no such column: #{missing}")
+            SQLiteQueryOracle.engine_query(session, "SELECT b FROM p").list_of_rows.should eq([["x"]])
+          end
+        end
+      end
     end
   end
 end
