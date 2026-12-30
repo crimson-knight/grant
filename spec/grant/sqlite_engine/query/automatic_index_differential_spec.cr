@@ -90,6 +90,71 @@ describe "Automatic indexes against the SQLite reference library" do
     ]).should be_empty
   end
 
+  {"a PRIMARY KEY, b TEXT COLLATE NOCASE, c TEXT COLLATE rtrim",
+   "a TEXT COLLATE nocase UNIQUE, b TEXT COLLATE rtrim, c, PRIMARY KEY(a DESC), UNIQUE(b)",
+   "a, b TEXT COLLATE NOCASE, c TEXT COLLATE rtrim, PRIMARY KEY(c, a COLLATE NOCASE)"}.each do |columns|
+    it "reports BINARY for the columns outside the primary key of (#{columns})" do
+      automatic_index_differences("CREATE TABLE p(#{columns}) WITHOUT ROWID", [
+        "PRAGMA index_xinfo(p)",
+        "PRAGMA index_info(p)",
+        "PRAGMA index_info(sqlite_autoindex_p_1)",
+      ]).should be_empty
+    end
+  end
+
+  # Each target meets each table: the rowid by its names, every key with
+  # and without a collation, one term too many, and a WHERE.
+  {
+    "a INTEGER PRIMARY KEY, b)", "a INTEGER PRIMARY KEY, b, UNIQUE(a COLLATE NOCASE))",
+    "a INTEGER PRIMARY KEY, b, UNIQUE(a,b))", "a UNIQUE, b)", "a UNIQUE, b, UNIQUE(b COLLATE NOCASE, a))",
+    "a INT PRIMARY KEY, b, UNIQUE(a COLLATE NOCASE)) WITHOUT ROWID",
+    "a INTEGER PRIMARY KEY, b, UNIQUE(a,b)) WITHOUT ROWID", "a, rowid UNIQUE, b)",
+  }.each do |table|
+    it "finds or refuses each UPSERT target of p(#{table}" do
+      steps = ["INSERT INTO p(a,b) VALUES (1,'x')"]
+      {"a", "(a)", "a COLLATE BINARY", "a COLLATE NOCASE", "a COLLATE RTRIM", "a COLLATE nonexistent",
+       "a COLLATE NOCASE COLLATE BINARY", "a COLLATE BINARY COLLATE BINARY", "rowid", "oid", "_ROWID_",
+       "rowid COLLATE BINARY", "a,b", "b,a", "a,b COLLATE NOCASE", "a COLLATE BINARY,b", "a,rowid",
+       "a,a", "b"}.each do |target|
+        {"", " WHERE b='x'"}.each do |where|
+          steps << "INSERT INTO p(a,b) VALUES (1,'x') ON CONFLICT(#{target})#{where} DO UPDATE SET b='x'"
+          steps << "INSERT INTO p(a,b) VALUES (1,'x') ON CONFLICT(#{target})#{where} DO NOTHING"
+          steps << "SELECT a,b FROM p ORDER BY a,b"
+        end
+      end
+      automatic_index_differences("CREATE TABLE p(#{table}", steps).should be_empty
+    end
+  end
+
+  it "compares the WHERE of an UPSERT target with a partial index only" do
+    automatic_index_differences("CREATE TABLE p(a, b, UNIQUE(b))", [
+      "CREATE UNIQUE INDEX part ON p(a) WHERE b > 1",
+      "INSERT INTO p VALUES (1,2)",
+      "INSERT INTO p VALUES (1,3) ON CONFLICT(a) WHERE b > 1 DO UPDATE SET b=4",
+      "INSERT INTO p VALUES (1,5) ON CONFLICT(a) WHERE b > 2 DO UPDATE SET b=6",
+      "INSERT INTO p VALUES (1,5) ON CONFLICT(a) DO UPDATE SET b=6",
+      "INSERT INTO p VALUES (7,4) ON CONFLICT(b) WHERE b > 9 DO UPDATE SET a=8",
+      "SELECT * FROM p",
+    ]).should be_empty
+  end
+
+  {"", ", c TEXT COLLATE NOCASE UNIQUE"}.each do |more|
+    it "analyzes, reindexes and searches a promoted primary key with its own collation#{" beside another key" unless more.empty?}" do
+      automatic_index_differences("CREATE TABLE p(a TEXT UNIQUE, b#{more}, PRIMARY KEY(a COLLATE NOCASE DESC)) WITHOUT ROWID", [
+        "INSERT INTO p(a,b) VALUES ('b',1),('A',2),('c ',3)",
+        "INSERT INTO p(a,b) VALUES ('a',4)",
+        "ANALYZE",
+        "SELECT * FROM sqlite_stat1 ORDER BY tbl,idx",
+        "REINDEX NOCASE",
+        "REINDEX p",
+        "SELECT a,b FROM p ORDER BY a COLLATE NOCASE DESC",
+        "SELECT a,b FROM p WHERE a='A' COLLATE NOCASE",
+        "ALTER TABLE p DROP COLUMN b",
+        "SELECT * FROM p",
+      ]).should be_empty
+    end
+  end
+
   it "checks the actions of a converted integer key after the column constraints" do
     automatic_index_differences("CREATE TABLE p(a INTEGER COLLATE NOCASE, b, PRIMARY KEY(a COLLATE BINARY DESC) ON CONFLICT IGNORE, UNIQUE(a COLLATE BINARY)) WITHOUT ROWID", [
       "CREATE TABLE bad(a INTEGER PRIMARY KEY ON CONFLICT REPLACE UNIQUE ON CONFLICT ABORT) WITHOUT ROWID",
@@ -209,6 +274,29 @@ describe "Automatic indexes against the SQLite reference library" do
       database.rows("p").map(&.values.first).should eq(["a", "A"])
       pair.engine_step("PRAGMA integrity_check").outcome.list_of_rows.should eq([[message]])
       SQLiteWriteOracle::Pair.checked_dump(pair.engine_path).first.should contain("integrity_check of the engine's file")
+    ensure
+      pair.close
+      FileUtils.rm_rf(directory)
+    end
+  end
+
+  it "reads a WITHOUT ROWID table that lacks a tree and refuses each write to it" do
+    directory = File.tempname("missing-automatic-index")
+    pair = SQLiteWriteOracle::Pair.new(directory)
+    begin
+      pair.c_step("CREATE TABLE p(a PRIMARY KEY, b) WITHOUT ROWID").outcome.error.should be_nil
+      pair.c_step("INSERT INTO p VALUES ('a',1),('A',2)").outcome.error.should be_nil
+      pair.c_step("PRAGMA writable_schema=ON").outcome.error.should be_nil
+      pair.c_step("UPDATE sqlite_schema SET sql='CREATE TABLE p(a PRIMARY KEY, b, UNIQUE(a COLLATE NOCASE)) WITHOUT ROWID' WHERE name='p'").outcome.error.should be_nil
+      pair.c_step("PRAGMA writable_schema=OFF").outcome.error.should be_nil
+      pair.copy_c_file_to_engine
+      rows = [["A", 2_i64], ["a", 1_i64]]
+      pair.engine_step("SELECT * FROM p").outcome.list_of_rows.should eq(rows)
+      pair.engine_step("SELECT * FROM p WHERE a>='a'").outcome.list_of_rows.should eq([rows[1]])
+      ["INSERT INTO p VALUES ('b',3)", "UPDATE p SET b=3", "DELETE FROM p", "ALTER TABLE p DROP COLUMN b"].each do |write|
+        pair.engine_step(write).outcome.error.should eq("database disk image is malformed: page 1: missing automatic index for p")
+      end
+      pair.engine_step("SELECT * FROM p").outcome.list_of_rows.should eq(rows)
     ensure
       pair.close
       FileUtils.rm_rf(directory)

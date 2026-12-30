@@ -212,8 +212,8 @@ module Grant::SQLiteEngine::Query
           names = targets.map do |term|
             expression = term.expression
             collation = nil
-            while expression.is_a?(SQL::Collate)
-              collation ||= expression.collation.value
+            if expression.is_a?(SQL::Collate)
+              collation = expression.collation.value
               expression = expression.operand
             end
             unless expression.is_a?(SQL::ColumnReference)
@@ -230,17 +230,18 @@ module Grant::SQLiteEngine::Query
       new(clauses)
     end
 
-    # Nil denotes the rowid or the primary tree of a WITHOUT ROWID table.
+    # sqlite3UpsertAnalyzeTarget: the rowid by a bare name, else the first
+    # unique key whose terms match. Nil denotes the rowid or the primary tree
+    # of a WITHOUT ROWID table. The target's WHERE counts for a partial index
+    # and is left aside for every other key.
     # collar: none, UpsertPlan.compile uses it in automatic_index_differential_spec.cr
     private def self.find_conflict_target(table : WriteTable, names : Array({String, String?}), predicate : SQL::Expression?) : IndexRule?
       table_info = table.table_info
-      if names.size == 1 && (position = table_info.rowid_alias) && predicate.nil?
-        return if SQL::Name.same?(table_info.list_of_column_names[position], names[0][0])
-      end
+      return if names.size == 1 && names[0][1].nil? && names_rowid?(table_info, names[0][0])
       table.list_of_rules_in_check_order.each do |candidate|
         if candidate
           return candidate if UpsertPlan.matches?(candidate, table_info, names, predicate)
-        elsif predicate.nil? && (comparator = table.layout.comparator)
+        elsif comparator = table.layout.comparator
           return if target_terms_match?(table_info, names, table.layout.list_of_primary_key_positions, comparator)
         end
       end
@@ -248,19 +249,31 @@ module Grant::SQLiteEngine::Query
     end
 
     # collar: none, find_conflict_target uses it in automatic_index_differential_spec.cr
+    private def self.names_rowid?(table_info : TableInfo, name : String) : Bool
+      if position = table_info.rowid_alias
+        return true if SQL::Name.same?(table_info.list_of_column_names[position], name)
+      end
+      !table_info.without_rowid? && RowidName.rowid?(table_info, name)
+    end
+
+    # collar: none, find_conflict_target uses it in automatic_index_differential_spec.cr
     def self.matches?(rule : IndexRule, info : TableInfo, names : Array({String, String?}), where : SQL::Expression?) : Bool
       return false unless rule.unique?
       layout = rule.layout
       return false unless layout.key_count == names.size
-      return false unless (rule.where.nil? && where.nil?) || (where && rule.where.try(&.to_sql) == where.to_sql)
+      index_where = rule.where
+      return false if index_where && index_where.to_sql != where.try(&.to_sql)
       target_terms_match?(info, names, layout.list_of_key_positions, layout.comparator)
     end
 
-    # sqlite3UpsertAnalyzeTarget checks both directions, including repeated columns.
+    # sqlite3UpsertAnalyzeTarget checks both directions, including repeated
+    # columns. SQLite reads the column that aliases the rowid as the rowid, so
+    # a key that holds it matches no target.
     # collar: none, find_conflict_target and matches? use it in automatic_index_differential_spec.cr
     private def self.target_terms_match?(table_info : TableInfo, names : Array({String, String?}), positions : Array(Int32),
                                          comparator : KeyComparator) : Bool
       return false unless positions.size == names.size
+      return false if (rowid_alias = table_info.rowid_alias) && positions.includes?(rowid_alias)
       covered = Set(UInt16).new
       positions.each_with_index do |position, offset|
         matched = false

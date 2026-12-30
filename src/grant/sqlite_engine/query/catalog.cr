@@ -239,8 +239,9 @@ module Grant::SQLiteEngine::Query
     # collar: none, index_info calls it in automatic_index_differential_spec.cr
     private def self.automatic_collations(definition : TableDefinition, layout : IndexLayout) : Array(String)?
       return if layout.entry.sql
-      number = layout.entry.object_name.rpartition('_').last.to_u32? || return
-      terms = definition.list_of_unique_constraint_terms[number - 1]
+      number = layout.entry.object_name.rpartition('_').last.to_i?
+      terms = number && number > 0 ? definition.list_of_unique_constraint_terms[number - 1]? : nil
+      return unless terms
       list = terms.map_with_index do |term, offset|
         term.collation || definition.list_of_columns[layout.list_of_key_positions[offset]].collation
       end
@@ -259,6 +260,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # A WITHOUT ROWID primary index is the table itself. It has no schema row.
+    # convertToWithoutRowidTable stores its other columns as BINARY.
     private def self.primary_index_info(name : String, session : Session, extended : Bool) : Array(Array(Value))
       rows = [] of Array(Value)
       prefix = "sqlite_autoindex_"
@@ -274,12 +276,12 @@ module Grant::SQLiteEngine::Query
       definition.stored_column_order.each_with_index do |position, offset|
         column = definition.list_of_columns[position]
         term = keys[offset]?.try { |key| terms[key] }
+        break unless term || extended
         row = [offset.to_i64, position.to_i64, column.column_name] of Value
-        if extended
-          row << (term.try(&.descending) ? 1_i64 : 0_i64)
-          row << (term.try(&.collation) || column.collation) << (term ? 1_i64 : 0_i64)
-        elsif term.nil?
-          break
+        if extended && term
+          row << (term.descending ? 1_i64 : 0_i64) << (term.collation || column.collation) << 1_i64
+        elsif extended
+          row << 0_i64 << "BINARY" << 0_i64
         end
         rows << row
       end
