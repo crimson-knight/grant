@@ -352,7 +352,7 @@ class Grant::Query::Builder(Model)
       {% ann = ivar.annotation(Grant::Column) %}
       {% if ann && !ann[:converter] %}
         {% column_type = ann[:setter_type].resolve %}
-    when {{ ivar.name.stringify }}
+    when {{ivar.name.stringify}}
         {% if column_type <= Int %}
       :integer
         {% elsif column_type <= Float %}
