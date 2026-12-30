@@ -261,7 +261,8 @@ describe "INDEXED BY a partial index, next to C" do
     Fixture.differences(setup, ["SELECT t.b FROM u LEFT JOIN t INDEXED BY i ON t.k > 5", "SELECT t.b FROM u LEFT JOIN t INDEXED BY i ON 1 WHERE t.k > 5"], Fixture::RUNS).should be_empty
     Fixture.differences(setup, ["SELECT t.b FROM u LEFT JOIN t INDEXED BY i ON t.b = 2", "SELECT t.b FROM t INDEXED BY i LEFT JOIN u ON t.k > 5"], Fixture::REFUSED).should be_empty
     not_empty = Fixture::NOT_EMPTY + ["CREATE TABLE u(k)", "INSERT INTO u VALUES (9)"]
-    Fixture.differences(not_empty, ["SELECT t.b FROM u LEFT JOIN t INDEXED BY i ON 1 WHERE t.k IS NOT NULL", "SELECT t.b FROM u LEFT JOIN t INDEXED BY i ON 1 WHERE t.k NOTNULL"], Fixture::RUNS).should be_empty
+    Fixture.differences(not_empty, ["SELECT t.b FROM u LEFT JOIN t INDEXED BY i ON 1 WHERE t.k IS NOT NULL", "SELECT t.b FROM u LEFT JOIN t INDEXED BY i ON 1 WHERE t.k NOTNULL",
+                                    "SELECT u.k FROM u LEFT JOIN t ON t.k = 2 WHERE t.k IS NOT 5"], Fixture::RUNS).should be_empty
   end
 
   # Terms whose proof Grant leaves to C keep running.
