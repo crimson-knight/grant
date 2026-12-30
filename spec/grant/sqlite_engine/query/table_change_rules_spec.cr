@@ -53,39 +53,47 @@ private module TableChangeRules
   # Before 3.55 renameTableTest restores DQS before preparing a view. In 3.55
   # it restores DQS afterward. Compare each release to its literal answer,
   # including the rows that distinguish a column from the fallback text.
-  def self.view_drop(run : Run, setup : Array(String), expression : String) : Nil
+  def self.quoted_drop(run : Run, setup : Array(String), expression : String) : Nil
     older = run.call("SELECT sqlite_version() < '3.55'")
     strict = case older
              when ["[1]"] then false
              when ["[0]"] then true
              else              raise "unknown view drop rules for #{older}"
              end
+    view = setup.last.starts_with?("CREATE VIEW")
     run.call("PRAGMA legacy_alter_table=OFF").should eq([] of String)
     setup.each { |sql| run.call(sql).should eq([] of String) }
     run.call("INSERT INTO t VALUES(1, 'a', 'sms'), (2, 'b', 'email')").should eq([] of String)
     schema = "SELECT sql FROM sqlite_schema ORDER BY rowid"
     original = setup.map { |sql| [sql].inspect }
-    rows = ["[1]", "[2]"]
+    read = view ? "SELECT * FROM v" : "SELECT * FROM t"
+    rows = view ? ["[1]", "[2]"] : [%([1, "a", "sms"]), %([2, "b", "email"])]
     run.call(schema).should eq(original)
-    run.call("SELECT * FROM v").should eq(rows)
+    run.call(read).should eq(rows)
     run.call("BEGIN").should eq([] of String)
-    if strict || expression.includes?("IS NOT NULL")
-      column = if strict && expression.starts_with?("channel")
-                 %("email" - should this be a string literal in single-quotes?)
-               else
-                 "email"
-               end
-      run.call(DROP).should eq(Failure.new("error in view v after drop column: no such column: #{column}"))
-      run.call(schema).should eq(original)
-      run.call("SELECT * FROM v").should eq(rows)
-    else
+    if view && !strict && !expression.includes?("IS NOT NULL")
       run.call(DROP).should eq([] of String)
       run.call(schema).should eq([["CREATE TABLE t(id, channel)"].inspect, [setup.last].inspect])
-      run.call("SELECT * FROM v").should eq(["[1]"])
+      run.call(read).should eq(["[1]"])
+    else
+      run.call(DROP).should eq(quoted_failure(run, setup.last, expression, strict))
+      run.call(schema).should eq(original)
+      run.call(read).should eq(rows)
     end
     run.call("ROLLBACK").should eq([] of String)
     run.call(schema).should eq(original)
-    run.call("SELECT * FROM v").should eq(rows)
+    run.call(read).should eq(rows)
+  end
+
+  # SQLite 3.45 reports just the column name. The 3.51 and 3.55 builds
+  # add a hint when the missing reference itself is double-quoted.
+  private def self.quoted_failure(run : Run, sql : String, expression : String, strict : Bool) : Failure
+    view = sql.starts_with?("CREATE VIEW")
+    label = view ? "view v" : (sql.starts_with?("CREATE INDEX") ? "index i" : "table t")
+    quoted = view ? strict && expression.starts_with?("channel") : !expression.includes?("IS NOT NULL")
+    hint = quoted && run.call("SELECT sqlite_version() LIKE '3.45.%'") == ["[0]"]
+    column = hint ? %("email" - should this be a string literal in single-quotes?) : "email"
+    Failure.new("error in #{label} after drop column: no such column: #{column}")
   end
 
   # A finite product. Every case uses a new pair of databases.
@@ -208,9 +216,9 @@ describe "ALTER TABLE name resolution" do
         }.each do |setup|
           it "keeps quoted text and refuses a real column in #{setup.last}" do
             view = setup.last.starts_with?("CREATE VIEW")
-            if view && term == %("email")
-              ColumnRenameWalk.in_c { |run| TableChangeRules.view_drop(run, setup, expr) }
-              ColumnRenameWalk.in_grant { |run| TableChangeRules.view_drop(run, setup, expr) }
+            if term == %("email")
+              ColumnRenameWalk.in_c { |run| TableChangeRules.quoted_drop(run, setup, expr) }
+              ColumnRenameWalk.in_grant { |run| TableChangeRules.quoted_drop(run, setup, expr) }
             else
               reads = ["SELECT * FROM t"]
               reads << "SELECT * FROM v" if view
