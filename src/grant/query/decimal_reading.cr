@@ -84,17 +84,13 @@ module Grant::Query::DecimalReading
     # A key matches only if the destination can store the amount exactly.
     # Nil signals a miss. Callers handle explicit SQL NULL separately.
     # collar: none, model key binding calls it. decimal_key_lookup_spec.cr checks exact limits and inexact misses.
-    def stored_key(value : Grant::Columns::Type, on_sqlite : Bool, *, assigning : Bool = false) : Grant::Columns::Type
+    def stored_key(value : Grant::Columns::Type, on_sqlite : Bool) : Grant::Columns::Type
       return value unless kind.fixed?
       amount = key_amount(value) || return
       scaled = amount.rescale(scale.to_i32)
-      if scaled.precision > precision
-        raise Grant::Decimal128::OverflowError.new("#{amount} does not fit precision #{precision} and scale #{scale}") if assigning
-        return
-      end
+      return if scaled.precision > precision
       on_sqlite && integer_on_sqlite? ? scaled.coefficient.to_i64 : scaled.to_s
-    rescue error : Grant::Decimal128::InexactError | Grant::Decimal128::OverflowError
-      raise error if assigning
+    rescue Grant::Decimal128::InexactError | Grant::Decimal128::OverflowError
       nil
     end
 

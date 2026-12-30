@@ -99,7 +99,7 @@ module Grant::Integrators
   # collar: none, find_or_create_by and find_or_initialize_by call it. decimal_condition_spec.cr checks inexact IDs.
   private def find_before_creation(args : NamedTuple | Grant::ModelArgs) : self?
     record = args.is_a?(NamedTuple) ? find_by(**args) : find_by(args)
-    __check_creation_keys(args) unless record
+    args.each { |name, value| __check_creation_amount(name.to_s, value) if value.is_a?(Grant::Decimal128 | Grant::Money) } unless record
     record
   end
 

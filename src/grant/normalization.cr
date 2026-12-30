@@ -139,19 +139,15 @@ module Grant::Normalization
       shape.kind.fixed? ? shape.stored_key(value, decimal_sqlite?) : value
     end
 
-    # Validates the original amount before mass assignment can absorb a miss.
+    # Raises for an exact amount that a condition named and *column* would have to
+    # round. The setters report every other value they refuse on the new record.
     # :nodoc:
-    # collar: none, build and find_or_create_by call it. decimal_condition_spec.cr checks rejected creation.
-    def __check_creation_keys(attributes : NamedTuple | Hash) : Nil
-      {% if @type.instance_vars.any? { |column| (ann = column.annotation(Grant::Column)) && ann[:exact_decimal] } %}
-        attributes.each do |name, value|
-          next unless value.is_a?(Grant::Columns::Type) && !value.nil?
-          column = name.to_s
-          if __decimal_lookup?(column)
-            __decimal_declaration(column).stored_key(value, decimal_sqlite?, assigning: true)
-          end
-        end
-      {% end %}
+    # collar: none, build and find_or_create_by call it. decimal_condition_spec.cr checks both kinds of answer.
+    def __check_creation_amount(column : String, value : Grant::Columns::Type) : Nil
+      amount = value.is_a?(Grant::Money) ? value.amount : value
+      return unless amount.is_a?(Grant::Decimal128)
+      shape = __decimal_declaration(column)
+      amount.rescale(shape.scale.to_i32) if shape.kind.fixed?
     end
 
     # Matches submitted IDs to loaded rows, including form values.

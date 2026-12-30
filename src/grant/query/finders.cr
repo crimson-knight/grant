@@ -192,10 +192,11 @@ module Grant::Query::Finders(Model)
   # collar: none, build and create call it. decimal_condition_spec.cr checks creation with rejected amounts.
   private def run_build(attrs : Grant::ModelArgs, block : Proc(Model, Nil)?) : Model
     merged = Grant::ModelArgs.new
-    attributes_for_new_record.each { |key, value| merged[key] = value }
+    named = scope_attributes
+    named.each { |key, value| merged[key] = value }
+    @create_with_defaults.try &.each { |key, value| merged[key] = value }
     attrs.each { |key, value| merged[key.to_s] = value }
-
-    Model.__check_creation_keys(merged)
+    named.each { |key, value| Model.__check_creation_amount(key, value) if merged[key]? == value }
 
     # Model.new(hash) assigns the attributes, then yields, then runs
     # after_initialize, so that callback sees the scope attributes too.
@@ -221,18 +222,29 @@ module Grant::Query::Finders(Model)
   end
 
   @[TypeOnce]
+  # collar: none, the find_or_create_by family calls it. decimal_condition_spec.cr checks inexact amounts.
+  private def find_before_creation(attrs : Grant::ModelArgs) : Model?
+    record = find_by(attrs)
+    attrs.each { |key, value| Model.__check_creation_amount(key.to_s, value) } unless record
+    record
+  end
+
+  @[TypeOnce]
+  # collar: none, find_or_create_by calls it. decimal_condition_spec.cr checks amounts the setter refuses.
   private def run_find_or_create_by(attrs : Grant::ModelArgs, block : Proc(Model, Nil)?) : Model
-    find_by(attrs) || run_create(attrs, block)
+    find_before_creation(attrs) || run_create(attrs, block)
   end
 
   @[TypeOnce]
+  # collar: none, find_or_create_by! calls it. decimal_condition_spec.cr checks amounts the setter refuses.
   private def run_find_or_create_by_bang(attrs : Grant::ModelArgs, block : Proc(Model, Nil)?) : Model
-    find_by(attrs) || run_create_bang(attrs, block)
+    find_before_creation(attrs) || run_create_bang(attrs, block)
   end
 
   @[TypeOnce]
+  # collar: none, find_or_initialize_by calls it. decimal_condition_spec.cr checks amounts the setter refuses.
   private def run_find_or_initialize_by(attrs : Grant::ModelArgs, block : Proc(Model, Nil)?) : Model
-    find_by(attrs) || run_build(attrs, block)
+    find_before_creation(attrs) || run_build(attrs, block)
   end
 
   @[TypeOnce]

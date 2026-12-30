@@ -165,7 +165,9 @@ end
       expect_raises(Grant::Decimal128::InexactError, message) { {{ kid }}.find_or_create_by!(owner_code: bad, id: 95_i64) }
       expect_raises(Grant::Decimal128::InexactError, message) { {{ kid }}.find_or_initialize_by(owner_code: bad, id: 96_i64) }
       large = {{ kid }}.where(owner_code: Grant::Decimal128.new(10_i64 ** {{ digits - 2 }}))
-      expect_raises(Grant::Decimal128::OverflowError, "does not fit precision {{ digits }} and scale 2") { large.create(id: 97_i64) }
+      large.create(id: 97_i64).errors.map(&.to_s).join.should contain("has precision {{ digits }} and scale 2")
+      expect_raises(Grant::RecordInvalid, "has precision {{ digits }} and scale 2") { large.create!(id: 97_i64) }
+      scope.build(id: 98_i64, owner_code: Grant::Decimal128.new(20)).owner_code.should eq(Grant::Decimal128.new(20))
       {{ kid }}.order(:id).to_a.map { |row| {row.id, row.owner_code} }.should eq(before)
     end
 
@@ -204,6 +206,8 @@ class CoarseChild < Grant::Base
   column id : Int64, primary: true, auto: false
   column owner_code : Grant::Decimal128?, precision: 18, scale: 2
   column reference_code : Grant::Decimal128?, precision: 18, scale: 2
+  # No association names this amount.
+  column price : Grant::Decimal128?, precision: 20, scale: 2
   belongs_to :owner, class_name: FineOwner, foreign_key: :owner_code, primary_key: :code, optional: true
 end
 
@@ -250,6 +254,44 @@ describe "an amount that only the owner's column can hold" do
     CoarseChild.where.not(owner: owner).order(:id).ids.should eq([2, 3])
     CoarseChild.all.not { |scope| scope.where(owner: [owner]) }.order(:id).ids.should eq([2, 3])
   end
+
+  {% for column in %w[owner_code price] %}
+    it "reports text that does not fit {{ column.id }} on the new record, whichever way it is built" do
+      amount = Grant::Decimal128.parse("1.011")
+      {"1.011" => "has more fractional digits", "1#{"0" * 20}" => "does not fit"}.each do |text, reason|
+        scope = CoarseChild.where(id: 91_i64)
+        records = [
+          scope.build({{ column.id }}: text),
+          scope.create({{ column.id }}: text),
+          scope.create({ "{{ column.id }}" => text } of Symbol | String => Grant::Columns::Type),
+          scope.first_or_create({{ column.id }}: text),
+          scope.first_or_initialize({{ column.id }}: text),
+          scope.create_with({{ column.id }}: text).create,
+          scope.create_with({{ column.id }}: text).first_or_create,
+          scope.find_or_create_by({{ column.id }}: text),
+          scope.find_or_initialize_by({{ column.id }}: text),
+          scope.create_or_find_by({{ column.id }}: text),
+          scope.where({{ column.id }}: text).create,
+          CoarseChild.find_or_create_by(id: 91_i64, {{ column.id }}: text),
+          CoarseChild.find_or_initialize_by(id: 91_i64, {{ column.id }}: text),
+          CoarseChild.create(id: 91_i64, {{ column.id }}: text),
+        ]
+        records.each do |record|
+          record.persisted?.should be_false
+          record.errors.map(&.to_s).join.should contain(reason)
+        end
+        expect_raises(Grant::RecordInvalid, reason) { scope.create!({{ column.id }}: text) }
+        expect_raises(Grant::RecordInvalid, reason) { scope.first_or_create!({{ column.id }}: text) }
+        expect_raises(Grant::RecordInvalid, reason) { scope.find_or_create_by!({{ column.id }}: text) }
+        expect_raises(Grant::RecordInvalid, reason) { CoarseChild.find_or_create_by!(id: 91_i64, {{ column.id }}: text) }
+      end
+      CoarseChild.where(id: 91_i64).create({{ column.id }}: amount).errors.size.should eq(1)
+      CoarseChild.where(id: 91_i64).create_with({{ column.id }}: amount).create.errors.size.should eq(1)
+      expect_raises(Grant::Decimal128::InexactError) { CoarseChild.where(id: 91_i64).find_or_create_by({{ column.id }}: amount) }
+      expect_raises(Grant::Decimal128::InexactError) { CoarseChild.where({{ column.id }}: amount).create(id: 91_i64) }
+      CoarseChild.order(:id).ids.should eq([1, 2, 3])
+    end
+  {% end %}
 end
 
 class MixedPricePair < Grant::Base
