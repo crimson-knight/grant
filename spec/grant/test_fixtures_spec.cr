@@ -15,6 +15,9 @@ require "../../src/grant/spec_support/transactional"
     column id : Int64, primary: true
     column email : String
     column admin : Bool?
+    column price : Grant::Decimal128?, precision: 12, scale: 2
+    column rate : Grant::Decimal128?, precision: 18, scale: 4
+    column cost : Grant::Money?, precision: 12, scale: 2, currency: "USD"
     timestamps
   end
 
@@ -131,6 +134,17 @@ describe Grant::TestFixtures do
   end
 
   describe ".load" do
+    {"21.00", "21", "'21.00'"}.each do |written|
+      it "stores the amount written as #{written} in decimal and money columns" do
+        with_author_fixture("dana:\n  email: dana@example.com\n  price: #{written}\n  rate: #{written}\n  cost: #{written}\n") do |directory|
+          Grant::TestFixtures.load(directory, only: ["fx_authors"])
+        end
+        dana = fx_authors(:dana)
+        {dana.price.to_s, dana.rate.to_s, dana.cost.try(&.amount.to_s)}.should eq({"21.00", "21.0000", "21.00"})
+        FxAuthor.where(price: "21").ids.should eq([dana.id])
+      end
+    end
+
     it "inserts the labeled rows with hashed ids and fills the timestamps" do
       Grant::TestFixtures.load(FIXTURE_DIR)
 

@@ -348,7 +348,7 @@
       "library/public-method-has-spec": 5
     },
     "src/grant/aggregations.cr": {
-      "library/public-method-has-spec": 7,
+      "library/public-method-has-spec": 6,
       "library/public-return-type": 1
     },
     "src/grant/association_collection.cr": {
@@ -433,7 +433,6 @@
       "library/public-method-has-spec": 6
     },
     "src/grant/bulk_operations.cr": {
-      "library/public-method-has-spec": 3,
       "library/public-return-type": 1,
       "library/unchecked-cast": 1
     },
@@ -442,12 +441,12 @@
       "library/public-return-type": 1
     },
     "src/grant/columns.cr": {
-      "library/public-method-has-spec": 8,
+      "library/public-method-has-spec": 7,
       "library/public-return-type": 3,
       "library/unsynchronized-class-variable": 1
     },
     "src/grant/columns_helpers.cr": {
-      "library/public-method-has-spec": 4
+      "library/public-method-has-spec": 3
     },
     "src/grant/commit_callbacks.cr": {
       "library/public-method-has-spec": 1
@@ -501,12 +500,11 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/counter_cache.cr": {
-      "library/public-method-has-spec": 6,
+      "library/public-method-has-spec": 4,
       "library/unchecked-cast": 2
     },
     "src/grant/counters.cr": {
-      "library/public-method-has-spec": 1,
-      "library/unchecked-cast": 1
+      "library/public-method-has-spec": 1
     },
     "src/grant/database_configurations.cr": {
       "library/environment-read": 1,
@@ -669,11 +667,7 @@
     "src/grant/model_name.cr": {
       "library/public-method-has-spec": 2
     },
-    "src/grant/nested_attributes.cr": {
-      "library/public-return-type": 1
-    },
     "src/grant/normalization.cr": {
-      "library/public-method-has-spec": 1,
       "library/public-return-type": 2
     },
     "src/grant/notifications.cr": {
@@ -686,7 +680,7 @@
       "library/swallowed-rescue": 1
     },
     "src/grant/query/aggregations.cr": {
-      "library/public-method-has-spec": 7,
+      "library/public-method-has-spec": 6,
       "library/unchecked-cast": 1
     },
     "src/grant/query/assembler/base.cr": {
@@ -728,7 +722,7 @@
       "library/unsynchronized-class-variable": 1
     },
     "src/grant/query/builder.cr": {
-      "library/public-method-has-spec": 46,
+      "library/public-method-has-spec": 44,
       "library/public-return-type": 1,
       "library/typed-raise": 1,
       "library/unchecked-cast": 15
@@ -821,7 +815,7 @@
     "src/grant/query/where_composition.cr": {
       "library/public-method-has-spec": 19,
       "library/public-return-type": 1,
-      "library/unchecked-cast": 4
+      "library/unchecked-cast": 1
     },
     "src/grant/query_analysis.cr": {
       "library/public-method-has-spec": 4,
@@ -1032,7 +1026,7 @@
       "library/public-method-has-spec": 7
     },
     "src/grant/sharding/scatter_gather.cr": {
-      "library/public-method-has-spec": 3,
+      "library/public-method-has-spec": 2,
       "library/unchecked-cast": 1
     },
     "src/grant/sharding/shard_manager.cr": {

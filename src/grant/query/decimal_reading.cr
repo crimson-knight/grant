@@ -53,7 +53,51 @@ module Grant::Query::DecimalReading
     # character ("9.5" after "100.5").
     # collar: none, Builder#aggregate_rows and DecimalReading.value ask it; decimal_reading_spec.cr covers precision 18 and 19
     def text_on_sqlite? : Bool
-      kind.fixed? && precision > Grant::Converters::SQLITE_INTEGER_DIGITS
+      kind.fixed? && !integer_on_sqlite?
+    end
+
+    # Identifies a column that stores integer coefficients on SQLite.
+    # collar: none, the declaration walk checks both storage formats in decimal_scale_spec.cr.
+    def integer_on_sqlite? : Bool
+      kind.fixed? && precision <= Grant::Converters::SQLITE_INTEGER_DIGITS
+    end
+
+    # Returns the scale of a stored integer coefficient, including scale zero.
+    # collar: none, Aggregate queries use this declaration. decimal_scale_spec.cr tests precisions 18 and 19.
+    def coefficient_scale(on_sqlite : Bool) : UInt8?
+      scale if on_sqlite && integer_on_sqlite?
+    end
+
+    # Converts a mean of stored values to a mean of amounts, keeping fractions
+    # smaller than the last digit of the column.
+    # collar: none, Builder#avg calls this on the declaration. decimal_scale_spec.cr checks every legal shape.
+    def average(stored : Float64?, on_sqlite : Bool) : Float64?
+      return unless stored
+      places = coefficient_scale(on_sqlite)
+      places ? stored / (10_u64 ** places) : stored
+    end
+
+    # Converts one amount to the units of a comparison, assignment or delta.
+    # Floats take the shortest round-tripping spelling before scaling. Server
+    # numeric comparisons keep extra digits. An explicit Decimal128 or Money
+    # retains the exact rescale contract of the column converter.
+    # collar: none, The model binds through this declaration. decimal_scale_spec.cr checks valid and inexact amounts.
+    def comparison(value : Grant::Columns::Type, on_sqlite : Bool) : Grant::Columns::Type
+      return value unless integer_on_sqlite?
+      amount = if value.is_a?(Grant::Decimal128)
+                 value.rescale(scale.to_i32)
+               elsif value.is_a?(Grant::Money)
+                 value.amount.rescale(scale.to_i32)
+               elsif value.is_a?(Number) || value.is_a?(String)
+                 Grant::Decimal128.parse(value.to_s)
+               else
+                 return value
+               end
+      if places = coefficient_scale(on_sqlite)
+        amount.rescale(places.to_i32).coefficient.to_i64
+      else
+        amount.to_s
+      end
     end
   end
 
@@ -65,6 +109,16 @@ module Grant::Query::DecimalReading
     qualifier, _, column = field.rpartition('.')
     owner = qualifier.empty? || qualifier == model.table_name ? model : JoinedColumns.model_for(model.name, qualifier)
     owner ? owner.__decimal_declaration(column) : Declaration.new
+  end
+
+  # What a condition on *field* was given, out of the value it binds: SQLite
+  # compares 1999 for 19.99, and a new record takes the amount.
+  @[TypeOnce]
+  # collar: none, Finders#scope_attributes calls it; decimal_comparison_spec.cr creates a record from each kind of condition
+  def self.amount_text(model : Grant::Base.class, field : String, bound : Grant::Columns::Type) : Grant::Columns::Type
+    return bound unless bound.is_a?(Int64)
+    shape = declaration(model, field)
+    shape.integer_on_sqlite? ? Grant::Decimal128.new(bound.to_i128, shape.scale.to_i32).to_s : bound
   end
 
   # The same for each of *fields*, in their order.

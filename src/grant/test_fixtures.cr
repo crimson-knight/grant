@@ -67,6 +67,9 @@ module Grant::TestFixtures
   # Namespace of the v5 UUIDs derived from labels.
   UUID_NAMESPACE = UUID.new("3e2f9a4c-58a8-5f4e-b3f0-0c9f0b7d1e11")
 
+  # What a column of the model stores for a value: SQLite keeps 19.99 as 1999.
+  alias StoredValue = Proc(String, Grant::Columns::Type, Grant::Columns::Type)
+
   # What `fixtures` records for each set.
   record Registration,
     name : String,
@@ -75,7 +78,8 @@ module Grant::TestFixtures
     primary_key : String,
     uuid_key : Bool,
     columns : Array(String),
-    adapter : Proc(Grant::Adapter::Base)
+    adapter : Proc(Grant::Adapter::Base),
+    stored : StoredValue
 
   # One labeled row, its values already typed for binding.
   record Row, label : String, values : Hash(String, Grant::Columns::Type)
@@ -101,7 +105,8 @@ module Grant::TestFixtures
         primary_key: {{model}}.primary_name || "id",
         uuid_key: {{model}}.primary_type.to_s.includes?("UUID"),
         columns: {{model}}.fields,
-        adapter: ->{ {{model}}.adapter.as(Grant::Adapter::Base) })
+        adapter: ->{ {{model}}.adapter.as(Grant::Adapter::Base) },
+        stored: Grant::TestFixtures::StoredValue.new { |column, value| {{model}}.__decimal_operand(column, value) })
 
       def {{name.id}}(label : Symbol | String) : {{model}}
         {{model}}.find!(Grant::TestFixtures.id_for({{name.stringify}}, label))
@@ -111,8 +116,9 @@ module Grant::TestFixtures
 
   # :nodoc:
   def self.register(name : String, model_name : String, table : String, primary_key : String,
-                    uuid_key : Bool, columns : Array(String), adapter : Proc(Grant::Adapter::Base)) : Nil
-    @@registrations[name] = Registration.new(name, model_name, table, primary_key, uuid_key, columns, adapter)
+                    uuid_key : Bool, columns : Array(String), adapter : Proc(Grant::Adapter::Base),
+                    stored : StoredValue) : Nil
+    @@registrations[name] = Registration.new(name, model_name, table, primary_key, uuid_key, columns, adapter, stored)
   end
 
   # The id `label` gets: the CRC32 of the label modulo `MAX_ID`, from 0 (the
@@ -200,7 +206,7 @@ module Grant::TestFixtures
     elsif key == registration.primary_key && registration.uuid_key && node.raw.is_a?(String)
       values[key] = UUID.new(node.as_s)
     else
-      values[key] = typed(node)
+      values[key] = registration.stored.call(key, typed(node))
     end
   end
 

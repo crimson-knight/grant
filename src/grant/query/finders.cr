@@ -91,6 +91,7 @@ module Grant::Query::Finders(Model)
     attrs
   end
 
+  # collar: none, scope_attributes calls it. decimal_comparison_spec.cr and decimal_entry_points_spec.cr check the records.
   private def collect_equality_attributes(fields : Array(Grant::Query::WhereField), into attrs : Hash(String, Grant::Columns::Type)) : Nil
     fields.each do |condition|
       next unless condition.is_a?(NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type))
@@ -100,7 +101,7 @@ module Grant::Query::Finders(Model)
       next if value.nil?
 
       if column = own_column_name(condition[:field])
-        attrs[column] = value
+        attrs[column] = Grant::Query::DecimalReading.amount_text(Model, column, value)
       end
     end
   end

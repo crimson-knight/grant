@@ -73,7 +73,7 @@ class Grant::Query::Builder(Model)
     return empty_aggregate_count if is_none?
 
     if should_chunk_in?
-      if distinct || group_fields.any? || @limit || @offset
+      if restricted_chunk_aggregate?(distinct)
         raise ArgumentError.new("count(column) with a chunked IN list cannot preserve distinct, group, limit or offset")
       end
       total = 0_i64
@@ -104,8 +104,9 @@ class Grant::Query::Builder(Model)
   @[TypeOnce]
   def sum(column : Symbol | String) : SumResult
     name = column.to_s
-    if shape = exact_decimal_shape(name)
-      return exact_decimal_sum(name, shape[0], shape[1])
+    shape = exact_decimal_shape(name)
+    if shape.kind.fixed?
+      return exact_decimal_sum(name, shape)
     end
     kind = numeric_kind(name)
     zero = zero_sum(kind)
@@ -134,12 +135,17 @@ class Grant::Query::Builder(Model)
   # ```
   def sum(column : Symbol | String, as type : T.class) : T forall T
     raise ArgumentError.new("sum(as:) returns one value; use sum(column) on a grouped relation") unless group_fields.empty?
-    {% if T == Grant::Decimal128 %}
-      if shape = exact_decimal_shape(column.to_s)
-        total = exact_decimal_sum(column.to_s, shape[0], shape[1])
-        return total if total.is_a?(Grant::Decimal128)
+    shape = exact_decimal_shape(column.to_s)
+    if shape.kind.fixed? && (type == Grant::Decimal128 || shape.coefficient_scale(Model.adapter.sqlite?))
+      total = exact_decimal_sum(column.to_s, shape)
+      if total.is_a?(Grant::Decimal128)
+        {% if T == Grant::Decimal128 %}
+          return total
+        {% else %}
+          return numeric_from_text(total.to_s, type)
+        {% end %}
       end
-    {% end %}
+    end
     return numeric_from_text("0", type) if is_none?
 
     if should_chunk_in?
@@ -161,15 +167,17 @@ class Grant::Query::Builder(Model)
       return group_fields.empty? ? nil : empty_aggregate_hash(Float64?)
     end
 
+    shape = exact_decimal_shape(name)
+    on_sqlite = Model.adapter.sqlite?
     if should_chunk_in?
-      return chunked_average(name)
+      return shape.average(chunked_average(name), on_sqlite)
     end
 
     rows = with_index_hint_fallback { |query| query.aggregate_rows("AVG", name, :double, distinct?) }
     if group_fields.empty?
-      average_value(rows.first?.try(&.[1]))
+      average_value(rows.first?.try(&.[1]), shape, on_sqlite)
     else
-      grouped_values(rows, Float64?) { |value| average_value(value) }
+      grouped_values(rows, Float64?) { |value| average_value(value, shape, on_sqlite) }
     end
   end
 
@@ -360,26 +368,14 @@ class Grant::Query::Builder(Model)
     {% end %}
   end
 
-  # `{precision, scale}` of *column* when it is a `Grant::Decimal128` or
-  # `Grant::Money` column of this model, else nil.
+  # Uses the same column declaration as pluck, including qualified names.
   @[TypeOnce]
-  private def exact_decimal_shape(column : String) : {Int32, Int32}?
-    parts = column.split('.')
-    return unless parts.size == 1 || (parts.size == 2 && parts[0] == Model.table_name)
-
-    {% begin %}
-  case parts.last
-  {% for ivar in Model.instance_vars %}
-    {% ann = ivar.annotation(Grant::Column) %}
-    {% if ann && ann[:exact_decimal] %}
-  when {{ivar.name.stringify}}
-    { {{ann[:precision]}}, {{ann[:scale]}} }
-    {% end %}
-  {% end %}
-  else
-    nil
-  end
-  {% end %}
+  private def exact_decimal_shape(column : String) : Grant::Query::DecimalReading::Declaration
+    declaration = Grant::Query::DecimalReading.declaration(Model, column)
+    if declaration.text_on_sqlite? && column.includes?('.') && !column.starts_with?("#{Model.table_name}.")
+      return Grant::Query::DecimalReading::Declaration.new
+    end
+    declaration
   end
 
   # The exact sum of a decimal column at its *scale*. PostgreSQL and MySQL
@@ -389,25 +385,26 @@ class Grant::Query::Builder(Model)
   # values are read and added as `Grant::Decimal128`, which raises
   # `Grant::Decimal128::OverflowError` past 38 digits.
   @[TypeOnce]
-  private def exact_decimal_sum(column : String, precision : Int32, scale : Int32) : SumResult
+  private def exact_decimal_sum(column : String, shape : Grant::Query::DecimalReading::Declaration) : SumResult
+    scale = shape.scale.to_i32
     zero = Grant::Decimal128.new(0, scale)
     if is_none?
       return group_fields.empty? ? zero : empty_aggregate_hash(SumValue)
     end
 
-    stored_as_integer = Model.adapter.sqlite? && precision <= 18
-    if Model.adapter.sqlite? && !stored_as_integer
+    on_sqlite = Model.adapter.sqlite?
+    stored_as_integer = !shape.coefficient_scale(on_sqlite).nil?
+    if on_sqlite && !stored_as_integer
       raise ArgumentError.new("sum of #{column} on a grouped relation is not exact on SQLite (a TEXT decimal column); sum each group's rows") unless group_fields.empty?
       total = zero
-      pluck(column).each do |row|
-        value = row.first
+      pluck_one(column).each do |value|
         total += Grant::Decimal128.parse(value.to_s).rescale(scale) unless value.nil?
       end
       return total
     end
 
     if should_chunk_in?
-      raise ArgumentError.new("sum with a chunked IN list cannot preserve group, limit, offset or distinct") if group_fields.any? || @limit || @offset || distinct?
+      raise ArgumentError.new("sum with a chunked IN list cannot preserve group, limit, offset or distinct") if restricted_chunk_aggregate?(distinct?)
       total = zero
       each_in_chunk do |chunk_query|
         text = chunk_query.aggregate_rows("SUM", column, :text, false).first?.try(&.[1])
@@ -464,8 +461,8 @@ class Grant::Query::Builder(Model)
   end
 
   @[TypeOnce]
-  private def average_value(value : Grant::Columns::Type) : Float64?
-    value.is_a?(Float) ? value.to_f64 : nil
+  private def average_value(value : Grant::Columns::Type, shape : Grant::Query::DecimalReading::Declaration, on_sqlite : Bool) : Float64?
+    shape.average(value.to_f64, on_sqlite) if value.is_a?(Float)
   end
 
   # Converts the database's text form of a number to exactly *type*.
@@ -511,6 +508,11 @@ class Grant::Query::Builder(Model)
 
   # ---- IN-list chunking -----------------------------------------------------
 
+  # Each partition must contribute every matching row exactly once.
+  private def restricted_chunk_aggregate?(distinct : Bool) : Bool
+    distinct || !group_fields.empty? || !@limit.nil? || !@offset.nil?
+  end
+
   {% if Grant::BIG_DECIMAL_SUPPORT %}
     # The running total of the chunk sums: an exact decimal.
     private alias ChunkTotal = BigDecimal
@@ -544,7 +546,7 @@ class Grant::Query::Builder(Model)
 
   @[TypeOnce]
   private def chunked_decimal_total(column : String) : ChunkTotal
-    if group_fields.any? || @limit || @offset || distinct?
+    if restricted_chunk_aggregate?(distinct?)
       raise ArgumentError.new("sum with a chunked IN list cannot preserve group, limit, offset or distinct")
     end
     total = empty_chunk_total
@@ -567,7 +569,7 @@ class Grant::Query::Builder(Model)
 
   @[TypeOnce]
   private def chunked_average(column : String) : Float64?
-    if group_fields.any? || @limit || @offset || distinct?
+    if restricted_chunk_aggregate?(distinct?)
       raise ArgumentError.new("avg with a chunked IN list cannot preserve group, limit, offset or distinct")
     end
     total = empty_chunk_total

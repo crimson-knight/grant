@@ -488,14 +488,12 @@ class Grant::Query::Builder(Model)
   # This overload keeps nil inside the list semantics without passing an
   # unsupported Array(Union(...)) value through the DB driver.
   def and_in!(field : Symbol | String, values : Array, negated : Bool = false) : self
-    coerced = Model.coerce_exact_decimal_value(field.to_s, values)
-    values = coerced if coerced.is_a?(Array)
     and_array(field.to_s, negated ? :nin : :in, values)
   end
 
   private def and_array(field : String, operator : Symbol, values : Array) : self
     has_nil = values.any?(Nil)
-    values_without_nil = values.compact
+    values_without_nil = Model.coerce_exact_decimal_value(field, values).compact
 
     if values_without_nil.empty?
       if has_nil
@@ -624,14 +622,12 @@ class Grant::Query::Builder(Model)
   # Adds an OR `IN`/`NOT IN` condition. A nullable array becomes one grouped
   # predicate, so a following condition cannot split its NULL branch.
   def or_in!(field : Symbol | String, values : Array, negated : Bool = false) : self
-    coerced = Model.coerce_exact_decimal_value(field.to_s, values)
-    values = coerced if coerced.is_a?(Array)
     or_array(field.to_s, negated ? :nin : :in, values)
   end
 
   private def or_array(field : String, operator : Symbol, values : Array) : self
     has_nil = values.any?(Nil)
-    values_without_nil = values.compact
+    values_without_nil = Model.coerce_exact_decimal_value(field, values).compact
 
     if values_without_nil.empty?
       if has_nil

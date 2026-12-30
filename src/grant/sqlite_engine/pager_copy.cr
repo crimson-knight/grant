@@ -21,24 +21,61 @@ module Grant::SQLiteEngine
     # WAL-mode database whose page size differs from the source's, as C does.
     def replace_contents_with(source : Pager, *, counts_on : Bool = false) : Nil
       raise Error.new("source and destination must be distinct") if same?(source)
-      raise Error.new("destination database is in use") if @in_write_transaction || @read_depth > 0
+      if refusal = CopyPath.conflict(@in_write_transaction || @read_depth > 0)
+        raise refusal
+      end
       raise Busy.new if source.in_write_transaction?
       source.with_read_lock do
+        begin_copy(source)
         if source.page_count == 0
-          own_page_size = @page_size > 0 ? @page_size : @new_page_size
-          blank = Pager.open_read_write(MemoryFileSystem.new, ":memory:", page_size: own_page_size)
+          blank = Pager.open_read_write(MemoryFileSystem.new, ":memory:", page_size: @page_size)
           blank.begin_write
           blank.commit
           copy_pages_of(blank, counts_on)
         else
           copy_pages_of(source, counts_on)
         end
+      ensure
+        rollback if @in_write_transaction
+      end
+    end
+
+    # Another restore or VACUUM can change the destination between reads.
+    # The write transaction refreshes page 1 and creates it for an empty file.
+    private def begin_copy(source : Pager) : Nil
+      previous_size = @new_page_size
+      begin
+        @new_page_size = source.page_size if source.page_count > 0
+        begin_write
+      ensure
+        @new_page_size = previous_size
+      end
+    end
+
+    private enum CopyPath : UInt8
+      WritePages
+      RewriteFile
+
+      # Refuses an active destination before attempting to take its writer.
+      def self.conflict(active : Bool) : Error?
+        Error.new("destination database is in use") if active
+      end
+
+      # Chooses from the locked snapshot. A WAL can store only its own page size.
+      def self.choose(target : UInt32, source : UInt32, wal : Bool, reading : Bool) : CopyPath | Error
+        if refusal = conflict(reading)
+          return refusal
+        end
+        return WritePages if target == source
+        return ReadOnlyDatabase.new if wal
+        RewriteFile
       end
     end
 
     private def copy_pages_of(source : Pager, counts_on : Bool) : Nil
-      if @page_count > 0 && @page_size != source.page_size
-        raise ReadOnlyDatabase.new if wal_mode?
+      path = CopyPath.choose(current_page_size, source.current_page_size, wal_mode?, @read_depth > 0)
+      raise path if path.is_a?(Error)
+      if path.rewrite_file?
         rewrite_with_pages_of(source, counts_on)
       else
         write_pages_of(source, counts_on)
@@ -50,9 +87,6 @@ module Grant::SQLiteEngine
     # which takes the source's): an ordinary write transaction that changes
     # every page, so the rollback journal or the WAL makes it atomic.
     private def write_pages_of(source : Pager, counts_on : Bool) : Nil
-      page_size_for_new_database = @new_page_size
-      @new_page_size = source.page_size if @page_count == 0
-      begin_write
       begin
         change_counter, schema_cookie = counters_for_copy(source, counts_on)
         last_page = source.page_count
@@ -68,12 +102,7 @@ module Grant::SQLiteEngine
         put_u32(page_one, SCHEMA_COOKIE_OFFSET, schema_cookie)
         mark_file_format(page_one)
         commit
-      rescue error
-        rollback
-        @new_page_size = page_size_for_new_database
-        raise error
       end
-      @new_page_size = page_size_for_new_database
       @cache.reject! { |page_number, _| page_number > @page_count }
       @rightmost_path_hint = nil
       @generation += 1
@@ -133,7 +162,6 @@ module Grant::SQLiteEngine
     private def rewrite_with_pages_of(source : Pager, counts_on : Bool) : Nil
       file = writer_file
       file_system = writer_file_system
-      begin_write
       journal_path = RollbackJournal.path_for(@path)
       journal_written = false # ameba:disable Lint/UselessAssign (read in the ensure below)
       begin

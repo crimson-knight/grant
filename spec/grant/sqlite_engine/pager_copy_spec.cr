@@ -80,3 +80,61 @@ describe Grant::SQLiteEngine::Pager do
     end
   end
 end
+
+class Grant::SQLiteEngine::Pager
+  # Reports the private decision without opening a database.
+  def self.copy_answer(target : UInt32, source : UInt32, wal : Bool, reading : Bool) : String
+    path = CopyPath.choose(target, source, wal, reading)
+    return "#{path.class}: #{path.message}" if path.is_a?(Error)
+    path.to_s
+  end
+end
+
+private module CopyWalk
+  LIST_OF_SIZES = {512_u32, 1024_u32, 2048_u32, 4096_u32, 8192_u32, 16384_u32, 32768_u32, 65536_u32}
+
+  def self.check_budget(steps : UInt16, bytes : UInt64) : Nil
+    raise ArgumentError.new("restore walk exceeded 256 decisions") if steps > 256
+    raise ArgumentError.new("restore walk exceeded 2 GB allocated") if bytes > 2_000_000_000_u64
+  end
+end
+
+describe "restoring from the locked page size" do
+  it "leaves an active reader alone, writes equal pages, rewrites a journal or refuses a WAL mismatch" do
+    started = GC.stats.total_bytes
+    steps = 0_u16
+    CopyWalk::LIST_OF_SIZES.each do |target|
+      CopyWalk::LIST_OF_SIZES.each do |source|
+        {false, true}.each do |wal|
+          {false, true}.each do |reading|
+            steps += 1
+            CopyWalk.check_budget(steps, GC.stats.total_bytes - started)
+            # An active statement must retain its snapshot. Otherwise the
+            # whole backup must fit the WAL or replace the journaled file.
+            rule, expected = if reading
+                               {"an active reader keeps its snapshot", "Grant::SQLiteEngine::Error: destination database is in use"}
+                             elsif source != target && wal
+                               {"a WAL mismatch leaves the file unchanged", "Grant::SQLiteEngine::ReadOnlyDatabase: attempt to write a readonly database"}
+                             elsif source != target
+                               {"a different size replaces the journaled file", "RewriteFile"}
+                             else
+                               {"equal sizes write pages", "WritePages"}
+                             end
+            actual = Grant::SQLiteEngine::Pager.copy_answer(target, source, wal, reading)
+            unless actual == expected
+              fail "#{rule} (target #{target}, source #{source}, WAL #{wal}, reader #{reading}): expected #{expected}, got #{actual}"
+            end
+          end
+        end
+      end
+    end
+    CopyWalk.check_budget(steps, GC.stats.total_bytes - started)
+    steps.should eq(256_u16)
+  end
+
+  it "accepts the last decision and byte and stops one past each" do
+    CopyWalk.check_budget(256_u16, 2_000_000_000_u64)
+    expect_raises(ArgumentError, "restore walk exceeded 256 decisions") { CopyWalk.check_budget(257_u16, 0_u64) }
+    expect_raises(ArgumentError, "restore walk exceeded 2 GB allocated") { CopyWalk.check_budget(1_u16, 2_000_000_001_u64) }
+  end
+end

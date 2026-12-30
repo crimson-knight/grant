@@ -105,6 +105,12 @@ jobs:
           crystal: 1.21.0
       - name: Install shards
         run: shards install --frozen --skip-postinstall --skip-executables
+      - name: Let the grant user create scratch databases
+        # The specs that need two real shards create and drop their own databases.
+        run: |
+          mysql -h 127.0.0.1 -P 3306 -u root -ppassword <<'SQL'
+          GRANT ALL PRIVILEGES ON *.* TO 'grant'@'%';
+          SQL
       - name: Run MySQL sharding tests
         timeout-minutes: 30
         run: scripts/spec-groups.sh --only spec/grant/sharding --only spec/grant/composite mysql

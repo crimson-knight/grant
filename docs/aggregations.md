@@ -49,6 +49,18 @@ avg_premium_order = Order.where("total > ?", 100).avg(:total)  # => 250.75
 no_avg = Order.where(id: -1).avg(:total)  # => nil
 ```
 
+For a Product with `column price : Grant::Decimal128?, precision: 18, scale: 4`,
+the average is in price units on every database. With prices 9.50, 19.99,
+and 100.50, the result rounded to cents is 43.33.
+
+```crystal
+Product.avg(:price).try(&.round(2)) # => 43.33
+```
+
+`average` is an alias for `avg`. Both return a `Float64` for a single average
+and skip NULL amounts. An empty set or a set containing only NULLs gives
+`nil`. For a Money column, filter by currency before averaging.
+
 ### Minimum
 
 Find the minimum value of a column:
@@ -354,3 +366,32 @@ coordinator.add(Product.async_avg(:price))
 
 results = coordinator.await_all
 ```
+
+### Written SQL and decimal amounts
+
+For a Decimal128 or Money column with up to 18 digits, SQLite stores whole
+numbers in units of the last decimal place. At scale 4 the amount 1.0000 is
+stored as 10000. In a written SQL assignment such as
+`update_all("price = price + 1")`, adding 1 adds 0.0001 on SQLite.
+PostgreSQL and MySQL store the amount itself. For a placeholder in a WHERE
+or HAVING fragment, use `Product.coerce_exact_decimal_value("price", amount)`
+to bind the amount in the column's storage units.
+
+Pass amounts directly to structured filters and assignments. Check existing
+rows against the original records. The upgrade changes future operations and
+leaves previously stored values in place.
+
+For every Money column, use `Grant::Money` for a bulk write or a direct column
+assignment. Grant writes the amount and its currency together, including
+when it saves a default or updates an existing row during import. Passing
+`nil` clears a nullable value and its separate currency code. A replacement
+can change a separate currency. A fixed currency stays the same. Check
+the amount and code together when reviewing older rows.
+
+On SQLite, columns with 19 to 38 digits still hold amounts as text.
+Ordering or filtering by range can put 100.00 before 9.50.
+
+For arithmetic on a Money column, give `update_counters` a Money delta in
+the current currency. Grant checks the selected balances in the write
+transaction. A different currency raises `ArgumentError` and leaves the
+selected balances unchanged.

@@ -52,11 +52,13 @@ require "../../support/statement_recorder"
     column id : Int64, primary: true
     column nat_author_id : Int64?
     column bio : String?
+    column label : String?
   end
 
   class NatPublisher < Grant::Base
     connection {{ adapter_literal }}
     table nat_publishers
+    column city : String?
     column id : Int64, primary: true
     column name : String?
     has_many :nat_leaflets, class_name: NatLeaflet, foreign_key: :nat_publisher_id, validate: false
@@ -84,13 +86,59 @@ require "../../support/statement_recorder"
     belongs_to :nat_publisher, class_name: NatPublisher, foreign_key: nat_publisher_id : Int64?, optional: true
     has_many :nat_articles, class_name: NatArticle, foreign_key: :nat_magazine_id
     has_one :nat_cover, class_name: NatCover, foreign_key: :nat_magazine_id
+    has_many :covers, class_name: NatCover, foreign_key: :nat_magazine_id
+    accepts_nested_attributes_for covers : NatCover
     accepts_nested_attributes_for nat_publisher : NatPublisher, allow_destroy: true
-    accepts_nested_attributes_for nat_articles : NatArticle
+    accepts_nested_attributes_for nat_articles : NatArticle, allow_destroy: true
     accepts_nested_attributes_for nat_cover : NatCover
     enable_nested_saves
   end
 
+  class NatAutoMagazine < Grant::Base
+    connection {{ adapter_literal }}
+    table nat_magazines
+    column id : Int64, primary: true
+    column title : String?
+    belongs_to :nat_publisher, class_name: NatPublisher, foreign_key: nat_publisher_id : Int64?, optional: true, autosave: true
+    has_many :nat_articles, class_name: NatArticle, foreign_key: :nat_magazine_id, autosave: true
+    has_one :nat_cover, class_name: NatCover, foreign_key: :nat_magazine_id, autosave: true
+    accepts_nested_attributes_for nat_articles : NatArticle
+    accepts_nested_attributes_for nat_cover : NatCover
+    accepts_nested_attributes_for nat_publisher : NatPublisher
+    enable_nested_saves
+  end
+
+  # Exercises the generated methods directly, as in the manual guide.
+  class NatManualMagazine < Grant::Base
+    connection {{ adapter_literal }}
+    table nat_magazines
+    column id : Int64, primary: true
+    column title : String?
+    has_many :nat_articles, class_name: NatArticle, foreign_key: :nat_magazine_id
+    has_one :nat_cover, class_name: NatCover, foreign_key: :nat_magazine_id
+    accepts_nested_attributes_for nat_articles : NatArticle
+    accepts_nested_attributes_for nat_cover : NatCover
+
+    # Tries each association once and reports both results.
+    def store_children : {Bool, Bool}
+      {save_nested_nat_articles, save_nested_nat_cover}
+    end
+  end
+
   class NatArticle < Grant::Base
+    class_property? refusing = false
+    before_save :refuse
+    before_destroy :refuse
+    class_property refused : NatArticle?
+    column tags : Array(String)?, converter: Grant::Converters::Json(Array(String), String), column_type: "TEXT"
+
+    # Lets the first article through during a partial save.
+    private def refuse : Nil
+      return unless NatArticle.refusing? && title != "Lead"
+      NatArticle.refused = self
+      abort!("refused")
+    end
+
     connection {{ adapter_literal }}
     table nat_articles
     column id : Int64, primary: true
@@ -102,8 +150,15 @@ require "../../support/statement_recorder"
     connection {{ adapter_literal }}
     table nat_covers
     column id : Int64, primary: true
-    column nat_magazine_id : Int64?
+    belongs_to :nat_magazine, class_name: NatMagazine, foreign_key: nat_magazine_id : Int64?
     column color : String?
+    class_property? refusing = false
+    before_save :refuse
+
+    # Refuses a write after required-owner validation.
+    private def refuse : Nil
+      abort!("refused") if NatCover.refusing?
+    end
   end
 
   class NatLeaflet < Grant::Base
@@ -187,6 +242,8 @@ private def nat_publishers : Array({Int64?, String?})
   NatPublisher.order(:id).map { |publisher| {publisher.id, publisher.name} }
 end
 
+NAT_NOT_ASSOCIATED = "Nested record is not associated with this record"
+
 NAT_NOT_FOUND = "Associated record not found for update_only nested attributes"
 
 private def nat_errors(record : Grant::Base) : Array({String, String})
@@ -222,6 +279,21 @@ private def nat_marked_publisher : NatPublisher
   publisher = NatPublisher.create!(name: "Acme")
   publisher.mark_for_destruction
   publisher
+end
+
+private def nat_refuses_empty_parent(owner : NatMagazine) : Nil
+  held = owner.nat_publisher.should_not be_nil
+  key = owner.nat_publisher_id
+  pending = owner.nested_attributes_data
+  pending.has_key?("nat_publisher").should be_true
+  error = expect_raises(ArgumentError, "An empty list does not take back a submitted nat_publisher.") do
+    owner.nat_publisher_attributes = [] of Hash(String, String)
+  end
+  error.message.should eq("An empty list does not take back a submitted nat_publisher. Assign nat_magazine.nat_publisher, or call reload to read the record again.")
+  owner.nat_publisher.should be(held)
+  owner.nat_publisher_id.should eq(key)
+  owner.nat_publisher_nested_attributes.should eq(pending["nat_publisher"])
+  owner.nested_attributes_data.should eq(pending)
 end
 
 describe "nested attributes" do
@@ -265,7 +337,10 @@ describe "nested attributes" do
         {title: "keep me", body: "y"},
       ]
 
-      author.save.should be_true
+      validation = StatementRecorder.statements { author.valid?.should be_true }
+      StatementRecorder.count(validation, "SELECT", "nat_posts").should eq(0)
+      write = StatementRecorder.statements { author.save.should be_true }
+      StatementRecorder.count(write, "SELECT", "nat_posts").should eq(0)
       NatPost.where(nat_author_id: author.id).select.map(&.title.to_s).should eq(["keep me"])
     end
 
@@ -284,20 +359,22 @@ describe "nested attributes" do
       other = NatAuthor.create!(name: "b")
       foreign = NatPost.create!(nat_author_id: other.id, title: "theirs", body: "b")
 
-      error = expect_raises(Grant::RecordNotFound) do
+      message = "Couldn't find NatPost with id=#{foreign.id} for NatAuthor with id=#{author.id}"
+      error = expect_raises(Grant::RecordNotFound, message) do
         author.nat_posts_attributes = [{id: foreign.id, title: "hijacked"}]
       end
-      error.message.to_s.should contain("NatPost")
-      error.message.to_s.should contain(foreign.id.to_s)
+      error.message.should eq(message)
       NatPost.find!(foreign.id).title.should eq("theirs")
     end
 
     it "raises for an id that does not exist at all" do
       author = NatAuthor.create!(name: "a")
 
-      expect_raises(Grant::RecordNotFound) do
+      message = "Couldn't find NatPost with id=999999 for NatAuthor with id=#{author.id}"
+      error = expect_raises(Grant::RecordNotFound, message) do
         author.nat_posts_attributes = [{id: 999_999, title: "ghost"}]
       end
+      error.message.should eq(message)
     end
 
     it "resolves all ids with one IN query" do
@@ -310,7 +387,10 @@ describe "nested attributes" do
       end
 
       StatementRecorder.count(statements, "SELECT", "nat_posts").should eq(1)
-      author.save.should be_true
+      validation = StatementRecorder.statements { author.valid?.should be_true }
+      StatementRecorder.count(validation, "SELECT", "nat_posts").should eq(1)
+      write = StatementRecorder.statements { author.save(validate: false).should be_true }
+      StatementRecorder.count(write, "SELECT", "nat_posts").should eq(1)
       NatPost.where(nat_author_id: author.id).select.map(&.title.to_s).sort!.should eq(["edited p0", "edited p1", "edited p2"])
     end
 
@@ -323,7 +403,8 @@ describe "nested attributes" do
       author.nat_posts_attributes = [{id: target.id, title: "changed"}]
       statements = StatementRecorder.statements { author.save.should be_true }
 
-      StatementRecorder.count(statements, "SELECT", "nat_posts").should eq(0)
+      StatementRecorder.count(statements, "SELECT", "nat_posts").should eq(2)
+      statements.count { |sql| sql.includes?("nat_posts") && sql.upcase.includes?(" IN (") }.should eq(2)
       NatPost.find!(target.id).title.should eq("changed")
     end
   end
@@ -378,7 +459,7 @@ describe "nested attributes" do
 
       book.save.should be_true
 
-      publisher = NatPublisher.find_by(name: "Acme").not_nil!
+      publisher = NatPublisher.find_by(name: "Acme").should_not be_nil
       book.nat_publisher_id.should eq(publisher.id)
       NatBook.find!(book.id).nat_publisher_id.should eq(publisher.id)
     end
@@ -422,9 +503,11 @@ describe "nested attributes" do
       book = NatBook.create!(title: "Guide", nat_publisher_id: mine.id)
 
       book = NatBook.find!(book.id)
-      expect_raises(Grant::RecordNotFound) do
+      message = "Couldn't find NatPublisher with id=#{theirs.id} for NatBook with id=#{book.id}"
+      error = expect_raises(Grant::RecordNotFound, message) do
         book.nat_publisher_attributes = {id: theirs.id, name: "hijacked"}
       end
+      error.message.should eq(message)
       NatPublisher.find!(theirs.id).name.should eq("theirs")
     end
 
@@ -660,9 +743,11 @@ describe "nested attributes" do
       publisher = NatPublisher.create!(name: "Zenith")
       leaflet = NatLeaflet.create!(title: "Small")
       leaflet.nat_publisher_attributes = {name: "Acme"}
-      expect_raises(Grant::RecordNotFound, "Couldn't find NatPublisher with id=#{publisher.id} for NatLeaflet with id=#{leaflet.id}") do
+      message = "Couldn't find NatPublisher with id=#{publisher.id} for NatLeaflet with id=#{leaflet.id}"
+      error = expect_raises(Grant::RecordNotFound, message) do
         leaflet.nat_publisher_attributes = {id: publisher.id, name: "Acme"}
       end
+      error.message.should eq(message)
 
       leaflet.save.should be_true
 
@@ -771,7 +856,8 @@ describe "nested attributes" do
       leaflet = NatLeaflet.create!(title: "Small")
       leaflet.nat_publisher_attributes = {name: "Acme"}
       leaflet.nat_publisher_id = NatPublisher.create!(name: "Zenith").id
-      leaflet.reload_nat_publisher.not_nil!.mark_for_destruction
+      new_publisher = leaflet.reload_nat_publisher.should_not be_nil
+      new_publisher.mark_for_destruction
 
       leaflet.save.should be_true
 
@@ -889,9 +975,9 @@ describe "nested attributes" do
       magazine = NatMagazine.new(title: "Weekly")
       magazine.nat_publisher_attributes = {name: ""}
 
-      error = expect_raises(Grant::RecordInvalid, "can't be blank") { magazine.save! }
-
-      error.message.to_s.scan("can't be blank").size.should eq(1)
+      message = "Validation failed: Nat publisher name can't be blank"
+      error = expect_raises(Grant::RecordInvalid, message) { magazine.save! }
+      error.message.should eq(message)
       nat_publishers.should be_empty
       NatMagazine.count.should eq(0)
     end
@@ -998,9 +1084,11 @@ describe "nested attributes" do
       leaflet.nat_publisher_attributes = {name: "Zenith"}
       leaflet.save
       leaflet.errors["nat_publisher"].should eq(["Associated record not found for update_only nested attributes"])
-      expect_raises(Grant::RecordNotFound, "Couldn't find NatPublisher with id=#{publisher.id} for NatLeaflet") do
+      message = "Couldn't find NatPublisher with id=#{publisher.id} for NatLeaflet with id=#{leaflet.id}"
+      error = expect_raises(Grant::RecordNotFound, message) do
         leaflet.nat_publisher_attributes = {id: publisher.id, name: "Zenith"}
       end
+      error.message.should eq(message)
       nat_publishers.should be_empty
       leaflet.nat_publisher_id.should be_nil
     end
@@ -1025,12 +1113,771 @@ describe "nested attributes" do
     end
   end
 
+  describe "a record that is saved again" do
+    it "stores a new has_many and a new has_one record once beside a missing parent" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {id: "", _destroy: true}
+      magazine.nat_articles_attributes = [{title: "Lead"}]
+      magazine.nat_cover_attributes = {color: "blue"}
+
+      3.times do
+        magazine.save
+        nat_errors(magazine).should eq([{"nat_publisher", NAT_NOT_ASSOCIATED}])
+      end
+
+      NatArticle.all.map(&.title).should eq(["Lead"])
+      NatCover.all.map(&.color).should eq(["blue"])
+      magazine.nat_articles_nested_attributes.should be_nil
+      magazine.nat_cover_nested_attributes.should be_nil
+      magazine.nat_publisher_nested_attributes.should eq([{"id" => "", "_destroy" => true}])
+    end
+
+    it "destroys a has_many record once beside a missing parent" do
+      magazine = NatMagazine.create!(title: "Weekly")
+      article = NatArticle.create!(title: "Lead", nat_magazine_id: magazine.id)
+      magazine.nat_publisher_attributes = {id: "", _destroy: true}
+      magazine.nat_articles_attributes = [{id: article.id, _destroy: true}]
+
+      2.times do
+        magazine.save
+        nat_errors(magazine).should eq([{"nat_publisher", NAT_NOT_ASSOCIATED}])
+      end
+
+      NatArticle.count.should eq(0)
+    end
+
+    it "links a parent that is corrected before the second save, with one has_many record" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {id: "", _destroy: true}
+      magazine.nat_articles_attributes = [{title: "Lead"}]
+      magazine.save
+
+      magazine.nat_publisher_attributes = {name: "Acme"}
+      magazine.save.should be_true
+
+      magazine.errors.should be_empty
+      nat_publishers.should eq([{magazine.nat_publisher_id, "Acme"}])
+      NatArticle.all.map { |article| {article.title, article.nat_magazine_id} }.should eq([{"Lead", magazine.id}])
+      magazine.nested_attributes_data.should be_empty
+    end
+
+    it "leaves nothing to store after every association succeeded" do
+      magazine = NatMagazine.new(title: "Weekly")
+      magazine.nat_publisher_attributes = {name: "Acme"}
+      magazine.nat_articles_attributes = [{title: "Lead"}, {title: "Review"}]
+      magazine.nat_cover_attributes = {color: "blue"}
+
+      magazine.save.should be_true
+
+      magazine.nested_attributes_data.should be_empty
+      magazine.save.should be_true
+      {NatPublisher.count, NatArticle.count, NatCover.count}.should eq({1, 2, 1})
+    end
+
+    {:destroy, :update}.each do |operation|
+      {:reload, :reset}.each do |refresh|
+        {:moved, :deleted, :unchanged}.each do |change|
+          it "checks membership on retry for #{operation} after #{refresh} with child #{change}" do
+            owner = NatMagazine.create!(title: "One")
+            other = NatMagazine.create!(title: "Two")
+            article = NatArticle.create!(nat_magazine_id: owner.id, title: "Original")
+            owner.reload_nat_articles
+            owner.nat_articles_attributes = [{id: article.id, title: "Edited", _destroy: operation == :destroy}]
+            NatArticle.refusing = true
+            owner.save
+            nat_errors(owner).should eq([{"nat_articles.base", "refused"}])
+            NatArticle.refusing = false
+
+            if change == :moved
+              article.nat_magazine_id = other.id
+              article.save.should be_true
+            elsif change == :deleted
+              article.destroy.should be_true
+            end
+            refresh == :reload ? owner.reload_nat_articles : owner.reset_association(:nat_articles)
+            owner.save
+
+            if change == :unchanged
+              owner.errors.should be_empty
+              owner.nat_articles_nested_attributes.should be_nil
+              NatArticle.all.map(&.title).should eq(operation == :destroy ? [] of String : ["Edited"])
+            else
+              message = operation == :destroy ? NAT_NOT_ASSOCIATED : "Record with id #{article.id} is not associated with this record"
+              nat_errors(owner).should eq([{"nat_articles", message}])
+              owner.nat_articles_nested_attributes.should eq([{"id" => article.id, "title" => "Edited", "_destroy" => operation == :destroy}])
+              if change == :moved
+                NatArticle.all.map { |row| {row.nat_magazine_id, row.title} }.should eq([{other.id, "Original"}])
+              else
+                NatArticle.count.should eq(0)
+              end
+            end
+          ensure
+            NatArticle.refusing = false
+          end
+        end
+      end
+    end
+
+    {true, false}.each do |persisted|
+      it "retries a required owner creation with a stored sibling (persisted #{persisted})" do
+        owner = NatMagazine.new(title: "Weekly")
+        owner.save.should be_true if persisted
+        owner.nat_articles_attributes = [{title: "Lead"}]
+        owner.nat_cover_attributes = {color: "blue"}
+        NatCover.refusing = true
+        owner.save
+        nat_errors(owner).should eq([{"nat_cover.base", "refused"}])
+        NatArticle.all.map(&.title).should eq(["Lead"])
+        NatCover.count.should eq(0)
+
+        NatCover.refusing = false
+        owner.save
+        owner.errors.should be_empty
+        NatCover.all.map { |cover| {cover.nat_magazine_id, cover.color} }.should eq([{owner.id, "blue"}])
+        NatArticle.all.map(&.title).should eq(["Lead"])
+      ensure
+        NatCover.refusing = false
+      end
+    end
+
+    {:association, :data}.each do |reader|
+      {:append, :remove, :replace, :reorder, :edit}.each do |change|
+        it "isolates reader edits through #{reader} on #{change} between saves" do
+          owner = NatMagazine.create!(title: "Weekly")
+          owner.nat_articles_attributes = [{title: "Lead"}, {title: "Hold"}, {title: "Last"}]
+          NatArticle.refusing = true
+          owner.save
+          NatArticle.all.map(&.title).should eq(["Lead"])
+          NatArticle.refusing = false
+          copy = reader == :data ? owner.nested_attributes_data["nat_articles"] : owner.nat_articles_nested_attributes
+          raise "missing pending articles" unless copy
+          extra = {"title" => "Other"} of String => Grant::Columns::Type
+          case change
+          when :append  then copy << extra
+          when :remove  then copy.delete_at(0)
+          when :replace then copy[1] = extra
+          when :reorder then copy.reverse!
+          when :edit    then copy[1]["title"] = "Other"
+          end
+          owner.save
+          owner.errors.should be_empty
+          NatArticle.order(:id).map(&.title).should eq(["Lead", "Hold", "Last"])
+          owner.nested_attributes_data.should be_empty
+        ensure
+          NatArticle.refusing = false
+        end
+      end
+    end
+
+    it "retries both notes after rolling back a partially stored submission" do
+      owner = NatMagazine.create!(title: "Weekly")
+      owner.nat_articles_attributes = [{title: "Lead"}, {title: "Hold"}]
+      NatArticle.refusing = true
+      NatMagazine.transaction do
+        owner.save
+        nat_errors(owner).should eq([{"nat_articles.base", "refused"}])
+        NatArticle.all.map(&.title).should eq(["Lead"])
+        raise Grant::Transaction::Rollback.new
+      end
+      NatArticle.count.should eq(0)
+      NatArticle.refusing = false
+      owner.save.should be_true
+      NatArticle.order(:id).map(&.title).should eq(["Lead", "Hold"])
+    ensure
+      NatArticle.refusing = false
+    end
+
+    it "shows only pending copies and replaces them through the setter" do
+      owner = NatMagazine.create!(title: "Weekly")
+      owner.nat_articles_nested_attributes.should be_nil
+      owner.nested_attributes_data.should be_empty
+      owner.nat_articles_attributes = [{title: "Lead"}, {title: "Hold"}]
+      NatArticle.refusing = true
+      owner.save
+      NatArticle.refusing = false
+      owner.nat_articles_nested_attributes.should eq([{"title" => "Hold"}])
+      owner.nested_attributes_data.should eq({"nat_articles" => [{"title" => "Hold"}]})
+      owner.nat_articles_attributes = [{title: "Replacement"}]
+      owner.save.should be_true
+      NatArticle.order(:id).map(&.title).should eq(["Lead", "Replacement"])
+      owner.nested_attributes_data.should be_empty
+    ensure
+      NatArticle.refusing = false
+    end
+
+    it "uses the reloaded singular member and checks again before a write without validation" do
+      owner = NatMagazine.create!(title: "One")
+      other = NatMagazine.create!(title: "Two")
+      cover = NatCover.create!(nat_magazine_id: owner.id, color: "blue")
+      unchecked = NatMagazine.find!(owner.id)
+      unchecked.nat_cover_attributes = {id: cover.id, color: "red"}
+      owner.reload_nat_cover
+      owner.nat_cover_attributes = {id: cover.id, color: "red"}
+      NatCover.refusing = true
+      owner.save
+      nat_errors(owner).should eq([{"nat_cover.base", "refused"}])
+      NatCover.refusing = false
+      cover.nat_magazine_id = other.id
+      cover.save.should be_true
+      owner.reload_nat_cover.should be_nil
+
+      unchecked.save(validate: false)
+      nat_errors(unchecked).should eq([{"nat_cover", "Record with id #{cover.id} is not associated with this record"}])
+      statements = StatementRecorder.statements { owner.save }
+      StatementRecorder.count(statements, "SELECT", "nat_covers").should eq(0)
+      nat_errors(owner).should eq([{"nat_cover", "Record with id #{cover.id} is not associated with this record"}])
+      NatCover.all.map { |row| {row.nat_magazine_id, row.color} }.should eq([{other.id, "blue"}])
+      owner.reset_nat_cover
+      owner.save
+      nat_errors(owner).should eq([{"nat_cover", "Record with id #{cover.id} is not associated with this record"}])
+    ensure
+      NatCover.refusing = false
+    end
+
+    it "stores nothing for attributes that are all rejected" do
+      author = NatAuthor.new(name: "a")
+      author.nat_notes_attributes = [{text: ""}]
+
+      author.save.should be_true
+
+      author.nested_attributes_data.should be_empty
+      NatNote.count.should eq(0)
+    end
+  end
+
+  describe Grant::NestedAttributes do
+    describe ".unsaved_parent?" do
+      context "at the boundary of a stored parent" do
+        it "accepts a clean parent and a missing submission" do
+          parent = NatPublisher.create!(name: "Stored")
+          Grant::NestedAttributes.unsaved_parent?(parent, parent).should be_false
+          Grant::NestedAttributes.unsaved_parent?(nil, nil).should be_false
+          Grant::NestedAttributes.unsaved_parent?(parent, nil).should be_false
+        end
+      end
+
+      context "just past the boundary of a stored parent" do
+        it "refuses a new parent even with no changed fields" do
+          parent = NatPublisher.new
+          parent.changed?.should be_false
+          Grant::NestedAttributes.unsaved_parent?(parent, parent).should be_true
+          Grant::NestedAttributes.unsaved_parent?(parent, parent.clone).should be_false
+          owner = NatMagazine.new(title: "Weekly")
+          owner.nat_publisher_attributes = {name: "New"}
+          expect_raises(ArgumentError, "An empty list does not take back a submitted nat_publisher.") do
+            owner.nat_publisher_attributes = [] of Hash(String, String)
+          end
+        end
+      end
+
+      it "refuses only the same live submission with an edit or a destruction mark in all 32 cases" do
+        checked = 0_u8
+        answers = {false, true}
+        answers.each do |submitted|
+          answers.each do |same|
+            answers.each do |destroyed|
+              answers.each do |edited|
+                answers.each do |marked|
+                  parent = NatPublisher.create!(name: "Stored")
+                  parent.destroy if destroyed
+                  parent.name = "Changed" if edited
+                  parent.mark_for_destruction if marked
+                  {parent.destroyed?, parent.changed?, parent.marked_for_destruction?}.should eq({destroyed, edited, marked})
+                  held = same ? parent : parent.clone
+                  expected = submitted && same && !destroyed && (edited || marked)
+                  actual = Grant::NestedAttributes.unsaved_parent?(submitted ? parent : nil, held)
+                  facts = {submitted, same, destroyed, edited, marked}
+                  actual.should eq(expected), "Only a held live submission with unsaved work refuses [] for #{facts}"
+                  checked += 1
+                end
+              end
+            end
+          end
+        end
+        checked.should eq(32_u8)
+      end
+    end
+  end
+
+  describe "an empty list for a submitted parent" do
+    {false, true}.each do |committed|
+      {:nested, :caller}.each do |source|
+        it "keeps the second key after #{source} destruction, committed=#{committed}" do
+          original = NatPublisher.create!(name: "Original")
+          other = NatPublisher.create!(name: "Other")
+          owner = NatMagazine.create!(title: "Weekly", nat_publisher_id: original.id)
+          if source == :nested
+            owner.nat_publisher_attributes = {id: original.id, _destroy: true}
+          else
+            owner.nat_publisher = original
+            original.mark_for_destruction
+          end
+          owner.save.should be_true
+          owner.nat_publisher.should_not(be_nil).destroyed?.should be_true
+          NatMagazine.find!(owner.id).nat_publisher_id.should be_nil
+          owner.nat_publisher_id = other.id
+          owner.nat_publisher_attributes = {id: other.id, name: "EditedP2"}
+          held = owner.nat_publisher.should_not be_nil
+          held.id.should eq(other.id)
+          if committed
+            owner.save.should be_true
+            owner.nat_publisher_attributes = [] of Hash(String, String)
+          else
+            nat_refuses_empty_parent(owner)
+            NatMagazine.find!(owner.id).nat_publisher_id.should be_nil
+            nat_publishers.should eq([{other.id, "Other"}])
+          end
+          owner.nat_publisher.should be(held)
+          owner.nat_publisher_id.should eq(other.id)
+          held.name.should eq("EditedP2")
+          owner.save.should be_true
+          NatMagazine.find!(owner.id).nat_publisher_id.should eq(other.id)
+          nat_publishers.should eq([{other.id, "EditedP2"}])
+        end
+      end
+    end
+
+    it "refuses before replacing either reader or clearing a missing parent error" do
+      owner = NatMagazine.create!(title: "Weekly")
+      owner.nat_publisher_attributes = {name: "New"}
+      owner.nat_publisher_attributes = {id: "", _destroy: true}
+      nat_refuses_empty_parent(owner)
+      owner.save.should be_true
+      nat_errors(owner).should eq([{"nat_publisher", NAT_NOT_ASSOCIATED}])
+      owner.nat_publisher_attributes = [] of Hash(String, String)
+      owner.save.should be_true
+      owner.errors.should be_empty
+    end
+
+    it "keeps the caller's unsaved replacement and ignores a missing submission" do
+      owner = NatMagazine.new(title: "Weekly")
+      owner.nat_publisher_attributes = [] of Hash(String, String)
+      owner.nat_publisher.should be_nil
+      owner.nat_publisher_attributes = {name: "First"}
+      caller = NatPublisher.new(name: "Caller")
+      owner.nat_publisher = caller
+      owner.nat_publisher_attributes = [] of Hash(String, String)
+      owner.nat_publisher.should be(caller)
+      owner.save.should be_true
+      nat_publishers.should eq([{owner.nat_publisher_id, "Caller"}])
+    end
+
+    it "leaves a destroyed built parent absent with update_only" do
+      owner = NatLeaflet.new(title: "Weekly")
+      owner.nat_publisher = NatPublisher.new(name: "Built")
+      owner.nat_publisher_attributes = {_destroy: true}
+      owner.nat_publisher.should be_nil
+      owner.nat_publisher_attributes = [] of Hash(String, String)
+      owner.save.should be_true
+      NatLeaflet.find!(owner.id).nat_publisher_id.should be_nil
+      NatPublisher.count.should eq(0)
+    end
+
+    it "distinguishes an empty list from filtered fields, a missing value and malformed input" do
+      owner = NatBook.new(title: "Weekly")
+      owner.nat_publisher_attributes = {name: "First"}
+      held = owner.nat_publisher.should_not be_nil
+      owner.nat_publisher_attributes = [{name: ""}]
+      owner.nat_publisher.should be(held)
+      {nil, "bad"}.each do |bad|
+        expect_raises(ArgumentError, "Nested attributes must be an Array, Hash, or NamedTuple") do
+          owner.nat_publisher_attributes = bad
+        end
+      end
+      expect_raises(ArgumentError, "An empty list does not take back a submitted nat_publisher. Assign nat_book.nat_publisher, or call reload to read the record again.") do
+        owner.nat_publisher_attributes = [] of Hash(String, String)
+      end
+      owner.nat_publisher.should be(held)
+      owner.save.should be_true
+      nat_publishers.should eq([{owner.nat_publisher_id, "First"}])
+    end
+
+    it "keeps the pending destruction until the caller reloads the owner" do
+      parent = NatPublisher.create!(name: "House")
+      owner = NatMagazine.create!(title: "Weekly", nat_publisher_id: parent.id)
+      owner.nat_publisher_attributes = {id: parent.id, _destroy: true}
+      nat_refuses_empty_parent(owner)
+      owner.nat_publisher.should_not(be_nil).marked_for_destruction?.should be_true
+      owner.reload
+      owner.nat_publisher_attributes = [] of Hash(String, String)
+      owner.save.should be_true
+      nat_publishers.should eq([{parent.id, "House"}])
+    end
+  end
+
+  describe "a submitted parent" do
+    it "marks the saved parent while a refused cover stays pending" do
+      owner = NatMagazine.create!(title: "Weekly")
+      owner.nat_publisher_attributes = {name: "House"}
+      owner.nat_cover_attributes = {color: "Blue"}
+      submitted = owner.nested_attributes_data
+      NatCover.refusing = true
+      NatMagazine.transaction do
+        owner.save.should be_true
+        nat_errors(owner).should eq([{"nat_cover.base", "refused"}])
+        owner.nat_publisher_nested_attributes.should be_nil
+        owner.nested_attributes_data.keys.should eq(["nat_cover"])
+        nat_publishers.should eq([{owner.nat_publisher_id, "House"}])
+        raise Grant::Transaction::Rollback.new
+      end
+      owner.nested_attributes_data.should eq(submitted)
+      NatPublisher.count.should eq(0)
+      NatCover.refusing = false
+      owner.errors.clear
+      owner.save.should be_true
+      owner.nested_attributes_data.should be_empty
+      nat_publishers.should eq([{owner.nat_publisher_id, "House"}])
+      NatCover.count.should eq(1)
+    ensure
+      NatCover.refusing = false
+    end
+
+    it "adds two edits to the same parent until the save" do
+      parent = NatPublisher.create!(name: "Original")
+      owner = NatMagazine.create!(title: "Weekly", nat_publisher_id: parent.id)
+      held = owner.reload_nat_publisher.should_not be_nil
+      owner.nat_publisher_attributes = {id: parent.id, name: "Typo"}
+      owner.nat_publisher.should be(held)
+      owner.nat_publisher_attributes = {id: parent.id, city: "X"}
+      {held.name, held.city}.should eq({"Typo", "X"})
+      NatPublisher.find!(parent.id).name.should eq("Original")
+      owner.save.should be_true
+      stored = NatPublisher.find!(parent.id)
+      {stored.name, stored.city}.should eq({"Typo", "X"})
+    end
+
+    {false, true}.each do |committed|
+      it "keeps the reloaded publisher after a key change, committed=#{committed}" do
+        original = NatPublisher.create!(name: "Original")
+        other = NatPublisher.create!(name: "Other")
+        owner = NatMagazine.create!(title: "Weekly", nat_publisher_id: original.id)
+        owner.nat_publisher_attributes = {name: "Staged"}
+        owner.nat_publisher_id = other.id
+        held = owner.reload_nat_publisher.should_not be_nil
+        owner.save.should be_true if committed
+        NatMagazine.find!(owner.id).nat_publisher_id.should eq(committed ? other.id : original.id)
+        owner.nat_publisher_attributes = [] of Hash(String, String)
+        owner.nat_publisher.should be(held)
+        owner.nat_publisher_id.should eq(other.id)
+        owner.save.should be_true
+        NatMagazine.find!(owner.id).nat_publisher_id.should eq(other.id)
+        nat_publishers.should eq([{original.id, "Original"}, {other.id, "Other"}])
+      end
+    end
+
+    it "accepts one parent and refuses two distinct hashes before replacing either reader", tags: "panel700" do
+      original = NatPublisher.create!(name: "Original")
+      owner = NatMagazine.create!(title: "Weekly", nat_publisher_id: original.id)
+      owner.nat_publisher_nested_attributes.should be_nil
+      owner.nested_attributes_data.should be_empty
+      owner.nat_publisher_attributes = [{name: "Kept"}]
+      staged = owner.nat_publisher.should_not be_nil
+      message = "Maximum 1 record is allowed. Got 2 records instead."
+      error = expect_raises(ArgumentError, "Maximum 1 record is allowed. Got 2 records instead.") do
+        owner.nat_publisher_attributes = [{name: "First"}, {name: "Second"}]
+      end
+      error.message.should eq(message)
+      owner.nat_publisher.should be(staged)
+      owner.nat_publisher_nested_attributes.should eq([{"name" => "Kept"}])
+      owner.nested_attributes_data.should eq({"nat_publisher" => [{"name" => "Kept"}]})
+      NatMagazine.find!(owner.id).nat_publisher_id.should eq(original.id)
+      nat_publishers.should eq([{original.id, "Original"}])
+      owner.save.should be_true
+      owner.nat_publisher_nested_attributes.should be_nil
+      owner.nested_attributes_data.should be_empty
+      NatMagazine.find!(owner.id).nat_publisher_id.should eq(staged.id)
+      nat_publishers.should eq([{original.id, "Original"}, {staged.id, "Kept"}])
+    end
+
+    it "counts accepted parent hashes after filtering", tags: "panel700" do
+      owner = NatBook.new(title: "Daily")
+      owner.nat_publisher_attributes = [{name: ""}, {name: "Only"}]
+      owner.nat_publisher_nested_attributes.should eq([{"name" => "Only"}])
+      owner.nested_attributes_data.should eq({"nat_publisher" => [{"name" => "Only"}]})
+      owner.save.should be_true
+      nat_publishers.should eq([{NatBook.find!(owner.id).nat_publisher_id, "Only"}])
+    end
+  end
+
+  describe "mixed associations" do
+    it "retries both manual writers after one refusal and rollback", tags: "parent700" do
+      owner = NatManualMagazine.create!(title: "Manual")
+      owner.nat_articles_attributes = {title: "Lead"}
+      owner.nat_cover_attributes = {color: "Blue"}
+      submitted = owner.nested_attributes_data
+      NatCover.refusing = true
+      NatManualMagazine.transaction do
+        owner.store_children.should eq({true, false})
+        nat_errors(owner).should eq([{"nat_cover.base", "refused"}])
+        {NatArticle.count, NatCover.count}.should eq({1, 0})
+        owner.nested_attributes_data.keys.should eq(["nat_cover"])
+        raise Grant::Transaction::Rollback.new
+      end
+      {NatArticle.count, NatCover.count}.should eq({0, 0})
+      owner.nested_attributes_data.should eq(submitted)
+      NatCover.refusing = false
+      owner.errors.clear
+      owner.store_children.should eq({true, true})
+      owner.nested_attributes_data.should be_empty
+      owner.store_children.should eq({true, true})
+      NatArticle.all.map { |article| {article.nat_magazine_id, article.title} }.should eq([{owner.id, "Lead"}])
+      NatCover.all.map { |cover| {cover.nat_magazine_id, cover.color} }.should eq([{owner.id, "Blue"}])
+    ensure
+      NatCover.refusing = false
+    end
+
+    {true, false}.each do |article_refused|
+      {:rollback, :savepoint, :commit, :replace, :during}.each do |ending|
+        it "keeps the mixed submission through #{ending} with article refusal #{article_refused}" do
+          owner = NatMagazine.create!(title: "Weekly")
+          owner.nat_articles_attributes = [{title: "Article"}]
+          owner.nat_cover_attributes = {color: "Blue"}
+          NatArticle.refusing = article_refused
+          NatCover.refusing = !article_refused
+          failed = article_refused ? "nat_articles" : "nat_cover"
+          attempt = -> {
+            owner.save(validate: false)
+            nat_errors(owner).should eq([{"#{failed}.base", "refused"}])
+            {NatArticle.count, NatCover.count}.should eq(article_refused ? {0, 1} : {1, 0})
+            if ending == :during
+              owner.nat_articles_attributes = [{title: "Replacement"}]
+            end
+            raise Grant::Transaction::Rollback.new unless ending == :commit
+          }
+          NatMagazine.transaction do
+            if ending == :savepoint
+              NatMagazine.transaction(requires_new: true) { attempt.call }
+              NatMagazine.count.should eq(1)
+            else
+              attempt.call
+            end
+          end
+          if ending == :commit
+            owner.nested_attributes_data.keys.should eq([failed])
+          else
+            {NatArticle.count, NatCover.count}.should eq({0, 0})
+            owner.nested_attributes_data.keys.sort!.should eq(["nat_articles", "nat_cover"])
+          end
+          NatArticle.refusing = NatCover.refusing = false
+          owner.nat_articles_attributes = [{title: "Replacement"}] if ending == :replace
+          owner.errors.clear
+          owner.save(validate: false).should be_true
+          expected = ending == :replace || ending == :during ? "Replacement" : "Article"
+          NatArticle.all.map(&.title).should eq([expected])
+          NatCover.all.map(&.color).should eq(["Blue"])
+          owner.nested_attributes_data.should be_empty
+        ensure
+          NatArticle.refusing = NatCover.refusing = false
+        end
+      end
+    end
+  end
+
+  describe "isolated nested validation" do
+    {true, false}.each do |loaded|
+      {% for owner_type in [NatMagazine, NatAutoMagazine] %}
+        {% for item in [{"nat_cover", NatCover, "color"}, {"nat_articles", NatArticle, "title"}] %}
+          {% association = item[0] %}
+          {% child = item[1] %}
+          {% field = item[2] %}
+          {% for replacement in ["empty", "update", "retry", "discard"] %}
+            it "isolates {{ owner_type }} {{ association.id }} {{ replacement.id }} loaded=#{loaded}" do
+              owner = {{ owner_type }}.create!(title: "Weekly")
+              child = {{ child }}.create!(nat_magazine_id: owner.id, {{ field.id }}: "Original")
+              if loaded
+                {% if association == "nat_articles" %}
+                  held = owner.reload_nat_articles.records_for_ids([child.id] of Grant::Columns::Type).first
+                {% else %}
+                  held = owner.reload_nat_cover
+                {% end %}
+              end
+              owner.{{ association.id }}_attributes = {id: child.id, {{ field.id }}: "Pending"}
+              validation = StatementRecorder.statements { owner.valid?.should be_true }
+              StatementRecorder.count(validation, "SELECT", {{ association == "nat_cover" ? "nat_covers" : "nat_articles" }}).should eq(loaded ? 0 : 1)
+              held.{{ field.id }}.should eq("Original") if held
+              {% if replacement == "retry" || replacement == "discard" %}
+                {{ child }}.refusing = true
+                owner.save
+                nat_errors(owner).should eq([{"{{ association.id }}.base", "refused"}])
+                {{ child }}.find!(child.id).{{ field.id }}.should eq("Original")
+                {{ child }}.refusing = false
+              {% end %}
+              {% if replacement == "empty" || replacement == "discard" %}
+                owner.{{ association.id }}_attributes = [] of Hash(String, String)
+                expected = "Original"
+              {% elsif replacement == "update" %}
+                owner.{{ association.id }}_attributes = {id: child.id, {{ field.id }}: "Corrected"}
+                expected = "Corrected"
+              {% else %}
+                expected = "Pending"
+              {% end %}
+              owner.save.should be_true
+              owner.errors.should be_empty
+              {{ child }}.find!(child.id).{{ field.id }}.should eq(expected)
+            ensure
+              {{ child }}.refusing = false
+            end
+          {% end %}
+        {% end %}
+
+      {% end %}
+    end
+
+    {% for owner_type in [NatBook, NatPoster, NatAutoMagazine] %}
+      it "edits the loaded parent in place on {{ owner_type }}" do
+        parent = NatPublisher.create!(name: "Original")
+        owner = {{ owner_type }}.create!(title: "Weekly", nat_publisher_id: parent.id)
+        held = owner.reload_nat_publisher.should_not be_nil
+        owner.nat_publisher_attributes = {id: parent.id, name: "Saved"}
+        owner.valid?.should be_true
+        owner.nat_publisher.should be(held)
+        held.name.should eq("Saved")
+        NatPublisher.find!(parent.id).name.should eq("Original")
+        owner.save.should be_true
+        owner.nat_publisher_attributes = [] of Hash(String, String)
+        owner.save.should be_true
+        {{ owner_type }}.find!(owner.id).nat_publisher_id.should eq(parent.id)
+        NatPublisher.find!(parent.id).name.should eq("Saved")
+      end
+    {% end %}
+
+    it "keeps application edits on a loaded collection member" do
+      owner = NatAuthor.create!(name: "One")
+      post = NatPost.create!(nat_author_id: owner.id, title: "Old", body: "Stored")
+      owner.reload_nat_posts
+      held = owner.nat_posts.records_for_ids([post.id] of Grant::Columns::Type).first
+      held.body = "Application"
+      owner.nat_posts_attributes = {id: post.id, title: "New"}
+      owner.valid?.should be_true
+      owner.save.should be_true
+      NatPost.find!(post.id).body.should eq("Application")
+    end
+
+    it "leaves application edits on a loaded singular record to its owner" do
+      owner = NatAuthor.create!(name: "One")
+      profile = NatProfile.create!(nat_author_id: owner.id, bio: "Stored")
+      held = owner.reload_nat_profile.should_not be_nil
+      held.bio = "Application"
+      owner.nat_profile_attributes = {id: profile.id, label: "Nested"}
+      owner.valid?.should be_true
+      owner.save.should be_true
+      NatProfile.find!(profile.id).bio.should eq("Stored")
+      held.bio.should eq("Application")
+    end
+  end
+
+  describe "mutable submissions" do
+    {:input, :association, :data, :child}.each do |route|
+      it "protects a submitted array from edits through #{route}" do
+        owner = NatMagazine.create!(title: "Weekly")
+        tags = ["original"]
+        owner.nat_articles_attributes = [{title: "Lead", tags: ["lead"]}, {title: "Hold", tags: tags}]
+        copy = case route
+               when :association then owner.nat_articles_nested_attributes.should_not(be_nil)[1]["tags"]
+               when :data        then owner.nested_attributes_data["nat_articles"][1]["tags"]
+               else                   tags
+               end
+        copy.should be_a(Array(String))
+        copy << "extra" if copy.is_a?(Array(String)) && route != :child
+        owner.nat_articles_nested_attributes.should_not(be_nil).last["tags"].should eq(["original"])
+        NatArticle.refusing = true
+        owner.save
+        nat_errors(owner).should eq([{"nat_articles.base", "refused"}])
+        NatArticle.all.map(&.title).should eq(["Lead"])
+        if route == :child
+          refused = NatArticle.refused.should_not be_nil
+          refused.tags.should_not(be_nil) << "extra"
+        end
+        owner.nat_articles_nested_attributes.should_not(be_nil).last["tags"].should eq(["original"])
+        NatArticle.refusing = false
+        owner.save.should be_true
+        NatArticle.order(:id).map(&.tags).should eq([["lead"], ["original"]])
+      ensure
+        NatArticle.refusing = false
+        NatArticle.refused = nil
+      end
+    end
+  end
+
+  {% for item in [{"nat_articles", NatArticle, "title"}, {"nat_cover", NatCover, "color"}] %}
+    {% association = item[0] %}
+    {% child = item[1] %}
+    {% field = item[2] %}
+    {:foreign, :unknown, :several}.each do |kind|
+      it "preserves pending {{ association.id }} after a refused replacement, kind=#{kind}" do
+        owner = NatMagazine.create!(title: "One")
+        other = NatMagazine.create!(title: "Two")
+        mine = {{ child }}.create!(nat_magazine_id: owner.id, {{ field.id }}: "Old")
+        foreign = {{ child }}.create!(nat_magazine_id: other.id, {{ field.id }}: "Other")
+        owner.{{ association.id }}_attributes = {id: mine.id, {{ field.id }}: "Pending"}
+        ids = [kind == :unknown ? 999_999_i64 : foreign.id]
+        ids << 999_999_i64 if kind == :several
+        message = "Couldn't find {{ child }} with id=#{ids.join(", ")} for NatMagazine with id=#{owner.id}"
+        error = expect_raises(Grant::RecordNotFound, message) do
+          owner.{{ association.id }}_attributes = ([mine.id] + ids).map { |id| {id: id, {{ field.id }}: "Rejected"} }
+        end
+        error.message.should eq(message)
+        owner.save.should be_true
+        {{ child }}.find!(mine.id).{{ field.id }}.should eq("Pending")
+        {{ child }}.find!(foreign.id).{{ field.id }}.should eq("Other")
+      end
+    end
+  {% end %}
+
+  it "stores the second submission under its own id after a refused removal" do
+    owner = NatMagazine.create!(title: "Weekly")
+    first = NatArticle.create!(nat_magazine_id: owner.id, title: "First")
+    second = NatArticle.create!(nat_magazine_id: owner.id, title: "Second")
+    owner.nat_articles_attributes = {id: first.id, _destroy: true}
+    NatArticle.refusing = true
+    owner.save
+    nat_errors(owner).should eq([{"nat_articles.base", "refused"}])
+    NatArticle.refusing = false
+    owner.nat_articles_attributes = {id: second.id, title: "Edited"}
+    owner.save.should be_true
+    NatArticle.order(:id).map(&.title).should eq(["First", "Edited"])
+  ensure
+    NatArticle.refusing = false
+  end
+
+  it "refuses a missing or malformed form and preserves pending work" do
+    owner = NatMagazine.create!(title: "One")
+    owner.nat_articles_attributes = {title: "Pending"}
+    {nil, "invalid"}.each do |input|
+      message = "Nested attributes must be an Array, Hash, or NamedTuple"
+      error = expect_raises(ArgumentError, message) { owner.nat_articles_attributes = input }
+      error.message.should eq(message)
+    end
+    owner.save.should be_true
+    NatArticle.all.map(&.title).should eq(["Pending"])
+  end
+
+  {1_u8, 10_u8}.each do |amount|
+    it "counts required owner lookups for #{amount} creations" do
+      owner = NatMagazine.create!(title: "Weekly")
+      owner.covers_attributes = Array.new(amount.to_i) { |index| {color: "Blue #{index}"} }
+      validation = StatementRecorder.statements { owner.valid?.should be_true }
+      write = StatementRecorder.statements { owner.save(validate: false).should be_true }
+      NatCover.count.should eq(amount)
+      StatementRecorder.count(validation, "SELECT", "nat_magazines").should eq(amount)
+      StatementRecorder.count(write, "SELECT", "nat_magazines").should eq(amount)
+    end
+  end
+
   describe "limit" do
+    it "stores as many records as the limit" do
+      author = NatAuthor.new(name: "a")
+      author.nat_posts_attributes = (1..5).map { |i| {title: "p#{i}", body: "b"} }
+      author.save.should be_true
+      NatPost.where(nat_author_id: author.id).count.should eq(5)
+    end
+
     it "raises for more records than the limit" do
       author = NatAuthor.new(name: "a")
-      expect_raises(ArgumentError, /Maximum 5 records/) do
+      error = expect_raises(ArgumentError, "Maximum 5 records are allowed. Got 6 records instead.") do
         author.nat_posts_attributes = (1..6).map { |i| {title: "p#{i}", body: "b"} }
       end
+      error.message.should eq("Maximum 5 records are allowed. Got 6 records instead.")
     end
   end
 end
