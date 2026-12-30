@@ -164,7 +164,7 @@ module Grant::Normalization
 
     # Keeps the strict comparison contract of ordinary narrow amount columns.
     # :nodoc:
-    def __decimal_lookup?(field : String) : Bool
+    def __decimal_lookup?(field : String, *, nullable_list : Bool = false) : Bool
       if field.includes?('.')
         qualifier, _, column = field.rpartition('.')
         model = qualifier == table_name ? self : Grant::Query::JoinedColumns.model_for(name, qualifier)
@@ -175,7 +175,8 @@ module Grant::Normalization
       end
       shape = model.__decimal_declaration(column, decimal_only: true)
       return false unless shape.kind.fixed?
-      return true if shape.text_on_sqlite? || column == model.primary_name
+      # A nullable list on a non-key amount retains its original text spellings.
+      return true if (shape.text_on_sqlite? && !nullable_list) || column == model.primary_name
       return true if Grant::CompositeAssociation.key_columns_named(model.name).try(&.includes?(column))
       owner = model.responds_to?(:sti_root) ? model.sti_root : model
       Grant::AssociationRegistry.key_column?(owner.name, column)
@@ -210,7 +211,7 @@ module Grant::Normalization
     # ```
     def coerce_exact_decimal_value(field : String, value)
       shape = Grant::Query::DecimalReading.declaration(self, field)
-      if value.is_a?(Array) && shape.kind.fixed? && __decimal_lookup?(field)
+      if value.is_a?(Array) && shape.kind.fixed? && __decimal_lookup?(field, nullable_list: value.any?(Nil))
         on_sqlite = decimal_sqlite?
         if shape.integer_on_sqlite? && on_sqlite
           return value.compact_map { |key| shape.stored_key(key, true).as?(Int64) if key.is_a?(Grant::Columns::Type) }

@@ -92,6 +92,9 @@ end
         {{ kid }}.where.not(owner_code: values).order(:id).ids.should eq(selected_ids(values, true))
         {{ kid }}.where.not_in(:owner_code, values).order(:id).ids.should eq(selected_ids(values, true))
       end
+      {{ kid }}.where(owner_code: [fit, nil]).order(:id).ids.should eq([1, 2])
+      {{ kid }}.where(owner_code: [rejected, nil]).ids.should eq([1])
+      {{ kid }}.where.not(owner_code: [fit, nil]).ids.should eq([3])
       {{ kid }}.where.not(owner_code: rejected).order(:id).ids.should eq([2, 3])
       {{ kid }}.where.not(:owner_code, rejected).order(:id).ids.should eq([2, 3])
       {{ sub }}.where(owner_code: rejected).to_a.should be_empty
