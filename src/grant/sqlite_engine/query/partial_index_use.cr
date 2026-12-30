@@ -105,7 +105,7 @@ module Grant::SQLiteEngine::Query
     # The columns *part* names; nil when it calls a function. A name that is
     # no column is a constant (TRUE, FALSE or a text in double quotes) or the
     # rowid of a table without an alias for it.
-    private def self.columns_in(part : SQL::Expression, table : TableInfo, into = [] of Int32) : Array(Int32)?
+    private def self.columns_in(part : SQL::Expression, table : TableInfo, into : Array(Int32) = [] of Int32) : Array(Int32)?
       return if part.is_a?(SQL::FunctionCall)
       if part.is_a?(SQL::ColumnReference)
         name = part.column.value
