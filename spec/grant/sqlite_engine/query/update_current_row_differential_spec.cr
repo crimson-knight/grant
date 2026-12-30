@@ -46,12 +46,13 @@ module UpdateCurrentRowScenario
         test = "SELECT sqlite_version() < '3.55'"
         test += " AND sqlite_version() LIKE '3.45.%'" if only_345
         older = rows(pair.c_step(test).outcome) == ["i:1"]
-        expected = rows(pair.c_step(only_345 ? current : earlier).outcome)
+        # On a self-reference recheck C can refuse a valid key (#382).
+        expected = rows(pair.c_step(only_345 || earlier_error ? current : earlier).outcome)
         reference = rows(pair.c_step(older ? earlier : current).outcome)
         update = statements.last
         if older && earlier_error
           pair.c_step(update).outcome.error.should eq(earlier_error)
-          pair.engine_step(update).outcome.error.should eq(earlier_error)
+          pair.engine_step(update).outcome.error.should be_nil
         else
           pair.step(update).should be_nil
         end
@@ -145,6 +146,8 @@ describe "An UPDATE whose earlier rows change later ones, next to C (#379)" do
           description = "reads #{form} from the row there now, on #{kind}, foreign keys #{setting}"
           statements = ["PRAGMA foreign_keys = #{setting}", "CREATE TABLE t (id INTEGER PRIMARY KEY, #{columns})#{suffix}", rows] + updates
           if form == "a WHERE on the key" && suffix.empty? && setting == "ON"
+            ReplaceDifferential.check_named("identifies the valid UPDATE refused in the recheck (#382)",
+              ReplaceDifferential::Named::CRefusedAValidUpdate, statements)
             Scenario.check_versions(description, statements, "SELECT * FROM t ORDER BY id", "SELECT 4, 1, 3, 3, NULL",
               earlier_error: "UNIQUE constraint failed: t.b")
           else

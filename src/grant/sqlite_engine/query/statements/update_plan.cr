@@ -84,7 +84,7 @@ module Grant::SQLiteEngine::Query
     # most SPARE_VALUE_LIMIT are kept, so a run over many rows does not keep
     # them all.
     @list_of_spare_values = [] of Array(Value)
-    SPARE_VALUE_LIMIT = 8
+    SPARE_VALUE_LIMIT = 8_u8
 
     private def keep_values_of(rows : Array({Int64?, Array(Value), Array(Value)})) : Nil
       rows.each do |(_, _, values)|
@@ -166,6 +166,8 @@ module Grant::SQLiteEngine::Query
   # it (`AssignmentList#in_computing_order`): a new rowid first, which must
   # be an integer before anything else is computed.
   class CurrentValues
+    # The positions and expressions in their shared evaluation order.
+    getter ordered : AssignmentList
     @current : PseudoTable
     @new_rowid : RowProgram?
     @columns : RowProgram?
@@ -174,7 +176,7 @@ module Grant::SQLiteEngine::Query
     def initialize(session : Session, statement : SQL::Update, info : TableInfo, assignments : AssignmentList)
       name = statement.table.alias_name.try(&.value) || info.name
       @current = PseudoTable.new(name, info, outermost_only: true)
-      ordered = assignments.in_computing_order(info)
+      @ordered = ordered = assignments.in_computing_order(info)
       expressions = ordered.list_of_expressions
       sets_rowid = !info.without_rowid? && (ordered.list_of_positions.first == -1 || ordered.list_of_positions.first == info.rowid_alias)
       begin
@@ -308,8 +310,8 @@ module Grant::SQLiteEngine::Query
       columns = RowProgram.columns(@assignments.list_of_expressions)
       if timing_without_scan(statement).values.when_the_row_is_written?
         # C resolves the SET list before the WHERE.
-        @current_values = CurrentValues.new(@session, statement, info, @assignments)
-        @assignments = @assignments.in_computing_order(info)
+        @current_values = current = CurrentValues.new(@session, statement, info, @assignments)
+        @assignments = current.ordered
         columns = [] of SQL::ResultColumn
       end
       @targets = TargetRows.new(@session, info, statement.table, statement.indexed_by, statement.not_indexed,

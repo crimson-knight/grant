@@ -29,14 +29,15 @@ describe "An INSERT ... SELECT whose earlier rows change its source, next to C (
       setup = [Scenario::FOREIGN_KEYS, Scenario::PARENT,
                "CREATE TABLE c (id INTEGER PRIMARY KEY, v, w DEFAULT 7 REFERENCES p (id) ON DELETE #{action})#{suffix}",
                "INSERT INTO p VALUES (2, 0), (7, 7)", "INSERT INTO c VALUES (1, 'first', 2), (2, 'second', 2), (3, 'third', 2)"]
-      {"a table"             => "SELECT w, v FROM c",
-       "a table and a WHERE" => "SELECT w, v FROM c WHERE v <> 'third'",
-       "rowids"              => "SELECT w, v FROM c WHERE id IN (1, 2, 3)",
-       "a rowid range"       => "SELECT w, v FROM c WHERE id > 1",
-       "a UNION ALL"         => "SELECT w, v FROM c WHERE id = 1 UNION ALL SELECT w, v FROM c WHERE id > 1",
-       "a UNION"             => "SELECT w, v FROM c UNION SELECT w, v FROM c",
-       "a join"              => "SELECT a.w, b.v FROM c AS a JOIN c AS b ON b.id = a.id",
-       "a LIMIT"             => "SELECT w, v FROM c LIMIT 2",
+      {"a table"                        => "SELECT w, v FROM c",
+       "a table and a WHERE"            => "SELECT w, v FROM c WHERE v <> 'third'",
+       "rowids"                         => "SELECT w, v FROM c WHERE id IN (1, 2, 3)",
+       "a rowid range"                  => "SELECT w, v FROM c WHERE id > 1",
+       "a UNION ALL"                    => "SELECT w, v FROM c WHERE id = 1 UNION ALL SELECT w, v FROM c WHERE id > 1",
+       "an empty arm between two reads" => "SELECT w, v FROM c WHERE id = 1 UNION ALL SELECT 0, 0 WHERE 0 UNION ALL SELECT w, v FROM c WHERE id > 1",
+       "a UNION"                        => "SELECT w, v FROM c UNION SELECT w, v FROM c",
+       "a join"                         => "SELECT a.w, b.v FROM c AS a JOIN c AS b ON b.id = a.id",
+       "a LIMIT"                        => "SELECT w, v FROM c LIMIT 2",
       }.each do |source, query|
         Scenario.check("reads #{source} of #{kind} with ON DELETE #{action}", setup + ["INSERT OR REPLACE INTO p #{query}"])
       end
@@ -51,6 +52,17 @@ describe "An INSERT ... SELECT whose earlier rows change its source, next to C (
       Scenario.check("reads an index of the changed column of #{kind} with ON DELETE #{action}",
         setup + ["CREATE INDEX cw ON c (w)", "INSERT OR REPLACE INTO p SELECT w, v FROM c WHERE w = 2"])
     end
+  end
+
+  describe "an unordered UNION ALL source" do
+    setup = ["CREATE TABLE p(id INTEGER PRIMARY KEY, v)"]
+    empty = "SELECT 0, 0 WHERE 0 UNION ALL "
+    Scenario.check("reaches the last of 500 arms", setup + ["INSERT INTO p #{empty * 499}SELECT 1, 2"], ["p"])
+    Scenario.check("refuses 501 arms", setup + ["INSERT INTO p #{empty * 500}SELECT 1, 2"], ["p"])
+    Scenario.check("stops before a later error at LIMIT",
+      setup + ["INSERT INTO p SELECT 1, 2 UNION ALL SELECT 2, abs(-9223372036854775808) LIMIT 1"], ["p"])
+    Scenario.check("reads every arm for ORDER BY",
+      setup + ["INSERT INTO p SELECT 1, 2 UNION ALL SELECT 2, abs(-9223372036854775808) ORDER BY 2 LIMIT 1"], ["p"])
   end
 
   describe "x IN (SELECT column FROM table) over a table the insert changes" do

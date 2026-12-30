@@ -42,27 +42,9 @@ module Grant::SQLiteEngine::Query
       @target_name = @statement.table.alias_name.try(&.value) || info.name
       @override = @statement.verb.replace? ? ConflictAction::Replace : ConflictAction.from(@statement.conflict)
       @override = override unless override.default?
-      generated = @table.list_of_columns.select(&.generated?).map(&.position).to_set
-      positions = if columns = @statement.columns
-                    columns.map do |column|
-                      position = info.column_index(column.value)
-                      if position.nil?
-                        if !RowidName.rowid?(info, column.value) || info.without_rowid?
-                          raise SQLError.new("table #{info.name} has no column named #{column.value}")
-                        end
-                        position = info.rowid_alias || -1
-                      end
-                      if generated.includes?(position)
-                        raise SQLError.new(%(cannot INSERT into generated column "#{column.value}"))
-                      end
-                      position
-                    end
-                  else
-                    (0...info.list_of_column_names.size).reject { |position| generated.includes?(position) }
-                  end
-      positions = StatementJournal.leave_out_repeats(positions, info.rowid_alias || -1, @statement) if @statement.columns
-      @list_of_source_positions = @statement.source ? positions : [] of Int32
+      @list_of_source_positions = StatementJournal.source_positions(@table, @statement)
       if source = @statement.source
+        positions = @list_of_source_positions
         query = source
         if with_clause = @statement.with_clause
           query = SQL::SelectStatement.new(with_clause, source.cores, source.operators, source.order_by, source.limit)
@@ -74,7 +56,7 @@ module Grant::SQLiteEngine::Query
         compiler.looks_keys_up_live = true
         compiled = compiler.compile_insert_source(query, positions)
         @source_reads_target = compiler.reads_written_table?
-        width = compiled.list_of_column_names.size
+        width = compiled.list_of_column_names.size.to_u32
         if @statement.columns.nil? && width != positions.size
           raise SQLError.new("table #{info.name} has #{positions.size} columns but #{width} values were supplied")
         end
@@ -195,7 +177,7 @@ module Grant::SQLiteEngine::Query
           assigned = @assigned
           assigned.clear
           row.size.times { assigned << false }
-          explicit_rowid = nil.as(Value)
+          explicit_rowid : Value = nil
           @list_of_source_positions.each_with_index do |position, index|
             next if position < -1
             if position < 0
@@ -226,7 +208,7 @@ module Grant::SQLiteEngine::Query
     @row_buffer : Array(Value)? = nil
 
     private def take_row_buffer : Array(Value)
-      width = @table.list_of_columns.size
+      width = @table.list_of_columns.size.to_u32
       row = @row_buffer
       return Array(Value).new(width, nil) unless row
       @row_buffer = nil

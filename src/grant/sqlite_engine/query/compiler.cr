@@ -345,11 +345,13 @@ module Grant::SQLiteEngine::Query
       merge_keys = keys + (0...width).reject { |index| keys.any? { |key| key.position == index } }.map do |index|
         SortKey.new(index, collations[index], false, true)
       end
-      compound = CompoundProducer.new(plans.map(&.producer), statement.operators, collations,
-        ordered: ordered, list_of_merge_keys: ordered ? merge_keys : [] of SortKey)
       # Each SELECT of a UNION ALL without ORDER BY hands its rows on as they
       # come. Every other compound can sort them or fill a temporary table.
-      compound.carries_mark = ordering.empty? && statement.operators.all?(&.union_all?)
+      sequential = ordering.empty? && statement.operators.all?(&.union_all?)
+      compound = CompoundProducer.new(plans.map(&.producer), statement.operators, collations,
+        ordered: ordered, list_of_merge_keys: ordered ? merge_keys : [] of SortKey,
+        streams_insert: sequential && @query_depth == 1 && !@list_of_insert_positions.nil?)
+      compound.carries_mark = sequential
       producer : Producer = compound
       if wrapped && column_affinities.any?(&.real?)
         producer = RealAffinityProducer.new(producer, column_affinities.map(&.real?))

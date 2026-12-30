@@ -72,10 +72,25 @@ module Grant::SQLiteEngine::Query
     # The position each source column of *statement* fills (-1: the rowid):
     # the columns it names, else every column that is not generated.
     def self.source_positions(table : WriteTable, statement : SQL::Insert) : Array(Int32)
+      info = table.table_info
+      unless columns = statement.columns
+        return [] of Int32 unless statement.source
+        return table.list_of_columns.reject(&.generated?).map(&.position)
+      end
+      positions = columns.map do |column|
+        position = info.column_index(column.value)
+        if position
+          if table.list_of_columns[position].generated?
+            raise SQLError.new(%(cannot INSERT into generated column "#{column.value}"))
+          end
+          position
+        elsif RowidName.rowid?(info, column.value) && !info.without_rowid?
+          table.rowid_alias || -1
+        else
+          raise SQLError.new("table #{info.name} has no column named #{column.value}")
+        end
+      end
       return [] of Int32 unless statement.source
-      columns = statement.columns
-      return table.list_of_columns.reject(&.generated?).map(&.position) unless columns
-      positions = columns.map { |column| table.table_info.column_index(column.value) || table.rowid_alias || -1 }
       leave_out_repeats(positions, table.rowid_alias || -1, statement)
     end
 
