@@ -99,18 +99,21 @@ module Grant::Schema
       named if named.all? { |name| list_of_columns.any? { |column| same_name?(column[:name], name) } }
     end
 
-    # Asks for one child row whose key has a parent row.
-    # collar: none, #drop_table in drop_table_spec.cr checks keys with no match, a partial match and a match.
+    # Asks for one child row whose key has a parent row. Unary + removes a
+    # column's affinity, so the other column decides how the values compare:
+    # the parent's in SQLite 3.55.0, the child's in the actions of 3.51.0. A
+    # row that either finds counts, because the application may link either.
+    # collar: none, #drop_table in drop_table_spec.cr checks every pair of column types against the drop itself.
     private def match?(catalog : ::String, child : ::String, list_of_columns : Array(::String),
                        parent : ::String, list_of_targets : Array(::String)) : Bool
-      # The parent supplies the collation and affinity. Unary + removes
-      # the child's affinity without converting the stored value.
-      condition = list_of_columns.zip(list_of_targets).join(" AND ") do |column, target|
-        "p.#{SqliteStoredSql.quote_name(target)} = +c.#{SqliteStoredSql.quote_name(column)}"
+      { {"", "+"}, {"+", ""} }.any? do |(parent_sign, child_sign)|
+        condition = list_of_columns.zip(list_of_targets).join(" AND ") do |column, target|
+          "#{parent_sign}p.#{SqliteStoredSql.quote_name(target)} = #{child_sign}c.#{SqliteStoredSql.quote_name(column)}"
+        end
+        probe = "SELECT 1 FROM #{catalog}.#{SqliteStoredSql.quote_name(child)} AS c " \
+                "JOIN #{catalog}.#{SqliteStoredSql.quote_name(parent)} AS p ON #{condition} LIMIT 1"
+        @db.query_one?(probe, as: Int64) == 1_i64
       end
-      probe = "SELECT 1 FROM #{catalog}.#{SqliteStoredSql.quote_name(child)} AS c " \
-              "JOIN #{catalog}.#{SqliteStoredSql.quote_name(parent)} AS p ON #{condition} LIMIT 1"
-      @db.query_one?(probe, as: Int64) == 1_i64
     end
 
     private def same_name?(left : ::String, right : ::String) : Bool

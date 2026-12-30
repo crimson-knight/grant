@@ -227,19 +227,6 @@ describe Grant::Schema::SchemaStatements do
           end
         end
 
-        it "compares a child's number with the parent's text as SQLite does" do
-          with_drop_database do |_, db, statements|
-            db.exec "PRAGMA foreign_keys = OFF"
-            db.exec "CREATE TABLE posts(code TEXT UNIQUE)"
-            db.exec "INSERT INTO posts VALUES ('07')"
-            db.exec "CREATE TABLE comments(code INTEGER REFERENCES posts(code) ON DELETE CASCADE)"
-            db.exec "INSERT INTO comments VALUES (7)"
-            db.exec "PRAGMA foreign_keys = ON"
-            statements.drop_table(:posts)
-            db.scalar("SELECT code FROM comments").should eq 7_i64
-          end
-        end
-
         it "drops a self-referencing table" do
           with_drop_database do |_, db, statements|
             db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES posts ON DELETE CASCADE)"
@@ -278,6 +265,33 @@ describe Grant::Schema::SchemaStatements do
             expect_drop_refusal("SET NULL", %("main"."tags"), %("links")) { statements.drop_table(:tags) }
             db.scalar("SELECT name FROM links").should eq "new"
           end
+        end
+
+        it "refuses every drop that would change a row, for each pair of column types and stored values" do
+          list_of_types = ["", "TEXT", "INTEGER", "REAL", "NUMERIC", "BLOB"]
+          list_of_values = ["7", "'7'", "'07'", "'a'", "x'37'"]
+          refused = 0_u32
+          with_drop_database do |_, db, statements|
+            list_of_types.cartesian_product(list_of_types, list_of_values, list_of_values).each do |parent_type, child_type, parent_value, child_value|
+              pair = "posts(code #{parent_type}) #{parent_value}, comments(code #{child_type}) #{child_value}"
+              db.exec "PRAGMA foreign_keys = OFF"
+              db.exec "DROP TABLE IF EXISTS comments"
+              db.exec "DROP TABLE IF EXISTS posts"
+              db.exec "CREATE TABLE posts(code #{parent_type} UNIQUE)"
+              db.exec "CREATE TABLE comments(code #{child_type} REFERENCES posts(code) ON DELETE CASCADE)"
+              db.exec "INSERT INTO posts VALUES (#{parent_value})"
+              db.exec "INSERT INTO comments VALUES (#{child_value})"
+              db.exec "PRAGMA foreign_keys = ON"
+              begin
+                statements.drop_table(:posts)
+              rescue Grant::Schema::ReferencedTableError
+                refused += 1
+                next
+              end
+              {pair, db.scalar("SELECT count(*) FROM comments")}.should eq({pair, 1_i64})
+            end
+          end
+          refused.should eq 352_u32
         end
 
         it "reports a driver error of the check as a Grant error" do
