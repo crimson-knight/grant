@@ -394,6 +394,16 @@ end
           end
         end
 
+        it "finds a key given as money, and a missing value in loaded members" do
+          price = Grant::Money.new("20", "USD")
+          WalkOwner18s2.find(price).try(&.code).should eq(Grant::Decimal128.new(20))
+          WalkOwner18s2.where(code: [price]).count.should eq(1)
+          parent = WalkOwner18s2.find!(price)
+          parent.notes.to_a.size.should eq(1)
+          parent.notes.find_by(label: nil).try(&.endpoint_id).should eq(2)
+          parent.notes.find_by(owner_code: nil).should be_nil
+        end
+
         it "names each amount no row can hold when several are given" do
           notes = WalkOwner18s2.find!(20).notes
           expect_raises(Grant::RecordNotFound, "Couldn't find WalkNote18s2 with id 1.011, 1.012") { notes.ids = ["1.011", "1.012"] }

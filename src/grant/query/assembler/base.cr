@@ -26,7 +26,6 @@ module Grant::Query::Assembler
     abstract def pluck_sql(fields : Array(String)) : String
     abstract def touch_all(fields : Tuple, time : Time) : Int64
 
-    # collar: none, adapter assemblers call it. decimal_condition_spec.cr checks a rejected predicate.
     def where_clause(where_fields = @query.where_fields)
       clauses = where_fields.map do |clause|
         # Check if this is a statement-based condition
@@ -42,9 +41,6 @@ module Grant::Query::Assembler
           field = clause[:field]
           operator = clause[:operator]
           value = clause[:value]
-          if operator.in?(:misfit_eq, :misfit_in, :misfit_not, :misfit_nin)
-            next Grant::Query::DecimalReading.misfit_sql(quote_identifier(field), operator).to_s
-          end
 
           add_parameter(value)
 

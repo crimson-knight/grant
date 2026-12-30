@@ -164,6 +164,8 @@ end
       expect_raises(Grant::Decimal128::InexactError, message) { {{ kid }}.find_or_create_by(owner_code: bad, id: 94_i64) }
       expect_raises(Grant::Decimal128::InexactError, message) { {{ kid }}.find_or_create_by!(owner_code: bad, id: 95_i64) }
       expect_raises(Grant::Decimal128::InexactError, message) { {{ kid }}.find_or_initialize_by(owner_code: bad, id: 96_i64) }
+      large = {{ kid }}.where(owner_code: Grant::Decimal128.new(10_i64 ** {{ digits - 2 }}))
+      expect_raises(Grant::Decimal128::OverflowError, "does not fit precision {{ digits }} and scale 2") { large.create(id: 97_i64) }
       {{ kid }}.order(:id).to_a.map { |row| {row.id, row.owner_code} }.should eq(before)
     end
 
@@ -183,6 +185,72 @@ end
     end
   end
 {% end %}
+
+class FineOwner < Grant::Base
+  connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+  table fine_owners
+  column code : Grant::Decimal128, primary: true, auto: false, precision: 18, scale: 4
+  # An ordinary amount that shares its name with the foreign key of CoarseChild.
+  column owner_code : Grant::Decimal128?, precision: 18, scale: 2
+  column reference : Grant::Decimal128?, precision: 18, scale: 2
+  has_many :referrers, class_name: CoarseChild, primary_key: :reference, foreign_key: :reference_code
+  has_many :children, class_name: CoarseChild, primary_key: :code, foreign_key: :owner_code
+  has_many :impossible_children, -> { where(owner_code: Grant::Decimal128.parse("1.011")) }, class_name: CoarseChild, primary_key: :code, foreign_key: :owner_code
+end
+
+class CoarseChild < Grant::Base
+  connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+  table coarse_children
+  column id : Int64, primary: true, auto: false
+  column owner_code : Grant::Decimal128?, precision: 18, scale: 2
+  column reference_code : Grant::Decimal128?, precision: 18, scale: 2
+  belongs_to :owner, class_name: FineOwner, foreign_key: :owner_code, primary_key: :code, optional: true
+end
+
+describe "an amount that only the owner's column can hold" do
+  before_all do
+    FineOwner.migrator.drop_and_create
+    CoarseChild.migrator.drop_and_create
+    {"20", "0.20", "1.011"}.each { |text| FineOwner.create!(code: Grant::Decimal128.parse(text)) }
+    CoarseChild.create!(id: 1_i64)
+    CoarseChild.create!(id: 2_i64, owner_code: Grant::Decimal128.new(20))
+    CoarseChild.create!(id: 3_i64, owner_code: Grant::Decimal128.parse("0.20"))
+  end
+
+  after_all do
+    CoarseChild.migrator.drop
+    FineOwner.migrator.drop
+  end
+
+  it "reads an amount as a key only on the model and column an association names" do
+    FineOwner.where(code: Grant::Decimal128.new(20)).update_all(reference: Grant::Decimal128.parse("7.50"))
+    FineOwner.where(reference: "7.500").map(&.code).should eq([Grant::Decimal128.new(20)])
+    FineOwner.where(reference: "bad").to_a.should be_empty
+    CoarseChild.where(owner_code: "bad").to_a.should be_empty
+    expect_raises(Grant::Decimal128::ParseError, "is not a decimal number") { FineOwner.where(owner_code: "bad").to_a }
+  end
+
+  it "keeps the condition of an association scope beside a raw clause" do
+    owner = FineOwner.find!("20")
+    owner.children.all("AND id > 0").map(&.id).should eq([2])
+    owner.impossible_children.all("AND id > 0").should be_empty
+    owner.impossible_children.to_a.should be_empty
+  end
+
+  it "matches set values in a negated list after or" do
+    impossible = [Grant::Decimal128.parse("1.011")]
+    CoarseChild.where(id: 2_i64).or_in!(:owner_code, impossible).order(:id).ids.should eq([2])
+    CoarseChild.where(id: 2_i64).or_in!(:owner_code, impossible, negated: true).order(:id).ids.should eq([2, 3])
+  end
+
+  it "keeps NULL unknown when a record's key does not fit" do
+    owner = FineOwner.find!("1.011")
+    CoarseChild.where(owner: owner).ids.should be_empty
+    CoarseChild.where(owner: [owner]).ids.should be_empty
+    CoarseChild.where.not(owner: owner).order(:id).ids.should eq([2, 3])
+    CoarseChild.all.not { |scope| scope.where(owner: [owner]) }.order(:id).ids.should eq([2, 3])
+  end
+end
 
 class MixedPricePair < Grant::Base
   include Grant::CompositePrimaryKey
