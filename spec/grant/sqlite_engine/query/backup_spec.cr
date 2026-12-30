@@ -7,6 +7,7 @@ require "../../../../src/grant/drivers/sqlite3/grant_engine"
 require "../../../../src/grant/drivers/sqlite3/libsqlite3"
 require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/file_check"
+require "../../../support/sqlite_engine/watched_file_system"
 
 # Copies databases with `Engine::Database#backup_to` and `VACUUM INTO`
 # through Grant's engine and libsqlite3, in every pairing of the two, and
@@ -117,6 +118,123 @@ private module BackupDifferential
     end
   end
 
+  def self.create_copy(path : String, page_size : UInt32, row : UInt8) : Nil
+    database = open(ENGINES["c"], path)
+    begin
+      exec(database, "PRAGMA page_size = #{page_size}; CREATE TABLE t(a INTEGER UNIQUE, b TEXT); INSERT INTO t VALUES (#{row}, 'row #{row}')")
+    ensure
+      database.close
+    end
+  end
+
+  def self.check_copy(database : Engine::Database, page_size : UInt32, row : UInt8) : Nil
+    outcome(database, "SELECT a FROM t").should eq(%(code=101  [["i:#{row}"]]))
+    outcome(database, "PRAGMA page_size").should eq(%(code=101  [["i:#{page_size}"]]))
+  end
+
+  # Keep this descriptor open until the connections close. Closing even a
+  # read-only descriptor would drop the process's POSIX locks.
+  def self.check_refusal(target : Engine::Database, source : String, file : File, code : Int32, message : String) : Nil
+    before = file.gets_to_end
+    target.restore_from_file(source).should eq(code)
+    target.error_message.should eq(message)
+    file.rewind
+    (file.gets_to_end == before).should be_true
+  end
+
+  def self.change_page_size(other : Engine::Database, path : String, middle : String, new_size : UInt32, vacuum : Bool) : Nil
+    if vacuum
+      # C rebuilds a populated file at the requested page size.
+      changer = open(ENGINES["c"], path)
+      begin
+        exec(changer, "PRAGMA page_size = #{new_size}; VACUUM")
+      ensure
+        changer.close
+      end
+    else
+      other.restore_from_file(middle).should eq(0)
+    end
+  end
+
+  def self.check_files(path : String, source : String, saved : UInt8) : Nil
+    SQLiteFileCheck.expect_sound(path, {saved})
+    SQLiteFileCheck.expect_sound(source, {3})
+    check_shell(path, saved)
+  end
+
+  # Run in another process so checking the first restore keeps our locks intact.
+  def self.check_shell(path : String, saved : UInt8) : Nil
+    if shell = SQLiteEngineReferenceLibrary.shell
+      output = IO::Memory.new
+      Process.run(shell, [path, "PRAGMA integrity_check; SELECT a FROM t"], output: output).success?.should be_true
+      output.to_s.lines.should eq(["ok", saved.to_s])
+    end
+  end
+
+  def self.attempt_restore(target : Engine::Database, other : Engine::Database, source : String, file : File, busy : Bool, refused : Bool) : Nil
+    if busy
+      exec(other, "BEGIN IMMEDIATE")
+      check_refusal(target, source, file, 5, "database is locked")
+      exec(other, "ROLLBACK")
+    end
+    if refused
+      check_refusal(target, source, file, 8, "attempt to write a readonly database")
+      # The rejected copy must release its WAL writer.
+      exec(other, "BEGIN IMMEDIATE; ROLLBACK")
+    else
+      target.restore_from_file(source).should eq(0)
+    end
+  end
+
+  def self.check_restore(engine : Engine, old_size : UInt32, new_size : UInt32, *, vacuum : Bool, wal : Bool, busy : Bool = false) : Array(String)
+    list_of_results = [] of String
+    in_directory("restore-size") do |directory|
+      path = File.join(directory, "target.db")
+      source = File.join(directory, "backup.db")
+      middle = File.join(directory, "middle.db")
+      retry_path = File.join(directory, "retry.db")
+      source_size = busy && wal ? new_size : old_size
+      create_copy(path, old_size, 1_u8)
+      create_copy(source, source_size, 3_u8)
+      create_copy(middle, new_size, 2_u8) unless vacuum
+      middle_row = vacuum ? 1_u8 : 2_u8
+      refused = wal && source_size != new_size
+      saved = refused ? middle_row : 3_u8
+      size = refused ? new_size : source_size
+      # A WAL retry needs the same rows packed at the locked size.
+      retry_row = refused ? 3_u8 : 4_u8
+      create_copy(retry_path, size, retry_row)
+      File.open(path) do |file|
+        target = open(engine, path)
+        reader = open(engine, path)
+        other = open(engine, path)
+        begin
+          check_copy(target, old_size, 1_u8)
+          check_copy(reader, old_size, 1_u8)
+          change_page_size(other, path, middle, new_size, vacuum)
+          check_copy(other, new_size, middle_row)
+          if wal
+            outcome(other, "PRAGMA journal_mode = WAL").should eq(%(code=101  [["t:wal"]]))
+          end
+          attempt_restore(target, other, source, file, busy, refused)
+          check_shell(path, saved)
+          {target, reader, other}.each { |connection| check_copy(connection, size, saved) }
+          # Exercise the same handle again, including after a refusal.
+          target.restore_from_file(retry_path).should eq(0)
+          {target, reader, other}.each { |connection| check_copy(connection, size, retry_row) }
+          exec(other, "BEGIN IMMEDIATE; ROLLBACK")
+          outcome(target, "PRAGMA journal_mode").should eq(%(code=101  [["t:#{wal ? "wal" : "delete"}"]]))
+        ensure
+          {other, reader, target}.each(&.close)
+        end
+      end
+      check_files(path, source, retry_row)
+      SQLiteFileCheck.expect_sound(retry_path, {retry_row})
+      list_of_results = content(path)
+    end
+    list_of_results
+  end
+
   # One generated database: tables of random shape with random rows, some
   # deleted again so the file has free pages, some indexed, sometimes a
   # view, an AUTOINCREMENT table, header numbers.
@@ -156,6 +274,66 @@ private module BackupDifferential
     when 3 then "'#{random.hex(random.rand(0..12))}'"
     when 4 then "x'#{random.hex(random.rand(0..12))}'"
     else        "'long #{random.hex(8) * random.rand(1..700)}'"
+    end
+  end
+end
+
+describe "restoring after a page size change" do
+  { {1024_u32, 4096_u32}, {4096_u32, 1024_u32}, {1024_u32, 1024_u32}, {512_u32, 65536_u32}, {65536_u32, 512_u32} }.each do |old_size, new_size|
+    {false, true}.each do |vacuum|
+      {false, true}.each do |wal|
+        it "matches C after #{vacuum ? "VACUUM" : "another restore"} from #{old_size} to #{new_size} in #{wal ? "WAL" : "rollback"} mode" do
+          expected, actual = {"c", "grant"}.map do |label|
+            BackupDifferential.check_restore(BackupDifferential::ENGINES[label], old_size, new_size, vacuum: vacuum, wal: wal)
+          end
+          actual.should eq(expected)
+        end
+      end
+    end
+  end
+
+  it "takes the backup size when the target was emptied after the last read" do
+    BackupDifferential.in_directory("emptied-target") do |directory|
+      path = File.join(directory, "target.db")
+      source = File.join(directory, "backup.db")
+      BackupDifferential.create_copy(path, 65536_u32, 1_u8)
+      BackupDifferential.create_copy(source, 65536_u32, 3_u8)
+      File.open(path, "r+") do |file|
+        files = WatchedFileSystem.new
+        pager = Grant::SQLiteEngine::Pager.open_read_write(files, path)
+        target = Grant::SQLite3::Engine::GrantEngine::Database.new(Grant::SQLiteEngine::Database.new(pager, path))
+        begin
+          BackupDifferential.check_copy(target, 65536_u32, 1_u8)
+          file.truncate
+          file.size.should eq(0)
+          # A rewrite could hide a first page created at the default size.
+          journals = 0_u8
+          files.watcher = WatchedFileSystem::Watcher.new do |call, _|
+            if call.create_journal?
+              journals += 1
+              pager.in_write_transaction?.should be_true
+              pager.current_page_size.should eq(65536_u32)
+            end
+          end
+          target.restore_from_file(source).should eq(0)
+          journals.should eq(1_u8)
+          pager.in_write_transaction?.should be_false
+          BackupDifferential.check_copy(target, 65536_u32, 3_u8)
+          BackupDifferential.exec(target, "BEGIN IMMEDIATE; ROLLBACK")
+        ensure
+          target.close
+        end
+      end
+      BackupDifferential.check_files(path, source, 3_u8)
+    end
+  end
+
+  {false, true}.each do |wal|
+    it "matches C on a locked target and retry in #{wal ? "WAL" : "rollback"} mode" do
+      expected, actual = {"c", "grant"}.map do |label|
+        BackupDifferential.check_restore(BackupDifferential::ENGINES[label], 1024_u32, 4096_u32, vacuum: false, wal: wal, busy: true)
+      end
+      actual.should eq(expected)
     end
   end
 end

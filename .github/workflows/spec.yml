@@ -346,8 +346,13 @@ jobs:
           SQLITE_REPLICA_URL: sqlite3:./grant_replica.db
           GRANT_SQLITE_ENGINE: grant
 
-  # Each database suite runs in six parallel slices. Each version gets
-  # 40 minutes per slice, with five more minutes per job for setup.
+  # The database suites run in six slices each (spec-groups.sh --shard), side
+  # by side. Compiling each group is most of the cost; the slices are balanced
+  # on an estimate of it. A slice takes up to 25 minutes, and a slow runner has
+  # needed 2.2 times as long for the same group (#754), so each version gets 40
+  # minutes and each job five more for setup. A slice that takes more than 25
+  # minutes on several runs in a row has grown: balance the groups anew in
+  # spec-groups.sh.
   link-checks:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
