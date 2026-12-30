@@ -93,15 +93,22 @@ module Grant::Schema
     end
 
     # Reversible only when given the block that recreates the table.
-    def drop_table(name : TableName, if_exists : Bool = false, cascade : Bool = false, &block : TableDefinition ->) : Nil
-      record("drop_table",
-        ->(s : SchemaStatements) { s.drop_table(name, if_exists: if_exists, cascade: cascade); nil },
-        ->(s : SchemaStatements) { s.create_table(name) { |t| block.call(t) }; nil },
-        "create_table")
+    def drop_table(name : TableName, if_exists : Bool = false, cascade : Bool = false, *,
+                   allow_foreign_key_actions : Bool = false, &block : TableDefinition ->) : Nil
+      forward = Command::Action.new do |statements|
+        statements.drop_table(name, if_exists: if_exists, cascade: cascade, allow_foreign_key_actions: allow_foreign_key_actions)
+      end
+      inverse = Command::Action.new { |statements| statements.create_table(name) { |table| block.call(table) } }
+      record("drop_table", forward, inverse, "create_table")
     end
 
-    def drop_table(*names : TableName, if_exists : Bool = false, cascade : Bool = false) : Nil
-      record("drop_table", ->(s : SchemaStatements) { s.drop_table(*names, if_exists: if_exists, cascade: cascade); nil })
+    # Records the permission with the drop, checking references at replay time.
+    def drop_table(*names : TableName, if_exists : Bool = false, cascade : Bool = false,
+                   allow_foreign_key_actions : Bool = false) : Nil
+      forward = Command::Action.new do |statements|
+        statements.drop_table(*names, if_exists: if_exists, cascade: cascade, allow_foreign_key_actions: allow_foreign_key_actions)
+      end
+      record("drop_table", forward)
     end
 
     def rename_table(old : TableName, new : TableName) : Nil
