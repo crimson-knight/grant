@@ -297,6 +297,7 @@ module Grant::CompositePrimaryKey::Transactions
   # Reloads the record's attributes from the database in place, looking the
   # row up by its whole key tuple (so a constrained model cannot reload a row
   # of another tenant).
+  # collar: none, it has one row to read and no number to bound. The key of two columns in submission_owner_spec.cr covers what it drops.
   def reload
     return super unless self.class.keyed_by_tuple?
 
@@ -319,8 +320,8 @@ module Grant::CompositePrimaryKey::Transactions
 
     clear_before_type_cast
     self.new_record = false
-    clear_loaded_associations
     _autosave_reset_for_reload
+    clear_loaded_associations
     ensure_dirty_tracking_initialized
     original_attributes, changed_attributes, previous_changes = dirty_tracking_hashes
     original_attributes.clear

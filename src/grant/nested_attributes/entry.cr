@@ -6,6 +6,8 @@ module Grant::NestedAttributes
     getter attributes : Hash(String, Grant::Columns::Type)
     getter position : UInt32
     getter? stored = false
+    # True once a save of the owner began while the owner was new.
+    getter? for_new_owner = false
 
     # Each accepted assignment starts fresh, with independent marks at the submitted positions.
     def self.submission(fields : Array(Hash(String, Grant::Columns::Type))) : Array(Entry)
@@ -30,6 +32,14 @@ module Grant::NestedAttributes
       @stored = true
       # A rollback undoes only the mark that this write set.
       rollback_actions << Proc(Nil).new { @stored = false } if rollback_actions
+    end
+
+    # Lets `update_only` create this record: the owner is new at its save, so
+    # there is no record to update (#759).
+    #
+    # collar: none, the generated owner alone calls this helper. "update_only" in submission_owner_spec.cr covers it.
+    def give_to_new_owner : Nil
+      @for_new_owner = true
     end
 
     # Copies the fields still visible to the caller.

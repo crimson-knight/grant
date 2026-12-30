@@ -729,6 +729,7 @@ abstract class Grant::Base
       private def enlist_transaction_record
         return unless Grant::Transaction.in_explicit_transaction?
 
+        _nested_before_snapshot
         Grant::Transaction.enlist_record_rollback_action(__transaction_rollback_action)
       end
 
@@ -747,6 +748,7 @@ abstract class Grant::Base
         was_new_record = new_record?
         was_destroyed = destroyed?
         was_readonly = readonly?
+        submitted_edits = _grant_submitted_edits
 
         Proc(Nil).new do
           restore_column_values_for_transaction(column_values)
@@ -761,6 +763,7 @@ abstract class Grant::Base
           if pending_commit_callbacks
             _pending_commit_callbacks.concat(pending_commit_callbacks)
           end
+          _grant_submit_again(submitted_edits)
         end
       end
     end
