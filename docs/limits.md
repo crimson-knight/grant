@@ -102,7 +102,7 @@ continues to use locks on individual handles.
 one file containing row 1. One program adds 2 through `app.db`, writing
 `app.db-wal`. Before a checkpoint, a second program using `second.db`
 sees only 1. If it adds 3, it writes `second.db-wal` and sees 1 and 3.
-The first program still sees 1 and 2. Both Grant and C SQLite 3.55.0
+The first program still sees 1 and 2. Both Grant and C SQLite
 allow these writes. A checkpoint can lose changes from the other log.
 
 Two connections **in one process** also open separate logs, but they
