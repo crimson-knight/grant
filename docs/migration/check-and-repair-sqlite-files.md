@@ -21,6 +21,13 @@ Inside another such block, also with a loop or a yielding method in between, **l
 `next`**. After `break` or `return` it can stay open: later saves on that fiber are then lost, or its
 connection or lock stays taken. The [changelog](../../CHANGELOG.md) has the details under 0.32.5.
 
+If you restored through a connection that had read the file before another restore or
+`VACUUM` changed its page size, [check the file](#2-check-the-file) and compare its rows
+with the backup. Earlier versions could report success even when the file was damaged
+([#586](https://github.com/crimson-knight/grant/issues/586)). Keep the original backup.
+With the fix, a restore in WAL mode requires matching page sizes. A lock refusal leaves
+the target unchanged, so you can retry after the writer finishes.
+
 - [Before you start](#before-you-start)
 - [How every repair ends](#how-every-repair-ends)
 - [1. Look for two kinds of index](#1-look-for-two-kinds-of-index)
