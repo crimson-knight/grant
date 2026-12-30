@@ -307,6 +307,7 @@ assert(floor.dig("strategy","matrix","adapter") == %w[sqlite mysql pg], "all dat
 assert(floor["timeout-minutes"] == 90, "type-check budget")
 assert(floor.fetch("steps").any? { |s| s["run"].to_s.include?("spec-groups.sh") && s["run"].include?("matrix.adapter") && s.dig("env","SPEC_GROUP_PROGRAM") == "check" }, "check each adapter")
 assert(spec.fetch("coverage").fetch("if").include?("outputs.coverage"), "coverage selection")
+assert(jobs.call("coverage").fetch("coverage").fetch("timeout-minutes") == 10, "coverage merge budget")
 assert(jobs.call("release").fetch("full-matrix").fetch("uses") == "./.github/workflows/spec.yml", "tagged matrix")
 assert(jobs.call("release").fetch("release-metadata").fetch("needs").include?("full-matrix"), "release needs verified result")
 assert(spec.values.none? { |v| v.dig("permissions","issues") == "write" }, "read-only spec jobs")
