@@ -209,7 +209,7 @@ module Grant::Transactions
             i.before_save
             i.before_create
           end
-          adapter.import(table_name, {{primary_key.name.stringify}}, {{ann[:auto]}}, fields_duplicate, slice)
+          adapter.import(table_name, {{ primary_key.name.stringify }}, {{ ann[:auto] }}, fields_duplicate, slice)
           slice.each do |i|
             i.after_create
             i.after_save
@@ -253,7 +253,7 @@ module Grant::Transactions
             i.before_save
             i.before_create
           end
-          adapter.import(table_name, {{primary_key.name.stringify}}, {{ann[:auto]}}, fields_duplicate, slice, update_on_duplicate: update_on_duplicate, columns: columns)
+          adapter.import(table_name, {{ primary_key.name.stringify }}, {{ ann[:auto] }}, fields_duplicate, slice, update_on_duplicate: update_on_duplicate, columns: columns)
           slice.each do |i|
             i.after_create
             i.after_save
@@ -295,7 +295,7 @@ module Grant::Transactions
             i.before_save
             i.before_create
           end
-          adapter.import(table_name, {{primary_key.name.stringify}}, {{ann[:auto]}}, fields_duplicate, slice, ignore_on_duplicate: ignore_on_duplicate)
+          adapter.import(table_name, {{ primary_key.name.stringify }}, {{ ann[:auto] }}, fields_duplicate, slice, ignore_on_duplicate: ignore_on_duplicate)
           slice.each do |i|
             i.after_create
             i.after_save
@@ -326,41 +326,41 @@ module Grant::Transactions
       fields = self.class.content_fields.dup
       params = content_values
 
-      if value = @{{primary_key.name.id}}
-        fields << {{primary_key.name.stringify}}
+      if value = @{{ primary_key.name.id }}
+        fields << {{ primary_key.name.stringify }}
         params << value
       end
 
       {% if primary_key.type == Int32? && ann[:auto] == true %}
-        if @{{primary_key.name.id}}
+        if @{{ primary_key.name.id }}
           self.class.adapter.insert(self.class.table_name, fields, params, lastval: nil)
         else
-          @{{primary_key.name.id}} = self.class.adapter.insert(self.class.table_name, fields, params, lastval: {{primary_key.name.stringify}}).to_i32
+          @{{ primary_key.name.id }} = self.class.adapter.insert(self.class.table_name, fields, params, lastval: {{ primary_key.name.stringify }}).to_i32
         end
       {% elsif primary_key.type == Int64? && ann[:auto] == true %}
-        if @{{primary_key.name.id}}
+        if @{{ primary_key.name.id }}
           self.class.adapter.insert(self.class.table_name, fields, params, lastval: nil)
         else
-          @{{primary_key.name.id}} = self.class.adapter.insert(self.class.table_name, fields, params, lastval: {{primary_key.name.stringify}})
+          @{{ primary_key.name.id }} = self.class.adapter.insert(self.class.table_name, fields, params, lastval: {{ primary_key.name.stringify }})
         end
       {% elsif primary_key.type == UUID? && ann[:auto] == true %}
           # if the primary key has not been set, then do so
 
-          unless fields.includes?({{primary_key.name.stringify}})
+          unless fields.includes?({{ primary_key.name.stringify }})
             _uuid = {% if ann[:uuid_version] == :v7 %}UUID.v7{% else %}UUID.random{% end %}
-            @{{primary_key.name.id}} = _uuid
+            @{{ primary_key.name.id }} = _uuid
             params << _uuid
-            fields << {{primary_key.name.stringify}}
+            fields << {{ primary_key.name.stringify }}
           end
           self.class.adapter.insert(self.class.table_name, fields, params, lastval: nil)
       {% elsif ann[:auto] == true %}
         {% raise "Failed to define #{@type.name}#save: Primary key must be Int(32|64) or UUID, or set `auto: false` for natural keys.\n\n  column #{primary_key.name} : #{primary_key.type}, primary: true, auto: false\n" %}
       {% else %}
-        if @{{primary_key.name.id}}
+        if @{{ primary_key.name.id }}
           self.class.adapter.insert(self.class.table_name, fields, params, lastval: nil)
         else
-          message = "Primary key('{{primary_key.name}}') cannot be null"
-          errors << Grant::Error.new({{primary_key.name.stringify}}, message)
+          message = "Primary key('{{ primary_key.name }}') cannot be null"
+          errors << Grant::Error.new({{ primary_key.name.stringify }}, message)
           raise DB::Error.new
         end
       {% end %}
@@ -378,7 +378,7 @@ module Grant::Transactions
 
     {% begin %}
       {% primary_key = @type.instance_vars.find { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:primary] } %}
-      Grant::Logs::Model.debug { "Record created - #{self.class.name} [id: #{@{{primary_key.name.id}}}]" }
+      Grant::Logs::Model.debug { "Record created - #{self.class.name} [id: #{@{{ primary_key.name.id }}}]" }
     {% end %}
   end
 
@@ -394,20 +394,20 @@ module Grant::Transactions
     # through a read-only relation) cannot be persisted. Mirrors AR.
     raise Grant::ReadOnlyRecordError.new("#{self.class.name} is marked as read only") if readonly?
 
-    Grant::Logs::Model.debug { "Updating record - #{self.class.name} [id: #{@{{primary_key.name.id}}}]" }
+    Grant::Logs::Model.debug { "Updating record - #{self.class.name} [id: #{@{{ primary_key.name.id }}}]" }
 
     fields = self.class.content_fields.dup
-    params = content_values + [@{{primary_key.name.id}}]
+    params = content_values + [@{{ primary_key.name.id }}]
 
     if self.class.partial_updates? && self.class.__partial_update_safe?
       changed_columns = __changed_column_names
       if changed_columns.empty?
-        Grant::Logs::Model.debug { "Skipping update, nothing changed - #{self.class.name} [id: #{@{{primary_key.name.id}}}]" }
+        Grant::Logs::Model.debug { "Skipping update, nothing changed - #{self.class.name} [id: #{@{{ primary_key.name.id }}}]" }
         return
       end
       if !skip_timestamps && self.class.record_timestamps?
         set_timestamps(mode: :update)
-        params = content_values + [@{{primary_key.name.id}}]
+        params = content_values + [@{{ primary_key.name.id }}]
         self.class.update_timestamp_columns.each { |column_name| changed_columns << column_name unless changed_columns.includes?(column_name) }
       end
       # Keep only the columns that changed (plus the update timestamp).
@@ -419,12 +419,12 @@ module Grant::Transactions
           kept_params << params[index]
         end
       end
-      kept_params << @{{primary_key.name.id}}
+      kept_params << @{{ primary_key.name.id }}
       fields = kept_fields
       params = kept_params
     elsif !skip_timestamps && self.class.record_timestamps?
       set_timestamps(mode: :update)
-      params = content_values + [@{{primary_key.name.id}}]
+      params = content_values + [@{{ primary_key.name.id }}]
     end
 
     # Do not update creation timestamps on update
@@ -448,13 +448,13 @@ module Grant::Transactions
     return if fields.empty?
 
     begin
-      __perform_row_update(fields, params, @{{primary_key.name.id}}.as(Grant::Columns::Type))
+      __perform_row_update(fields, params, @{{ primary_key.name.id }}.as(Grant::Columns::Type))
 
-      Grant::Logs::Model.debug { "Record updated - #{self.class.name} [id: #{@{{primary_key.name.id}}}]" }
+      Grant::Logs::Model.debug { "Record updated - #{self.class.name} [id: #{@{{ primary_key.name.id }}}]" }
     rescue ex : Grant::TenantMismatchError | Grant::NoTenantError | Grant::StatementInvalid | Grant::Transaction::ReadOnlyError
       raise ex
     rescue err
-      Grant::Logs::Model.error { "Failed to update record - #{self.class.name} [id: #{@{{primary_key.name.id}}}] - #{err.message}" }
+      Grant::Logs::Model.error { "Failed to update record - #{self.class.name} [id: #{@{{ primary_key.name.id }}}] - #{err.message}" }
       raise DB::Error.new(err.message, cause: err)
     end
   {% end %}
@@ -521,12 +521,12 @@ module Grant::Transactions
     {% raise raise "A primary key must be defined for #{@type.name}." unless primary_key %}
     {% ann = primary_key.annotation(Grant::Column) %}
 
-    Grant::Logs::Model.debug { "Destroying record - #{self.class.name} [id: #{@{{primary_key.name.id}}}]" }
+    Grant::Logs::Model.debug { "Destroying record - #{self.class.name} [id: #{@{{ primary_key.name.id }}}]" }
 
-    __perform_row_destroy(@{{primary_key.name.id}}.as(Grant::Columns::Type))
+    __perform_row_destroy(@{{ primary_key.name.id }}.as(Grant::Columns::Type))
     @destroyed = true
 
-    Grant::Logs::Model.debug { "Record destroyed - #{self.class.name} [id: #{@{{primary_key.name.id}}}]" }
+    Grant::Logs::Model.debug { "Record destroyed - #{self.class.name} [id: #{@{{ primary_key.name.id }}}]" }
   {% end %}
   end
 
@@ -585,14 +585,14 @@ module Grant::Transactions
     enclosing_transaction = Grant::Transaction.current_state_for?(self.class.transaction_adapter)
 
     # Which operation a failed save's after_rollback belongs to, for `on:`.
-    save_rollback_action = (@{{primary_key.name.id}} && !new_record?) ? Grant::CommitCallbacks::ACTION_UPDATE : Grant::CommitCallbacks::ACTION_CREATE
+    save_rollback_action = (@{{ primary_key.name.id }} && !new_record?) ? Grant::CommitCallbacks::ACTION_UPDATE : Grant::CommitCallbacks::ACTION_CREATE
 
     Grant::Transaction.run_proc(self.class.transaction_adapter, save_transaction, -> : Nil {
       enlist_transaction_record
 
       begin
         if validate
-          save_context = context || ((@{{primary_key.name.id}} && !new_record?) ? :update : :create)
+          save_context = context || ((@{{ primary_key.name.id }} && !new_record?) ? :update : :create)
           unless _autosave_valid?(operation, save_context)
             @last_save_failed_validation = true
             save_succeeded = false
@@ -602,7 +602,7 @@ module Grant::Transactions
 
         __run_around_save do
           __before_save
-          if @{{primary_key.name.id}} && !new_record?
+          if @{{ primary_key.name.id }} && !new_record?
             __run_around_update do
               __before_update
               __update(skip_timestamps: skip_timestamps)
@@ -659,7 +659,7 @@ module Grant::Transactions
 
         {% begin %}
         {% primary_key = @type.instance_vars.find { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:primary] } %}
-        Grant::Logs::Model.error { "Failed to save record - #{self.class.name} [id: #{@{{primary_key.name.id}}}] [new_record: #{new_record?}] - #{message}" }
+        Grant::Logs::Model.error { "Failed to save record - #{self.class.name} [id: #{@{{ primary_key.name.id }}}] [new_record: #{new_record?}] - #{message}" }
         {% end %}
       end
       return false
@@ -873,7 +873,7 @@ module Grant::Transactions
         raise Grant::ReadOnlyRecordError.new("#{self.class.name}##{readonly_field} is read only")
       end
 
-      persisted_primary_key = @{{primary_key.name.id}}
+      persisted_primary_key = @{{ primary_key.name.id }}
       fields = [] of String
       params = [] of Grant::Columns::Type
       string_args.each do |column_name, value|
@@ -894,11 +894,16 @@ module Grant::Transactions
         return true
       end
 
+      # Tenant writes already bind through update_all. Direct writes still
+      # have the model amounts returned by read_attribute.
+      fields.each_with_index do |column_name, index|
+        params[index] = self.class.__decimal_operand(column_name, params[index])
+      end
       params << persisted_primary_key
 
       begin
         self.class.adapter.update(self.class.table_name, self.class.primary_name, fields, params)
-        Grant::Logs::Model.debug { "Columns updated - #{self.class.name} [id: #{@{{primary_key.name.id}}}]" }
+        Grant::Logs::Model.debug { "Columns updated - #{self.class.name} [id: #{@{{ primary_key.name.id }}}]" }
       rescue err : Grant::StatementInvalid
         Grant::Logs::Model.error { "Failed to update_columns - #{self.class.name} [id: #{persisted_primary_key}] - #{err.message}" }
         raise err
@@ -965,7 +970,7 @@ module Grant::Transactions
     {% for number in [Int8, Int16, Int64, Float32, Float64] %}
       {% columns = @type.instance_vars.select { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:setter_type].resolve == number.resolve } %}
       {% unless columns.empty? %}
-        return {{number}}.zero if { {{columns.map(&.name.stringify).splat}} }.includes?(column)
+        return {{ number }}.zero if { {{ columns.map(&.name.stringify).splat }} }.includes?(column)
       {% end %}
     {% end %}
     0
@@ -1187,7 +1192,7 @@ module Grant::Transactions
 
         {% begin %}
         {% primary_key = @type.instance_vars.find { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:primary] } %}
-        Grant::Logs::Model.error { "Failed to destroy record - #{self.class.name} [id: #{@{{primary_key.name.id}}}] - #{message}" }
+        Grant::Logs::Model.error { "Failed to destroy record - #{self.class.name} [id: #{@{{ primary_key.name.id }}}] - #{message}" }
         {% end %}
       end
       run_rollback_callbacks if responds_to?(:run_rollback_callbacks)
@@ -1257,18 +1262,18 @@ module Grant::Transactions
       fields.each do |field|
         case field.to_s
           {% for time_field in @type.instance_vars.select { |ivar| ivar.type == Time? || ivar.type == Time } %}
-            when {{time_field.stringify}}
-              if self.class.readonly_attributes.includes?({{time_field.stringify}})
-                raise Grant::ReadOnlyRecordError.new("#{self.class.name}#" + {{time_field.stringify}} + " is read only")
+            when {{ time_field.stringify }}
+              if self.class.readonly_attributes.includes?({{ time_field.stringify }})
+                raise Grant::ReadOnlyRecordError.new("#{self.class.name}#" + {{ time_field.stringify }} + " is read only")
               end
-              self.{{time_field.id}} = Grant::Timestamps.stamp({{time_field.stringify}}, touch_time, self.class.timestamp_precision)
-              touch_fields << {{time_field.stringify}} unless touch_fields.includes?({{time_field.stringify}})
+              self.{{ time_field.id }} = Grant::Timestamps.stamp({{ time_field.stringify }}, touch_time, self.class.timestamp_precision)
+              touch_fields << {{ time_field.stringify }} unless touch_fields.includes?({{ time_field.stringify }})
           {% end %}
         else
-          if {{@type.instance_vars.map(&.name.stringify)}}.includes? field.to_s
-            raise "{{@type.name}}.#{field} cannot be touched.  It is not of type `Time`."
+          if {{ @type.instance_vars.map(&.name.stringify) }}.includes? field.to_s
+            raise "{{ @type.name }}.#{field} cannot be touched.  It is not of type `Time`."
           else
-            raise "Field '#{field}' does not exist on type '{{@type.name}}'."
+            raise "Field '#{field}' does not exist on type '{{ @type.name }}'."
           end
         end
       end

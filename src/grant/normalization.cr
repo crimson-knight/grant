@@ -71,6 +71,7 @@ module Grant::Normalization
     # Columns with neither pass the value straight through.
     #
     # :nodoc:
+    # collar: none, find_by and named where call it from other types. decimal_comparison_spec.cr covers both.
     def coerce_where_value(field : String, value)
       {% for method in @type.class.methods %}
         {% if method.name.starts_with?("__normalize_") %}
@@ -93,6 +94,14 @@ module Grant::Normalization
           {% end %}
         {% end %}
       {% end %}
+      # The list and range paths convert each of their own operands. Convert a scalar
+      # here so find_by and a named where use exactly the same operand.
+      shape = Grant::Query::DecimalReading.declaration(self, field)
+      if shape.integer_on_sqlite?
+        return value if value.is_a?(Array)
+        return shape.comparison(value, decimal_sqlite?) if value.is_a?(Grant::Columns::Type)
+        return value
+      end
       # Enum lookups run after the normalizers, so a column declaring both
       # `enum_attribute` and `normalizes` still binds the stored representation.
       {% for method in @type.class.methods %}
@@ -104,16 +113,62 @@ module Grant::Normalization
       value
     end
 
-    # The value a comparison on *field* binds for *value*: a
-    # `Grant::Decimal128` or `Grant::Money` compared with a decimal column
-    # becomes that column's stored form (on SQLite, the coefficient at the
-    # column scale). Any other field or value passes straight through. Use it
+    # Returns a structured operand in the column's storage units. While
+    # composing a scatter query only the quoting adapter is available.
+    # :nodoc:
+    # collar: none, the query and write paths call it. decimal_comparison_spec.cr covers the stored values.
+    def __decimal_operand(field : String, value : Grant::Columns::Type) : Grant::Columns::Type
+      shape = Grant::Query::DecimalReading.declaration(self, field)
+      return value unless shape.kind.fixed?
+
+      shape.comparison(value, decimal_sqlite?)
+    end
+
+    private def decimal_sqlite? : Bool
+      {% if @type.class.has_method?(:quoting_adapter) %}
+        quoting_adapter.sqlite?
+      {% else %}
+        adapter.sqlite?
+      {% end %}
+    end
+
+    # Returns the comparison value for a named field. Exact decimals, money,
+    # numeric text and numbers use the scale of an INTEGER decimal. Use it
     # to bind a decimal in a raw SQL fragment on SQLite:
     #
     # ```
     # Invoice.where("subtotal > ?", Invoice.coerce_exact_decimal_value("subtotal", value))
     # ```
     def coerce_exact_decimal_value(field : String, value)
+      shape = Grant::Query::DecimalReading.declaration(self, field)
+      if shape.integer_on_sqlite?
+        on_sqlite = decimal_sqlite?
+        if value.is_a?(Array)
+          # Keep a homogeneous list for IN chunking and PostgreSQL ANY.
+          if on_sqlite
+            return value.compact_map do |element|
+              next if element.nil?
+              return value unless element.is_a?(Grant::Columns::Type)
+              bound = shape.comparison(element, true)
+              return value unless bound.is_a?(Int64)
+              bound
+            end
+          end
+          bindings = value.compact_map do |element|
+            next if element.nil?
+            return value unless element.is_a?(Grant::Columns::Type)
+            bound = shape.comparison(element, false)
+            return value unless bound.is_a?(String)
+            bound
+          end
+          # A qualified Decimal128 list already uses one bind per amount on
+          # PostgreSQL. Preserve that statement shape after validation.
+          return value if field.includes?('.') && value.is_a?(Array(Grant::Decimal128))
+          return bindings
+        end
+        return shape.comparison(value, on_sqlite) if value.is_a?(Grant::Columns::Type)
+        return value
+      end
       {% for method in @type.class.methods %}
         {% if method.name.starts_with?("__decimal_bind_") %}
           return {{ method.name.id }}(value) if field == {{ method.name.gsub(/^__decimal_bind_/, "").stringify }}

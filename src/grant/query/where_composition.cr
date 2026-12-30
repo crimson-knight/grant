@@ -164,6 +164,7 @@ class Grant::Query::Builder(Model)
   # `field IN (...) OR field IS NULL OR (field >= ? AND field <= ?)` for an
   # array that mixes plain values, nil and ranges.
   @[TypeOnce]
+  # collar: none, named where reaches this through the array type dispatch. decimal_range_spec.cr covers mixed bounds.
   private def add_mixed_array_condition(join : Symbol, field : String, values : Array) : Nil
     field_sql = structured_field_sql(field)
     scalars = [] of Grant::Columns::Type
@@ -173,13 +174,13 @@ class Grant::Query::Builder(Model)
 
     values.each do |item|
       if item.is_a?(Range)
-        predicate, bound_values = range_predicate(field_sql, item)
+        predicate, bound_values = range_predicate(field, item)
         spans << predicate
         span_values.concat(bound_values)
       elsif item.nil?
         has_nil = true
       else
-        scalars << item.as(Grant::Columns::Type)
+        scalars << Model.__decimal_operand(field, item)
       end
     end
 
@@ -194,19 +195,20 @@ class Grant::Query::Builder(Model)
     register_raw_where_column(predicate, field) unless parts.empty?
   end
 
-  # SQL for one range over an already-quoted column: the bounds it has, ANDed
+  # SQL for one range over a column: the bounds it has, ANDed
   # (`1=1` when it has neither), with their values.
   @[TypeOnce]
-  private def range_predicate(field_sql : String, range : Range) : Tuple(String, Array(Grant::Columns::Type))
+  private def range_predicate(field : String, range : Range) : Tuple(String, Array(Grant::Columns::Type))
+    field_sql = structured_field_sql(field)
     parts = [] of String
     values = [] of Grant::Columns::Type
     if lower = range.begin
       parts << "#{field_sql} >= ?"
-      values << lower.as(Grant::Columns::Type)
+      values << Model.__decimal_operand(field, lower)
     end
     if upper = range.end
       parts << "#{field_sql} #{range.exclusive? ? "<" : "<="} ?"
-      values << upper.as(Grant::Columns::Type)
+      values << Model.__decimal_operand(field, upper)
     end
     {parts.empty? ? "1=1" : "(#{parts.join(" AND ")})", values}
   end
@@ -224,16 +226,15 @@ class Grant::Query::Builder(Model)
     upper_operator = range.exclusive? ? :lt : :lteq
 
     if join == :and
-      if lower = range.begin
-        add_field_condition(:and, field, :gteq, lower)
-      end
-      if upper = range.end
-        add_field_condition(:and, field, upper_operator, upper)
-      end
+      # Convert both bounds before changing a bang relation.
+      lower = Model.__decimal_operand(field, range.begin)
+      upper = Model.__decimal_operand(field, range.end)
+      add_field_condition(:and, field, :gteq, lower) unless lower.nil?
+      add_field_condition(:and, field, upper_operator, upper) unless upper.nil?
       return
     end
 
-    predicate, values = range_predicate(structured_field_sql(field), range)
+    predicate, values = range_predicate(field, range)
     own_where_fields << {join: :or, stmt: predicate, values: values}
     register_raw_where_column(predicate, field) unless values.empty?
   end
@@ -295,7 +296,7 @@ class Grant::Query::Builder(Model)
     end
 
     type_column = reflection.foreign_type || raise ArgumentError.new("Polymorphic association #{Model.name}##{name} has no type column")
-    if join == :and && entries.size == 1 && (type_name = entries.first[1]) && !entries.first[0].nil?
+    if {join, entries.size} == {:and, 1} && (type_name = entries.first[1]) && !entries.first[0].nil?
       add_field_condition(:and, foreign_key, :eq, entries.first[0])
       add_field_condition(:and, type_column, :eq, type_name)
       return
@@ -517,7 +518,7 @@ class Grant::Query::Builder(Model)
     differing << :joins if @join_clauses != other.join_clauses
     differing << :limit if @limit != other.limit
     differing << :offset if @offset != other.offset
-    differing << :lock if @lock_mode != other.lock_mode || @lock_clause != other.lock_clause
+    differing << :lock if {@lock_mode, @lock_clause} != {other.lock_mode, other.lock_clause}
     differing << :select if @select_columns != other.select_columns
     differing << :distinct if @distinct != other.distinct?
     differing << :includes if @includes_associations != other.includes_associations

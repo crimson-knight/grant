@@ -102,7 +102,7 @@ module Grant::Counters
         {% end %}
         # The signed minimum fits the bind, but its magnitude does not.
         set_clause << "#{column_name} = COALESCE(#{column_name}, 0) + #{placeholder}"
-        set_values << delta
+        set_values << __decimal_operand(field, delta)
       end
 
       __counter_touch_columns(touch).each do |column|

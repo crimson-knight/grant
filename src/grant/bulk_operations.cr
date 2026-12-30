@@ -148,7 +148,7 @@ module Grant::BulkOperations
       end
     {% end %}
     return if value.nil?
-    return value if value.is_a?(Grant::Columns::Type)
+    return __decimal_operand(column, value) if value.is_a?(Grant::Columns::Type)
     raise ArgumentError.new("Cannot store #{value.class} in #{name}.#{column}; declare a converter for the column")
   end
 
@@ -173,6 +173,19 @@ module Grant::BulkOperations
     record
   end
 
+  private def __check_bulk_columns(rows : Array(Hash(K, V))) : Nil forall K, V
+    known = fields
+    keys = rows.first?.try(&.keys.map(&.to_s).sort!) || [] of String
+    rows.each do |row|
+      if row.keys.map(&.to_s).sort! != keys
+        raise ArgumentError.new("All objects being inserted must have the same keys")
+      end
+    end
+    keys.each do |key|
+      raise ArgumentError.new("Unknown column #{key.inspect} for #{name}") unless known.includes?(key)
+    end
+  end
+
   # Builds and runs the statements. Returns the returned records, the rows
   # affected, and the last generated id.
   private def __bulk_write(rows : Array(Hash(K, V)), mode : Grant::Bulk::Conflict::Mode,
@@ -184,16 +197,7 @@ module Grant::BulkOperations
       raise ArgumentError.new("Pass either update_only or on_duplicate, not both")
     end
 
-    known = fields
-    keys = rows.first?.try(&.keys.map(&.to_s).sort!) || [] of String
-    rows.each do |row|
-      if row.keys.map(&.to_s).sort! != keys
-        raise ArgumentError.new("All objects being inserted must have the same keys")
-      end
-    end
-    keys.each do |key|
-      raise ArgumentError.new("Unknown column #{key.inspect} for #{name}") unless known.includes?(key)
-    end
+    __check_bulk_columns(rows)
 
     values = rows.map do |row|
       converted = Hash(String | Symbol, Grant::Columns::Type).new
@@ -232,6 +236,7 @@ module Grant::BulkOperations
     records = [] of self
     affected = 0_i64
     last_id = 0_i64
+    # collar: none, this local block runs each chunk of the six bulk methods covered in decimal_writes_spec.cr.
     run = -> {
       values.each_slice(per_chunk) do |chunk|
         binds = [] of Grant::Columns::Type
@@ -240,8 +245,8 @@ module Grant::BulkOperations
         elapsed = Time.measure do
           adapter.open(sql, binds, name) do |db|
             if returning_columns
-              db.query(sql, args: adapter.normalize_bind_values(binds)) do |rs|
-                rs.each { records << __bulk_returned_record(rs, returning_columns) }
+              db.query(sql, args: adapter.normalize_bind_values(binds)) do |result_set|
+                result_set.each { records << __bulk_returned_record(result_set, returning_columns) }
               end
             else
               result = db.exec(sql, args: adapter.normalize_bind_values(binds))
@@ -264,12 +269,7 @@ module Grant::BulkOperations
     {records, affected, last_id}
   end
 
-  private def __bulk_conflict(mode : Grant::Bulk::Conflict::Mode, columns : Array(String),
-                              unique_by : (Array(Symbol) | String)?, update_only : Array(Symbol)?,
-                              on_duplicate : Grant::Sql::Fragment?, record_timestamps : Bool,
-                              auto_created : Array(String)) : Grant::Bulk::Conflict
-    return Grant::Bulk::Conflict.new(mode) if mode.raise?
-
+  private def __bulk_target(unique_by : Array(Symbol) | String?) : Array(String)
     target = [] of String
     if unique_by.is_a?(String)
       target = adapter.unique_index_columns(table_name, unique_by) ||
@@ -280,6 +280,16 @@ module Grant::BulkOperations
         raise ArgumentError.new("Unknown unique_by column #{column.inspect} for #{name}") unless fields.includes?(column)
       end
     end
+    target
+  end
+
+  private def __bulk_conflict(mode : Grant::Bulk::Conflict::Mode, columns : Array(String),
+                              unique_by : (Array(Symbol) | String)?, update_only : Array(Symbol)?,
+                              on_duplicate : Grant::Sql::Fragment?, record_timestamps : Bool,
+                              auto_created : Array(String)) : Grant::Bulk::Conflict
+    return Grant::Bulk::Conflict.new(mode) if mode.raise?
+
+    target = __bulk_target(unique_by)
     return Grant::Bulk::Conflict.new(mode, target) if mode.skip?
 
     target = [primary_name] if target.empty? && !adapter.mysql?

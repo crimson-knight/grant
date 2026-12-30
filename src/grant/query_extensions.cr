@@ -100,6 +100,7 @@ class Grant::Query::Builder(Model)
       raise ArgumentError.new("Bulk writes with a chunked IN list cannot preserve limit or offset")
     end
 
+    assignments = assignments.map { |column, value| {column, Model.__decimal_operand(column, value)} }
     if should_chunk_in?
       return chunked_update_all(assignments)
     end

@@ -215,6 +215,13 @@ module Grant::Sharding
     def sum(column : Symbol | String, as type : T.class) : T forall T
       return super if @local_execution
 
+      # A fraction on one shard can complete a whole amount on another.
+      {% if T == Int64 %}
+        if exact_decimal_shape(column.to_s).integer_on_sqlite?
+          total = execution.sum(column, Grant::Decimal128)
+          return numeric_from_text(total.to_s, type)
+        end
+      {% end %}
       execution.sum(column, type)
     end
 
