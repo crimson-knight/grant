@@ -204,6 +204,60 @@ for the DSL and the type catalog but not exercised through model persistence
 An enum column maps to the `T` of its `Grant::Converters::Enum(E, T)`
 converter, `String` by default.
 
+### Dropping a SQLite table
+
+With `disable_ddl_transaction!`, SQLite can apply foreign key actions during
+`DROP TABLE`. If foreign keys are on and a row in another table refers to a
+row you would drop, `drop_table` raises `Grant::Schema::ReferencedTableError`
+before sending the drop. The error lists each referencing table and its
+`ON DELETE` action. Both SQLite engines check the target database, including
+an attached database. The check also runs when Grant reverses `create_table`,
+replaces a table with `force:`, or runs `drop_join_table`.
+
+Suppose `posts(id, title)` has a primary key on `id`, and `comments.post_id`
+references it. Choose one of these migrations.
+
+**Keep the comments and their links.** Use Grant's normal migration
+transaction for the complete rebuild. Grant turns off enforcement before
+the transaction and restores the original setting afterward.
+
+```crystal
+class RebuildPostsKeepingComments < Grant::Schema::Migration
+  migration_version 20261222000506
+
+  def up : Nil
+    execute "CREATE TABLE new_posts(id INTEGER PRIMARY KEY, title VARCHAR(50))"
+    execute "INSERT INTO new_posts SELECT id, title FROM posts"
+    drop_table :posts
+    execute "ALTER TABLE new_posts RENAME TO posts"
+  end
+end
+```
+
+**Let SQLite apply its rules.** With enforcement on, this migration deletes
+matching comments for `ON DELETE CASCADE` or clears their post IDs for
+`ON DELETE SET NULL`. A `RESTRICT` constraint can still stop the drop.
+
+```crystal
+class DropPostsWithActions < Grant::Schema::Migration
+  migration_version 20261222000505
+  disable_ddl_transaction!
+
+  def up : Nil
+    drop_table :posts, allow_foreign_key_actions: true
+  end
+end
+```
+
+The `cascade:` option applies only to PostgreSQL. For a manual rebuild
+outside a transaction, see the enforcement steps below.
+
+An empty child table, a NULL key, an unmatched key and self-references
+alone leave the drop unchanged. `if_exists: true` still skips a missing table.
+With enforcement on, Grant checks the catalog and may scan child rows until
+it finds a match for each key. A savepoint covers the names in one call.
+Earlier statements in a migration without a transaction remain in effect.
+
 ### Rebuilding a SQLite table with your own SQL
 
 Some changes to a SQLite table need a rebuild: create a new table, copy the rows, `DROP` the old table,
@@ -214,8 +268,9 @@ C SQLite does the same. So turn the keys off first:
 - **When Grant rebuilds a table itself**, as for `change_column` or `remove_column`, it does this for you.
 - **A `Grant::Schema` migration** also does it for your own SQL and for `drop_table`. It opens the transaction itself, so
   leave out `BEGIN` and `COMMIT`.
-- **A migration without a transaction** (`disable_ddl_transaction!`, or `-- +micrate NoTransaction` in a
-  SQL file that Grant runs) does not do it for your own SQL or for `drop_table`. Write it yourself, as below.
+- **Raw SQL belongs to its author.** Grant sends `execute` text and SQL files as written.
+  With `disable_ddl_transaction!` or `-- +micrate NoTransaction`, put the pragmas
+  around a manual rebuild yourself. A raw `DROP TABLE` runs without the `drop_table` check.
 - **`bin/micrate`** runs every file in a transaction, where the `PRAGMA` does nothing. Leave
   `foreign_keys` out of its `DATABASE_URL` while such a file runs; the keys are then off.
 
@@ -280,7 +335,7 @@ end
 
 ### Cost
 
-These are DDL statements; none does per-row work. Adding a column with a
+SQLite can scan referencing rows before a drop and copies rows during a rebuild. Adding a column with a
 constant default is metadata-only on PostgreSQL 11+ and can rewrite the table on
 MySQL. Changing a default is metadata-only on PostgreSQL and MySQL 8+, and may
 rewrite on older MySQL.
