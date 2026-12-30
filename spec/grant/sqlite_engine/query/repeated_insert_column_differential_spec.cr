@@ -36,6 +36,48 @@ private def same_bound(description : String, setup : Array(String), sql : String
   end
 end
 
+# SQLite 3.51 keeps the two writes on a bad rowid here. SQLite 3.55
+# undoes both. Check each connection against the version it implements.
+private def check_trigger_failure(description : String, setup : Array(String)) : Nil
+  unless SQLiteEngineReferenceLibrary.linked?
+    pending SQLiteEngineReferenceLibrary.pending_reason(description)
+    return
+  end
+  it description do
+    ReplaceDifferential.with_pair do |pair|
+      setup.each { |sql| pair.step(sql).should be_nil }
+      pair.step("BEGIN").should be_nil
+      insert = "INSERT INTO s VALUES (5)"
+      reference = pair.c_step(insert)
+      engine = pair.engine_step(insert)
+      reference.outcome.error.should eq("datatype mismatch")
+      SQLiteWriteOracle::Pair.difference(reference, engine, ordered: true).should be_nil
+      pair.autocommit?.should be_false
+      pair.session.in_transaction?.should be_true
+
+      read = "SELECT sqlite_version(), changes(), (SELECT count(*) FROM s), (SELECT n FROM s), " \
+             "(SELECT count(*) FROM b), (SELECT x FROM b), (SELECT count(*) FROM k)"
+      {pair.c_step(read), pair.engine_step(read)}.each do |result|
+        result.outcome.error.should be_nil
+        rows = result.outcome.list_of_rows
+        case rows.first.first
+        when "3.51.0"
+          rows.should eq([["3.51.0", 0_i64, 1_i64, 5_i64, 1_i64, 1_i64, 0_i64] of ReplaceDifferential::Value])
+        when "3.55.0"
+          rows.should eq([["3.55.0", 0_i64, 0_i64, nil, 0_i64, nil, 0_i64] of ReplaceDifferential::Value])
+        else
+          raise "Unknown SQLite journal behavior for #{rows}"
+        end
+      end
+      pair.step("ROLLBACK").should be_nil
+      pair.autocommit?.should be_true
+      pair.session.in_transaction?.should be_false
+      pair.step("SELECT * FROM s").should be_nil
+      pair.step("SELECT * FROM b").should be_nil
+    end
+  end
+end
+
 private alias Journal405 = Grant::SQLiteEngine::Query::StatementJournal
 
 private def parse_insert405(sql : String) : Grant::SQLiteEngine::SQL::Insert
@@ -135,17 +177,14 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
     same "raises from a kept RAISE",
       after + ["CREATE TRIGGER r AFTER INSERT ON s BEGIN INSERT INTO b(x, x) VALUES (raise(ABORT, 'no'), 1); END"],
       "INSERT INTO s VALUES (5)"
-    # Without a statement journal C keeps the outer row after "datatype
-    # mismatch"; a function call in a place C does not code asks for none.
-    {"INSERT OR IGNORE INTO b(x, x) VALUES (1, abs(1))", "INSERT OR IGNORE INTO b(x, x) VALUES (1, 2)"}.each do |step|
-      same "takes no statement journal for the ignored value of #{step}",
-        after + ["CREATE TRIGGER r AFTER INSERT ON s BEGIN #{step}; INSERT OR IGNORE INTO k(id) VALUES ('zz'); END"],
-        "BEGIN", "INSERT INTO s VALUES (5)", "SELECT * FROM s", "SELECT * FROM b"
+    {"INSERT OR IGNORE INTO b(x) VALUES (1)", "INSERT OR IGNORE INTO b(x, x) VALUES (1, abs(1))",
+     "INSERT OR IGNORE INTO b(x, x) VALUES (1, 2)"}.each do |step|
+      check_trigger_failure "checks the rows after a bad key following #{step}",
+        after + ["CREATE TRIGGER r AFTER INSERT ON s BEGIN #{step}; INSERT OR IGNORE INTO k(id) VALUES ('zz'); END"]
     end
-    same "takes no statement journal for the ignored value of a view's INSERT",
+    check_trigger_failure "checks the rows after a bad key following a view INSERT",
       after + ["CREATE VIEW v AS SELECT x FROM b", "CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN INSERT INTO b VALUES (new.x); END",
-               "CREATE TRIGGER r AFTER INSERT ON s BEGIN INSERT INTO v(x, x) VALUES (1, abs(1)); INSERT OR IGNORE INTO k(id) VALUES ('zz'); END"],
-      "BEGIN", "INSERT INTO s VALUES (5)", "SELECT * FROM s", "SELECT * FROM b"
+               "CREATE TRIGGER r AFTER INSERT ON s BEGIN INSERT INTO v(x, x) VALUES (1, abs(1)); INSERT OR IGNORE INTO k(id) VALUES ('zz'); END"]
   end
 
   describe "bound parameters" do
@@ -158,7 +197,7 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
   describe "an expression in the ignored place of one VALUES row" do
     {OVERFLOW, "(1, 2)", "(SELECT 1, 2)", "'a' COLLATE nope", "2 IN (SELECT 1, 2)", "raise(ABORT, 'no')",
      "json('{')", "'a' LIKE 'a' ESCAPE 'ab'", "(SELECT #{OVERFLOW})",
-     "(1, 2) COLLATE nocase", "(1, 2) IS NULL", "1 IN ((1, 2))"}.each do |expression|
+     "(1, 2) COLLATE nocase", "(1, 2) IS NULL", "1 IN ((1, 2))", "1 IN b", "1 IN ((SELECT 1, 2))"}.each do |expression|
       same "is not computed: #{expression}", TABLE, "INSERT INTO b(x, x) VALUES (1, #{expression})", "SELECT * FROM b"
     end
     same "is not computed for the rowid", KEYED, "INSERT INTO k(id, id) VALUES (#{OVERFLOW}, 2)", "SELECT * FROM k"
