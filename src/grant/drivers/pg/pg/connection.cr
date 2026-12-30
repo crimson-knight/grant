@@ -65,6 +65,11 @@ module Grant::PG
       @connection.in_transaction?
     end
 
+    # Whether the current response still owns the wire.
+    def awaiting_ready? : Bool
+      @connection.awaiting_ready?
+    end
+
     # :nodoc:
     def closed? : Bool
       super || @connection.soc.closed?

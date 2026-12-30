@@ -55,6 +55,12 @@ module Grant
     # end
     # ```
     #
+    # A transaction opened with Grant's `begin_transaction` that is still open when
+    # the outermost block ends keeps the connection, and gives it back at its own
+    # end. One that `begin_transaction` or `transaction` opened on the raw
+    # connection has to end before the block does: it is rolled back, and
+    # `Grant::Transaction::LeftOpenError` says so.
+    #
     # Pass `adapter: Model.adapter` when an application has multiple database
     # connections and the default connection is not the tenant database.
     def self.with(schema : String, adapter : Grant::Adapter::Base? = nil, & : -> T) : T forall T
@@ -322,7 +328,8 @@ module Grant
             close_on_failure: true
           ) do
             connection.exec(search_path_sql(adapter, schema))
-            yield
+            # Comes before the reset, which PostgreSQL refuses after a failed statement.
+            Grant::Transaction.undoing_what_is_left_open(adapter, connection, Grant::Transaction::ConnectionRule::Move::EndTenant) { yield }
           end
         ensure
           clear_current_context(context)

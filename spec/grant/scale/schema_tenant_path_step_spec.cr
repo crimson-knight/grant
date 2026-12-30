@@ -106,7 +106,9 @@ private class Walk
     moves << {"begin with SQL text", now.copy_with(left_open: true)} if now.marked && !now.transaction_open?
     moves << {"leave the block", leave_block(now)} if now.used_by_a_block?
     if now.shared && !now.used_by_a_block? && (now.marked || !now.transaction_open?)
-      moves << {"leave with_connection", hand_over(now.copy_with(shared: false))}
+      # It rolls back what is still open.
+      settled = now.list_of_saved_paths.empty? ? now : roll_back(now, 0_u8)
+      moves << {"leave with_connection", give_back(settled.copy_with(shared: false))}
     end
     moves
   end
@@ -157,7 +159,7 @@ private class Walk
     left.shared || left.owned_by_a_handle ? left : hand_over(left)
   end
 
-  # The holder of the connection has ended. An open handle keeps the connection.
+  # The outermost block has ended. An open handle keeps the connection.
   private def hand_over(now : Situation) : Situation
     now.list_of_saved_paths.empty? ? give_back(now) : now.copy_with(owned_by_a_handle: true)
   end
