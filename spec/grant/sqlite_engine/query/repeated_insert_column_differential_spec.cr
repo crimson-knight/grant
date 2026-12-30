@@ -79,7 +79,7 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
   # the stored row tells which slot was read.
   describe "every list of up to four names" do
     {
-      {"a table with an INTEGER PRIMARY KEY", ["CREATE TABLE t(id INTEGER PRIMARY KEY, a)"], {"id", "a", "rowid"}, "SELECT id, a FROM t"},
+      {"a table with an INTEGER PRIMARY KEY", ["CREATE TABLE t(a, id INTEGER PRIMARY KEY)"], {"id", "a", "rowid"}, "SELECT id, a FROM t"},
       {"a table with a hidden rowid", ["CREATE TABLE t(a, b)"], {"a", "B", "oid"}, "SELECT rowid, a, b FROM t"},
       {"a WITHOUT ROWID table", ["CREATE TABLE t(id INTEGER PRIMARY KEY, a) WITHOUT ROWID"], {"id", "a", "ID"}, "SELECT id, a FROM t"},
       {"a view", ["CREATE TABLE b(p, q)", "CREATE VIEW t AS SELECT p, q FROM b",
@@ -199,12 +199,12 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
 
   describe ".stored_sources" do
     # Each step appends one of three positions, through width five. The rowid
-    # is hidden (-1) or an INTEGER PRIMARY KEY (0).
+    # is hidden (-1) or an INTEGER PRIMARY KEY (0 or 1).
     it "gives the first slot of a column and the last slot of the rowid, for every list" do
       cases = 0_u16
       (0_u8..5_u8).each do |width|
         [-1, 0, 1].each_repeated_permutation(width) do |positions|
-          {-1, 0}.each do |rowid|
+          {-1, 0, 1}.each do |rowid|
             stored = Repeated405::Query::InsertPlan.stored_sources(positions, rowid)
             stored.keys.sort!.should eq(positions.uniq.sort!)
             stored.each do |position, source|
@@ -215,7 +215,7 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
           end
         end
       end
-      cases.should eq(728)
+      cases.should eq(1092)
     end
 
     it "keeps the first of a column and the last of the rowid" do
