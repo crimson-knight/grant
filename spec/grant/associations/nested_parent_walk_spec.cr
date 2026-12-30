@@ -40,13 +40,13 @@ module NestedParentWalk
   # Book3WithNestedSaves.
   {% for bits in COMBINATIONS %}
     {% for suffix in ["", "WithNestedSaves"] %}
-      class Book{{bits}}{{suffix.id}} < Grant::Base
+      class Book{{ bits }}{{ suffix.id }} < Grant::Base
         connection "nested_parent_walk"
         table walk_books
         column id : Int64, primary: true
 
         belongs_to :publisher, class_name: Publisher, foreign_key: publisher_id : Int64?{% if (bits & 1) == 0 %}, optional: true{% end %}{% if (bits & 2) > 0 %}, autosave: false{% end %}{% if (bits & 4) > 0 %}, validate: true{% end %}
-        accepts_nested_attributes_for publisher : Publisher, update_only: {{(bits & 8) > 0}}, allow_destroy: {{(bits & 16) > 0}}
+        accepts_nested_attributes_for publisher : Publisher, update_only: {{ (bits & 8) > 0 }}, allow_destroy: {{ (bits & 16) > 0 }}
         {% if suffix != "" %}
           enable_nested_saves
         {% end %}
@@ -144,7 +144,24 @@ module NestedParentWalk
     MarkParent
   end
 
-  alias Move = Submission | GivenParent | Step
+  enum Form : UInt8
+    Cancel
+    Rollback
+    Savepoint
+  end
+
+  alias Move = Submission | GivenParent | Step | Form
+
+  # Keep all six starts and all option combinations. The smaller alphabet
+  # keeps rollback histories separate for cancellation and retry. The original
+  # walk checks reloads, direct key edits, invalid input and foreign IDs.
+  FORM_MOVES = [Step::Save, Step::TakeAway, GivenParent::Unchanged, GivenParent::New,
+                Submission.new(SubmittedId::None, false, true),
+                Submission.new(SubmittedId::OfThisParent, false, true),
+                Submission.new(SubmittedId::OfThisParent, true, true),
+                Form::Cancel, Form::Rollback, Form::Savepoint] of Move
+
+  RULE_CANCEL = "after a rollback the form is as it was before the save, and an empty list takes it back"
 
   MOVES = begin
     list = [] of Move
@@ -177,7 +194,7 @@ module NestedParentWalk
   # What decides about every later move, see `Expected#state`.
   record State, stored : Bool, in_memory : Bool, parent : ParentState?, holds_a_destroyed_parent : Bool,
     has_a_key : Bool, linked : Bool, key_is_stored : Bool, key_is_the_parents : Bool, to_report : {String, String}?,
-    skipped : Bool
+    skipped : Bool, before_submission : Tuple(ParentState?)?, ending : Form?
 
   # What must be there, told from the rules alone.
   class Expected
@@ -233,7 +250,11 @@ module NestedParentWalk
     getter? holds_a_destroyed_parent : Bool = false
     @to_report : {String, String}? = nil
 
-    def initialize(@options : Options, @nested_saves : Bool, start : Start)
+    # A tuple distinguishes a staged parent replacing nothing from no form.
+    @before_submission : Tuple(Parent?)?
+    @ending : Form?
+
+    def initialize(@options : Options, @nested_saves : Bool, start : Start, @forms : Bool = false)
       @stored = start.record.stored?
       case start.parent
       in .none?
@@ -290,10 +311,12 @@ module NestedParentWalk
     end
 
     def give(given : GivenParent) : Nil
+      @before_submission = nil
       hold(Parent.new(given.parent_name, given.row? ? add_row : nil, leaves: given.marked?))
     end
 
     def take_away : Nil
+      @before_submission = nil
       hold(nil)
     end
 
@@ -333,10 +356,14 @@ module NestedParentWalk
       held.try(&.leaves = true)
     end
 
+    private def skipped_submission?(submission : Submission) : Bool
+      @options.update_only && submission.id.none? && !@nested_saves
+    end
+
     # Says whether the attributes are taken; false means that they raise.
     def submit(submission : Submission) : Bool
       @to_report = nil
-      if @options.update_only && submission.id.none? && !@nested_saves
+      if skipped_submission?(submission)
         @skipped = true
         return true
       end
@@ -347,9 +374,14 @@ module NestedParentWalk
       destroys = submission.destroy && @options.allow_destroy
       parent = self.parent
       if parent && (@options.update_only || (names_the_parent && parent.row))
+        @before_submission ||= {parent.dup} if @forms
         change(parent, submission.name, destroys)
         return true
       end
+      submit_without_parent(submission, destroys, parent)
+    end
+
+    private def submit_without_parent(submission : Submission, destroys : Bool, parent : Parent?) : Bool
       return false if submission.id.of_this_parent? || submission.id.of_another_parent?
 
       if destroys
@@ -357,6 +389,7 @@ module NestedParentWalk
       elsif @options.update_only && stored?
         @to_report = NOT_THERE
       else
+        @before_submission ||= {parent.try(&.dup)} if @forms
         hold(Parent.new(submission.name, submitted: true))
       end
       true
@@ -371,23 +404,41 @@ module NestedParentWalk
       parent.name = name unless destroys
     end
 
+    def cancel : Nil
+      @to_report = nil
+      if prior = @before_submission
+        hold(prior[0])
+        @before_submission = nil
+      end
+    end
+
+    # Restore only what a save could change, preserving row identity.
+    def roll_back(ending : Form, & : -> Bool) : Bool
+      rows, held = @rows.dup, @held.try(&.dup)
+      row = held.try(&.row)
+      name = row.try(&.name)
+      stored, key, linked = @stored, @key, @linked
+      destroyed, prior = @holds_a_destroyed_parent, @before_submission
+      answer = yield
+      row.name = name if row && name
+      @rows, @held = rows, held
+      @stored, @key, @linked = stored, key, linked
+      @holds_a_destroyed_parent, @before_submission = destroyed, prior
+      @ending = ending
+      answer
+    end
+
     # Says what the save answers.
     def save : Bool
       @errors.clear
       parent = @held
       left_alone = parent && @options.autosave_off && !parent.submitted?
       @rule = left_alone ? RULE_LEFT : RULE_REFUSED
-      @errors << NO_PARENT if @options.required && @key.nil? && (parent.nil? || left_alone)
-      if parent && parent.name.empty?
-        if left_alone
-          @errors << IS_INVALID if @options.validates
-        elsif !parent.leaves?
-          @errors << BLANK_NAME
-        end
-      end
+      validate_parent(parent, !!left_alone)
       return false unless @errors.empty?
 
       @rule = RULE_ONE_ROW unless left_alone
+      @before_submission = nil
       store(parent) if parent && !left_alone
       @linked = @key
       @stored = true
@@ -396,6 +447,17 @@ module NestedParentWalk
         @errors << message if @nested_saves
       end
       true
+    end
+
+    private def validate_parent(parent : Parent?, left_alone : Bool) : Nil
+      @errors << NO_PARENT if @options.required && @key.nil? && (parent.nil? || left_alone)
+      if parent && parent.name.empty?
+        if left_alone
+          @errors << IS_INVALID if @options.validates
+        elsif !parent.leaves?
+          @errors << BLANK_NAME
+        end
+      end
     end
 
     private def store(parent : Parent) : Nil
@@ -429,7 +491,8 @@ module NestedParentWalk
       State.new(stored: stored?, in_memory: @in_memory, parent: @held.try(&.state(@options.autosave_off)),
         holds_a_destroyed_parent: @holds_a_destroyed_parent, has_a_key: !@key.nil?, linked: !linked.nil?,
         key_is_stored: @key.same?(linked), key_is_the_parents: @key.same?(@held.try(&.row)), to_report: @to_report,
-        skipped: skipped?)
+        skipped: skipped?, before_submission: @before_submission.try { |prior| {prior[0].try(&.state(@options.autosave_off))} },
+        ending: @ending)
     end
   end
 
@@ -458,21 +521,21 @@ module NestedParentWalk
     getter skipped : UInt32 = 0_u32
     getter failures : Array(String) = [] of String
 
-    def initialize(@connection : DB::Connection)
+    def initialize(@connection : DB::Connection, @forms : Bool = false)
       # One case can break a rule in several places, so more than `cases`.
       @failed = Hash(String, UInt32).new(0_u32)
       @connection.exec "CREATE TABLE walk_publishers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)"
       @connection.exec "CREATE TABLE walk_books(id INTEGER PRIMARY KEY AUTOINCREMENT, publisher_id INTEGER)"
     end
 
-    def self.run : Walk
+    def self.run(forms : Bool = false) : Walk
       Grant::ConnectionRegistry.establish_connection(database: DATABASE, adapter: Grant::Adapter::Sqlite,
         url: "sqlite3::memory:", pool_size: 1, initial_pool_size: 1, max_idle_pool_size: 1)
       Publisher.adapter.with_connection do |connection|
-        walk = new(connection)
+        walk = new(connection, forms)
         {% for bits in COMBINATIONS %}
-          walk.check(Options.new(required: {{(bits & 1) > 0}}, autosave_off: {{(bits & 2) > 0}}, validates: {{(bits & 4) > 0}},
-            update_only: {{(bits & 8) > 0}}, allow_destroy: {{(bits & 16) > 0}}), Book{{bits}}, Book{{bits}}WithNestedSaves)
+          walk.check(Options.new(required: {{ (bits & 1) > 0 }}, autosave_off: {{ (bits & 2) > 0 }}, validates: {{ (bits & 4) > 0 }},
+            update_only: {{ (bits & 8) > 0 }}, allow_destroy: {{ (bits & 16) > 0 }}), Book{{ bits }}, Book{{ bits }}WithNestedSaves)
         {% end %}
         walk
       end
@@ -493,32 +556,39 @@ module NestedParentWalk
 
       while found = paths.shift?
         going, start, path = found
-        MOVES.each do |move|
+        (@forms ? FORM_MOVES : MOVES).each do |move|
           plain = go(without, options, false, start, path, move) unless going.with_nested_saves?
           nested = go(with_nested_saves, options, true, start, path, move) unless going.without_nested_saves?
           next unless plain || nested
 
-          nexts = [{going, plain.try(&.state), nested.try(&.state)}]
-          if plain && nested
-            if plain.state.skipped
-              nexts = [{Going::WithoutNestedSaves, plain.state, nil}, {Going::WithNestedSaves, nil, nested.state}]
-            elsif plain.answer != nested.answer
-              note([{RULE_SAME, "#{plain.answer} without, #{nested.answer} with"}], "#{options}, #{start}: #{(path + [move]).join(", ")}")
-            end
-          end
-
+          nexts = successors(going, plain, nested) { "#{options}, #{start}: #{(path + [move]).join(", ")}" }
           # Nothing is known of a record that broke a rule.
-          next unless (plain.nil? || plain.holds) && (nested.nil? || nested.holds)
+          next if plain.try(&.holds) == false
+          next if nested.try(&.holds) == false
           nexts.each { |found_now| paths << {found_now[0], start, path + [move]} if seen.add?(found_now) }
         end
       end
       @states += seen.size
     end
 
+    private def successors(going : Going, plain : Outcome?, nested : Outcome?, & : -> String) : Array({Going, State?, State?})
+      nexts = [] of {Going, State?, State?}
+      if plain && nested && plain.state.skipped
+        nexts << {Going::WithoutNestedSaves, plain.state, nil}
+        nexts << {Going::WithNestedSaves, nil, nested.state}
+      else
+        if plain && nested && plain.answer != nested.answer
+          note([{RULE_SAME, "#{plain.answer} without, #{nested.answer} with"}], yield)
+        end
+        nexts << {going, plain.try(&.state), nested.try(&.state)}
+      end
+      nexts
+    end
+
     # Makes *move* after *path* on a new record of *model*, or answers nil when
     # the move says nothing there.
     private def go(model : T.class, options : Options, nested_saves : Bool, start : Start, path : Array(Move), move : Move) : Outcome? forall T
-      trial = Trial(T).new(@connection, options, nested_saves, start)
+      trial = Trial(T).new(@connection, options, nested_saves, start, @forms)
       path.each { |earlier| trial.make(earlier) }
       unless trial.expected.allows?(move)
         @skipped += 1
@@ -529,7 +599,10 @@ module NestedParentWalk
       trial.wrong.clear
       answer = trial.make(move)
       @cases += 1
-      note(trial.wrong, "#{nested_saves ? "with" : "without"} nested saves, #{options}, #{start}: #{(path + [move]).join(", ")}") unless trial.wrong.empty?
+      unless trial.wrong.empty?
+        differences = @forms ? trial.wrong.map { |rule, detail| {RULE_CANCEL, "#{rule}: #{detail}"} } : trial.wrong
+        note(differences, "#{nested_saves ? "with" : "without"} nested saves, #{options}, #{start}: #{(path + [move]).join(", ")}")
+      end
       Outcome.new(answer, trial.expected.state, trial.wrong.empty?)
     end
 
@@ -547,8 +620,8 @@ module NestedParentWalk
     getter wrong : Array({String, String}) = [] of {String, String}
     @book : T
 
-    def initialize(@connection : DB::Connection, options : Options, nested_saves : Bool, start : Start)
-      @expected = Expected.new(options, nested_saves, start)
+    def initialize(@connection : DB::Connection, options : Options, nested_saves : Bool, start : Start, forms : Bool = false)
+      @expected = Expected.new(options, nested_saves, start, forms)
       @connection.exec "DELETE FROM walk_books"
       @connection.exec "DELETE FROM walk_publishers"
       @connection.exec "INSERT INTO walk_publishers(id, name) VALUES (#{ANOTHER_ID}, 'Another')"
@@ -569,11 +642,39 @@ module NestedParentWalk
       answer = nil
       if move == Step::Save
         answer = save
+      elsif move.is_a?(Form)
+        if move.cancel?
+          expected.cancel
+          @book.publisher_attributes = [] of Hash(String, String)
+        else
+          answer = rolled_back_save(move)
+        end
+        parents = table
+        differ(RULE_CANCEL, "the parents", parents.to_s, expected.table.to_s) if parents != expected.table
       else
         change(move)
       end
       compare_held
       answer
+    end
+
+    private def rolled_back_save(ending : Form) : Bool
+      expected.roll_back(ending) do
+        answer = false
+        attempt = -> {
+          answer = save
+          compare_held
+          raise Grant::Transaction::Rollback.new
+        }
+        T.transaction do
+          if ending.savepoint?
+            T.transaction(requires_new: true) { attempt.call }
+          else
+            attempt.call
+          end
+        end
+        answer
+      end
     end
 
     private def change(move : Move) : Nil
@@ -709,6 +810,12 @@ end
 
 describe Grant::NestedAttributes do
   describe "a belongs_to parent, in every state" do
+    it "takes back a rolled-back parent with an empty list", tags: "cancel700" do
+      walk = NestedParentWalk::Walk.run(forms: true)
+      walk.failures.should be_empty
+      {walk.states, walk.cases, walk.skipped}.should eq({3_876_u16, 53_640_u32, 5_280_u32})
+    end
+
     it "keeps every rule after every move" do
       walk = NestedParentWalk::Walk.run
 
