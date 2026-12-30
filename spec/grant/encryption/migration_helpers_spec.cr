@@ -28,6 +28,32 @@ class MigEncDecimalKey < Grant::Base
   encrypts ssn : String, deterministic: true
 end
 
+# SQLite keeps this key as text, the one above as whole hundredths.
+class MigEncWideDecimalKey < Grant::Base
+  connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+  table mig_enc_wide_decimal_keys
+
+  column code : Grant::Decimal128, primary: true, precision: 30, scale: 2, auto: false
+  encrypts ssn : String, deterministic: true
+end
+
+MIG_ENC_DECIMAL_CODES = ["-3.75", "1.50", "2.25", "10.00"]
+
+# A table of *model* with one plaintext row for each of `MIG_ENC_DECIMAL_CODES`.
+def mig_enc_with_decimal_keys(model : Grant::Base.class, precision : UInt8, & : ->) : Nil
+  type, stored = "DECIMAL(#{precision}, 2)", MIG_ENC_DECIMAL_CODES
+  if CURRENT_ADAPTER == "sqlite"
+    type = precision <= 18 ? "INTEGER" : "TEXT"
+    stored = precision <= 18 ? stored.map(&.delete('.')) : stored.map { |code| "'#{code}'" }
+  end
+  mig_enc_exec("DROP TABLE IF EXISTS #{model.table_name}")
+  mig_enc_exec("CREATE TABLE #{model.table_name} (code #{type} PRIMARY KEY, ssn VARCHAR(255))")
+  stored.each_with_index { |code, index| mig_enc_exec("INSERT INTO #{model.table_name} VALUES (#{code}, 'ssn #{MIG_ENC_DECIMAL_CODES[index]}')") }
+  yield
+ensure
+  mig_enc_exec("DROP TABLE IF EXISTS #{model.table_name}")
+end
+
 def mig_enc_reset
   MigEncTransparent.migrator.drop_and_create
   MigEncLegacy.migrator.drop_and_create
@@ -140,22 +166,28 @@ describe Grant::Encryption::MigrationHelpers do
     old_primary = Base64.strict_encode("old_primary_key_32_bytes_long!!!".to_slice)
     old_determ = Base64.strict_encode("old_determ_key_32_bytes_long!!!!".to_slice)
 
-    it "finds every row of a table with a decimal key, one batch of 1 at a time" do
-      on_sqlite = CURRENT_ADAPTER == "sqlite"
-      mig_enc_exec("DROP TABLE IF EXISTS mig_enc_decimal_keys")
-      mig_enc_exec("CREATE TABLE mig_enc_decimal_keys (code #{on_sqlite ? "INTEGER" : "DECIMAL(12, 2)"} PRIMARY KEY, ssn VARCHAR(255))")
-      begin
-        ["1.50", "2.25", "10.00"].each { |code| mig_enc_exec("INSERT INTO mig_enc_decimal_keys VALUES (#{on_sqlite ? code.delete('.') : code}, '000-00-#{code}')") }
+    {% for shape in [{"MigEncDecimalKey", 12}, {"MigEncWideDecimalKey", 30}] %}
+      {% model = shape[0].id %}
+      {1, 2, 3, 4, Int32::MAX}.each do |size|
+        it "encrypts, rotates and decrypts every row of a table with a DECIMAL({{ shape[1] }}, 2) key in batches of #{size}" do
+          mig_enc_with_decimal_keys({{ model }}, {{ shape[1] }}_u8) do
+            expected = MIG_ENC_DECIMAL_CODES.map { |code| {code, "ssn #{code}"} }.sort!
+            read_rows = -> { {{ model }}.all.to_a.map { |row| {row.code.to_s, row.ssn.to_s} }.sort! }
 
-        helpers.encrypt_column(MigEncDecimalKey, :ssn, batch_size: 1, progress: false).should eq(3)
-        rows = MigEncDecimalKey.order(:code).select
-        rows.map(&.ssn).should eq(["000-00-1.50", "000-00-2.25", "000-00-10.00"])
-        rows.map(&.code.to_s).should eq(["1.50", "2.25", "10.00"])
-        helpers.decrypt_column(MigEncDecimalKey, :ssn, batch_size: 2, progress: false).should eq(3)
-      ensure
-        mig_enc_exec("DROP TABLE IF EXISTS mig_enc_decimal_keys")
+            Grant::Encryption.with_context(primary_key: old_primary, deterministic_key: old_determ) do
+              helpers.encrypt_column({{ model }}, :ssn, batch_size: size, progress: false).should eq(4)
+              read_rows.call.should eq(expected)
+            end
+            helpers.rotate_encryption({{ model }}, :ssn, old_keys: {primary: old_primary, deterministic: old_determ}, batch_size: size, progress: false).should eq(4)
+            read_rows.call.should eq(expected)
+            helpers.decrypt_column({{ model }}, :ssn, batch_size: size, progress: false).should eq(4)
+            plain = [] of String
+            {{ model }}.adapter.open { |db| db.query("SELECT ssn FROM #{{{ model }}.table_name}") { |rows| rows.each { plain << rows.read(String) } } }
+            plain.sort!.should eq(expected.map(&.last))
+          end
+        end
       end
-    end
+    {% end %}
 
     it "encrypts five rows in batches of 2" do
       5.times { |row_number| mig_enc_exec("INSERT INTO mig_enc_transparents (name, ssn) VALUES ('n#{row_number}', '000-00-#{1000 + row_number}')") }

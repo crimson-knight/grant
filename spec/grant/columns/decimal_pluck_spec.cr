@@ -394,12 +394,14 @@ describe "a decimal primary key on #{CURRENT_ADAPTER}" do
     end
     seen.should eq(["1.50", "2.25", "10.00"])
 
-    seen.clear
-    PluckedPriceKey.all.in_batches(of: 2) do |batch|
-      batch.select.each { |row| seen << row.label }
-      raise "more rows than the table has: #{seen}" if seen.size > 3
+    {false, true}.each do |load|
+      seen.clear
+      PluckedPriceKey.all.in_batches(of: 2, load: load) do |batch|
+        batch.select.each { |row| seen << row.label }
+        raise "more rows than the table has: #{seen}" if seen.size > 3
+      end
+      seen.should eq(["1.50", "2.25", "10.00"])
     end
-    seen.should eq(["1.50", "2.25", "10.00"])
   end
 end
 
