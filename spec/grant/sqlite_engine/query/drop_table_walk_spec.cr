@@ -4,7 +4,7 @@ require "../../../support/sqlite_engine/drop_table_walk"
 
 # Every combination of foreign key action, trigger, settings and rows that
 # support/sqlite_engine/drop_table_walk.cr declares, against its rules: Grant's
-# engine always, and C SQLite 3.55.0 where it is linked.
+# engine always, and C SQLite 3.51.0 where it is linked.
 private module DropTableWalkFixture
   # A fact that is added or lost changes the number.
   CASES = 90_048_u32

@@ -48,9 +48,8 @@ module Grant::SQLiteEngine::Query
 
     # Rows CREATE TABLE ... AS SELECT copies count nowhere.
     property? silent = false
-    # True while an action (CASCADE, SET NULL) or REPLACE runs a nested
-    # write: it changes no counters the statement reports.
-    property nested = 0
+    # Depth of foreign key actions inside the current statement or trigger.
+    property nested = 0_u32
 
     # AUTOINCREMENT: the largest rowid per table (memMax), written to
     # sqlite_sequence when the statement ends.
@@ -166,7 +165,7 @@ module Grant::SQLiteEngine::Query
     private def count_change : Nil
       return if @silent
       if @nested > 0 || @trigger_depth > 0
-        @step_changes += 1
+        @step_changes += 1_u64
       else
         @changes += 1
       end
@@ -1312,8 +1311,8 @@ module Grant::SQLiteEngine::Query
           raise ConstraintError.new("FOREIGN KEY constraint failed")
         end
         outer_step_changes = @step_changes
-        @step_changes = 0_i64
-        @nested += 1
+        @step_changes = 0_u64
+        @nested += 1_u32
         begin
           children.each do |child_rowid, child_row|
             current = refreshed(child_table, child_rowid, child_row)
@@ -1343,9 +1342,9 @@ module Grant::SQLiteEngine::Query
             # (codeRowTrigger's ignoreJump): the action goes on with the next
             # child, and the outer row with its own triggers.
           end
-          @session.total_changes += @step_changes
+          @session.total_changes += @step_changes.to_i64
         ensure
-          @nested -= 1
+          @nested -= 1_u32
           @step_changes = outer_step_changes
         end
       end

@@ -38,7 +38,7 @@ module Grant::SQLiteEngine::Query
     private def self.programs_to_share(session : Session, writer : RowWriter) : TriggerProgramCache?
       return TriggerProgramCache.for_drop if writer.drop_table?
       programs = session.trigger_compilation
-      programs if programs && programs.coded_actions
+      programs if programs && programs.list_of_coded_actions
     end
 
     # *trigger_programs* are the triggers compiled with this work, or nil when
@@ -46,7 +46,7 @@ module Grant::SQLiteEngine::Query
     # codes, and below a DROP TABLE with every trigger step.
     def initialize(@session : Session, @writer : RowWriter, @trigger_programs : TriggerProgramCache? = nil,
                    coded : Set({ForeignKeyRule, Bool})? = nil)
-      @coded = coded || @trigger_programs.try(&.coded_actions) || Set({ForeignKeyRule, Bool}).new
+      @coded = coded || @trigger_programs.try(&.list_of_coded_actions) || Set({ForeignKeyRule, Bool}).new
       @run = WriteRun.new(@session, [] of Value)
     end
 

@@ -4,7 +4,7 @@ require "./write_oracle"
 # triggers and the counts of the tables around the dropped one: the facts a
 # DROP is made of, the rules in plain words, and the walk through every
 # combination. `Expected` works the answers out from the rules alone. They were
-# written from C SQLite 3.55.0's source and are held against C itself
+# checked against C SQLite 3.51.0 independently of Grant's answers
 # (drop_table_walk_spec.cr), so they do not follow the code of Grant's engine.
 #
 # p is the dropped table. c refers to p and g refers to c, or p refers to
@@ -260,7 +260,7 @@ module DropTableWalk
   # What a DROP left behind: its error, changes(), how much it added to
   # total_changes(), whether a transaction is open, and the names, the rows and
   # the log, sorted.
-  record Answer, error : String?, changes : Int64, added : Int64, is_open : Bool, list_of_rows : Array(String)
+  record Answer, error : String?, changes : UInt8, added : UInt8, is_open : Bool, list_of_rows : Array(String)
 
   class LimitExceeded < Exception
   end
@@ -291,12 +291,14 @@ module DropTableWalk
     @tables : Hash(String, Hash(Int64, Int64?))
     @log = [] of Int64
     @error : String? = nil
-    @changes : Int64 = 3_i64
-    @added : Int64 = 0_i64
+    # Up to three parents and two matching children per action, with at
+    # most 64 steps. Row IDs retain SQLite's signed representation.
+    @changes = 3_u8
+    @added = 0_u8
     # The rows the step under way has changed.
-    @count : Int64 = 0_i64
+    @count = 0_u8
     # The rows of p the DROP has deleted itself.
-    @own : Int64 = 0_i64
+    @own = 0_u8
     @is_firing = false
     @is_open : Bool
     @has_mark = true
@@ -315,7 +317,7 @@ module DropTableWalk
 
     private def list_of_rows : Array(String)
       list = @tables.flat_map { |name, rows| rows.map { |id, reference| "#{name} #{id} #{reference}" } }
-      @log.each_with_index { |id, position| list << "log #{position + 1} #{id}" }
+      @log.each_with_index { |id, position| list << "log #{position.to_u8 + 1_u8} #{id}" }
       list << "mark" if @has_mark
       list << "has p" if @tables.has_key?("p")
       list << "has r" if @tables.has_key?("p") || @layout.table != "p"
@@ -347,7 +349,7 @@ module DropTableWalk
       return drop_only_a_child if @layout.relation.only_a_child?
       if @layout.body.names_a_missing_table? && a_row_can_fire_it? && follows?(Rule::BrokenTriggerRefuses)
         @error = missing_table
-        @changes = 0_i64 unless follows?(Rule::RefusalKeepsCounts)
+        @changes = 0_u8 unless follows?(Rule::RefusalKeepsCounts)
         return
       end
       saved = {@tables.transform_values(&.dup), @log.dup}
@@ -368,7 +370,7 @@ module DropTableWalk
     private def drop_only_a_child : Nil
       waits = @layout.relation.only_a_child_while_a_row_waits? || !follows?(Rule::OnlyAChildCountsWhileARowWaits)
       if @layout.deferred
-        @own = @tables["p"].size.to_i64 if waits
+        @own = @tables["p"].size.to_u8 if waits
         count_the_rows
       end
       @tables.delete("p")
@@ -401,7 +403,7 @@ module DropTableWalk
         count_the_rows
       else
         @tables, @log = saved if follows?(Rule::ErrorPutsRowsBack)
-        @changes = 0_i64
+        @changes = 0_u8
         @is_open = @has_mark = false if body.raises_rollback? && @is_open && follows?(Rule::RollbackEndsTransaction)
       end
     end
@@ -412,7 +414,7 @@ module DropTableWalk
         fire("p", "DELETE", id) if @layout.before && !follows?(Rule::DroppedTableIsSilent)
         next unless @tables["p"].has_key?(id)
         reference = @tables["p"].delete(id)
-        @own += 1
+        @own += 1_u8
         act("p", id, reference, is_deleted: true)
         fire("p", "DELETE", id) if !@layout.before && !follows?(Rule::DroppedTableIsSilent)
       rescue Ignore
@@ -447,7 +449,7 @@ module DropTableWalk
       reference = @tables[table][id]
       deletes ? @tables[table].delete(id) : (@tables[table][id] = nil)
       act(table, id, reference, is_deleted: deletes)
-      @count += 1
+      @count += 1_u8
       fire(table, event, id) unless @layout.before
     rescue error : Ignore
       raise error unless follows?(Rule::IgnoreSkipsRow)
@@ -458,7 +460,7 @@ module DropTableWalk
       @steps += 1_u8
       DropTableWalk.check_limits(@steps, GC.stats.heap_size)
       outer = @count
-      @count = 0_i64
+      @count = 0_u8
       yield
       @added += @count if follows?(Rule::TotalCountsFinishedSteps)
       @count = outer
@@ -473,7 +475,7 @@ module DropTableWalk
       @is_firing = true
       begin
         @log << id
-        @added += 1
+        @added += 1_u8
         run_body(table, id)
       ensure
         @is_firing = outer
@@ -495,8 +497,8 @@ module DropTableWalk
     # Runs *statement*; gives the message of its error.
     abstract def error_of(statement : String) : String?
     protected abstract def outcome(query : String) : SQLiteQueryOracle::Outcome
-    abstract def changes : Int64
-    abstract def total_changes : Int64
+    abstract def changes : UInt8
+    abstract def total_changes : UInt64
     abstract def in_transaction? : Bool
     abstract def close : Nil
 
@@ -510,7 +512,7 @@ module DropTableWalk
       drop_case.opening.each { |statement| run(statement) }
       before = total_changes
       error = error_of(drop_case.drop)
-      Answer.new(error, changes, total_changes - before, in_transaction?, rows_left(drop_case.layout))
+      Answer.new(error, changes, (total_changes - before).to_u8, in_transaction?, rows_left(drop_case.layout))
     end
 
     private def rows(query : String) : Array(Array(Grant::SQLiteEngine::Value))
@@ -558,12 +560,12 @@ module DropTableWalk
       SQLiteQueryOracle.engine_query(@session, query)
     end
 
-    def changes : Int64
-      @session.changes
+    def changes : UInt8
+      @session.changes.to_u8
     end
 
-    def total_changes : Int64
-      @session.total_changes
+    def total_changes : UInt64
+      @session.total_changes.to_u64
     end
 
     def in_transaction? : Bool
@@ -590,12 +592,12 @@ module DropTableWalk
       @connection.query(query)
     end
 
-    def changes : Int64
-      SQLiteWriteOracle::LibWriteOracle.changes64(@connection.handle)
+    def changes : UInt8
+      SQLiteWriteOracle::LibWriteOracle.changes64(@connection.handle).to_u8
     end
 
-    def total_changes : Int64
-      SQLiteWriteOracle::LibWriteOracle.total_changes64(@connection.handle)
+    def total_changes : UInt64
+      SQLiteWriteOracle::LibWriteOracle.total_changes64(@connection.handle).to_u64
     end
 
     def in_transaction? : Bool
@@ -610,8 +612,8 @@ module DropTableWalk
   # What *side* answers for every case of the layouts. The cases in a
   # transaction share a database, which a ROLLBACK brings back; each DROP that
   # runs alone has a database of its own.
-  def self.answers(side : Engine.class | Reference.class, list_of_layouts : Array(Layout) = Layout.all) : Array({Case, Answer})
-    list_of_layouts.flat_map do |layout|
+  def self.answers(side : Side.class) : Array({Case, Answer})
+    Layout.all.flat_map do |layout|
       DropTableWalk.check_limits(0_u8, GC.stats.heap_size)
       shared = side.new(layout.list_of_statements)
       begin
@@ -635,7 +637,7 @@ module DropTableWalk
     end
   end
 
-  private def self.answer_alone(side : Engine.class | Reference.class, drop_case : Case) : Answer
+  private def self.answer_alone(side : Side.class, drop_case : Case) : Answer
     list_of_rows = drop_case.rows.steps.flat_map { |step| drop_case.layout.inserts(step) }
     database = side.new(drop_case.layout.list_of_statements + list_of_rows)
     begin
