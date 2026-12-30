@@ -891,8 +891,8 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/schema/command_recorder.cr": {
-      "library/public-method-has-spec": 92,
-      "library/public-return-type": 66
+      "library/public-method-has-spec": 88,
+      "library/public-return-type": 63
     },
     "src/grant/schema/constraint_catalog.cr": {
       "library/public-method-has-spec": 4,
