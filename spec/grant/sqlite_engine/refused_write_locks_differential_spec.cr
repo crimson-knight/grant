@@ -372,6 +372,30 @@ describe "SQLite engine: the locks of a refused write" do
         end
       end
 
+      # The first BEGIN IMMEDIATE lasts longer than the 0.3 seconds until the
+      # writer commits, so that COMMIT always meets the reader.
+      description = "goes on with BEGIN IMMEDIATE when a reader was in the way of the writer's COMMIT"
+      if SQLiteEngineReferenceLibrary.linked?
+        it description do
+          setup = RefusedWriteLocks.reader("main") + ["soon main: CREATE TABLE u(b)", "PRAGMA busy_timeout = 900"]
+          lines = ["BEGIN IMMEDIATE", "free", "PRAGMA busy_timeout = 5000", "BEGIN IMMEDIATE", "INSERT INTO main.u VALUES (1)", "SELECT b FROM main.u", "COMMIT"]
+          {TwoFileScenarios::Engine::LibSQLite3Engine.new, TwoFileScenarios::Engine::GrantEngine.new}.each do |engine|
+            answers = TwoFileScenarios.answers(engine, setup + lines, RefusedWriteLocks::JOURNALS, main: {10}, aux: {10})
+            answers.skip(setup.size).should eq([
+              "BEGIN IMMEDIATE -> 5 database is locked []",
+              "free -> ",
+              "PRAGMA busy_timeout = 5000 -> 101 [\"5000\"]",
+              "BEGIN IMMEDIATE -> 101 []",
+              "INSERT INTO main.u VALUES (1) -> 101 []",
+              "SELECT b FROM main.u -> 101 [\"1\"]",
+              "COMMIT -> 101 []",
+            ])
+          end
+        end
+      else
+        pending SQLiteEngineReferenceLibrary.pending_reason(description)
+      end
+
       # An attached file without a page has no header yet: its schema is number
       # 0, as in a file whose first page another program just wrote.
       describe "for a file that holds nothing yet" do
