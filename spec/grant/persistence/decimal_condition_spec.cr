@@ -4,13 +4,14 @@ require "../../../src/grant/composite_primary_key"
 
 # The third truth value survives every negation. An empty set has no
 # comparisons and therefore has no unknown result, even for a NULL column.
-private def selected_ids(amounts : Array(Grant::Decimal128), negative : Bool) : Array(Int64)
+# A nil in the set asks for the rows without a value.
+private def selected_ids(amounts : Array(Grant::Decimal128) | Array(Grant::Decimal128?), negative : Bool) : Array(Int64)
   rows = [nil, Grant::Decimal128.new(20), Grant::Decimal128.parse("0.20")]
   selected = [] of Int64
   rows.each_with_index do |amount, index|
     truth = if amounts.empty?
               false
-            elsif amount
+            elsif amount || amounts.includes?(nil)
               amounts.includes?(amount)
             end
     next if truth.nil?
@@ -142,6 +143,46 @@ end
         raise Grant::Transaction::Rollback.new
       end
     end
+
+    # Every operator that takes a list, with a list and with one amount, after
+    # AND and after OR.
+    {% for op in %w[eq in neq ltgt nin] %}
+      it "selects the same rows as a plain set for :{{ op.id }}" do
+        misfit = Grant::Decimal128.parse("1.011")
+        fit = Grant::Decimal128.new(20)
+        small = Grant::Decimal128.parse("0.20")
+        negative = {{ %w[neq ltgt nin].includes?(op) }}
+        check = ->(relation : Grant::Query::Builder({{ kid }}), beside : Grant::Query::Builder({{ kid }}), expected : Array(Int64)) do
+          relation.order(:id).ids.should eq(expected & [1_i64, 2_i64])
+          beside.order(:id).ids.should eq((expected | [3_i64]).sort!)
+          nil
+        end
+
+        [[misfit], [misfit, Grant::Decimal128.parse("0.001")], [misfit, fit], [fit], [fit, small], [] of Grant::Decimal128].each do |set|
+          expected = selected_ids(set, negative)
+          {set, set.map(&.to_s)}.each do |list|
+            {{ kid }}.where(:owner_code, :{{ op.id }}, list).order(:id).ids.should eq(expected)
+            check.call({{ kid }}.where(id: [1_i64, 2_i64]).and(:owner_code, :{{ op.id }}, list), {{ kid }}.where(id: 3_i64).or(:owner_code, :{{ op.id }}, list), expected)
+            {{ kid }}.all.not { |scope| scope.where(:owner_code, :{{ op.id }}, list) }.order(:id).ids.should eq(selected_ids(set, !negative))
+            {% if op == "neq" %}
+              {{ kid }}.where.not(:owner_code, list).order(:id).ids.should eq(expected)
+            {% end %}
+          end
+        end
+
+        [[nil] of Grant::Decimal128?, [misfit, nil], [fit, nil], [misfit, small, nil]].each do |set|
+          expected = selected_ids(set, negative)
+          {{ kid }}.where(:owner_code, :{{ op.id }}, set).order(:id).ids.should eq(expected)
+          check.call({{ kid }}.where(id: [1_i64, 2_i64]).and(:owner_code, :{{ op.id }}, set), {{ kid }}.where(id: 3_i64).or(:owner_code, :{{ op.id }}, set), expected)
+        end
+
+        {% unless %w[in nin].includes?(op) %}
+          {misfit, fit}.each do |amount|
+            check.call({{ kid }}.where(id: [1_i64, 2_i64]).and(:owner_code, :{{ op.id }}, amount), {{ kid }}.where(id: 3_i64).or(:owner_code, :{{ op.id }}, amount), selected_ids([amount], negative))
+          end
+        {% end %}
+      end
+    {% end %}
 
     it "retains the amount and column across scope operations" do
       bad = Grant::Decimal128.parse("1.011")

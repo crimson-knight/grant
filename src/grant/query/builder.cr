@@ -443,13 +443,16 @@ class Grant::Query::Builder(Model)
 
   private def add_comparison(join : Symbol, field : String, operator : Symbol, value : Grant::Columns::Type) : Nil
     if operator.in?(:eq, :neq, :ltgt, :in, :nin) && Model.__decimal_lookup?(field)
+      # The list methods below know `:in` and `:nin` only.
+      negated = operator.in?(:neq, :ltgt, :nin)
       if value.is_a?(Array)
-        join == :and ? and_array(field, operator, value) : or_array(field, operator, value)
+        list_operator = negated ? :nin : :in
+        join == :and ? and_array(field, list_operator, value) : or_array(field, list_operator, value)
         return
       end
       bound = Model.__stored_key(field, value)
       if bound.nil? && !value.nil?
-        add_field_condition(join, field, operator.in?(:neq, :ltgt, :nin) ? :misfit_not : :misfit_eq, value)
+        add_field_condition(join, field, negated ? :misfit_not : :misfit_eq, value)
         return
       end
     else
