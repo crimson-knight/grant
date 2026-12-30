@@ -355,7 +355,7 @@ module PartialIndexWalk
 
   # The first statements whose *runs* breaks the rules. Grant runs what is
   # open; C may do either with it.
-  def self.first_faults(list_of_runs : Array({Statement, Bool}), open_runs : Bool, broken : Rule? = nil, limit : Int32 = 5) : Array(String)
+  def self.first_faults(list_of_runs : Array({Statement, Bool}), open_runs : Bool, broken : Rule? = nil, limit : UInt8 = 5) : Array(String)
     expectation = Expectation.new(broken)
     found = [] of String
     list_of_runs.each do |statement, runs|

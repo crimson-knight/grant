@@ -79,10 +79,12 @@ module Grant::SQLiteEngine::Query
 
     # The operand of `x NOTNULL`, or of `x IS NOT NULL`, which is parsed as IS NOT.
     private def self.not_null_operand(expression : Expr) : Expr?
-      return (expression.operand if expression.negated?) if expression.is_a?(NullTestExpr)
-      return unless expression.is_a?(ComparisonExpr) && expression.operator.is_not?
-      right = expression.right
-      expression.left if right.is_a?(ConstantExpr) && right.value.nil?
+      if expression.is_a?(NullTestExpr)
+        expression.operand if expression.negated?
+      elsif expression.is_a?(ComparisonExpr) && expression.operator.is_not?
+        right = expression.right
+        expression.left if right.is_a?(ConstantExpr) && right.value.nil?
+      end
     end
 
     private def self.walk_non_null(expression : Expr, slot : Int32) : Bool
