@@ -121,6 +121,38 @@ describe Grant::NestedAttributes do
     cleanup_nested_attributes_tables
   end
 
+  describe "#nested_attributes_data" do
+    it "shows only accepted fields until the last write" do
+      author = NestedAttributeAuthor.new(name: "Reader")
+      author.posts_attributes = [{title: ""}, {title: "One", content: "Text"}]
+      author.nested_attributes_data.should eq({"posts" => [{"title" => "One", "content" => "Text"}]})
+      author.save.should be_true
+      author.nested_attributes_data.should be_empty
+    end
+
+    context "at the boundary of an empty replacement" do
+      it "distinguishes an empty list from an absent submission" do
+        author = NestedAttributeAuthor.new(name: "Reader")
+        author.nested_attributes_data.should be_empty
+        author.posts_attributes = [] of Hash(String, String)
+        author.nested_attributes_data["posts"].should be_empty
+        author.save.should be_true
+        author.nested_attributes_data.should be_empty
+      end
+    end
+
+    context "just past the boundary of five records" do
+      it "keeps the original fields after rejecting six" do
+        author = NestedAttributeAuthor.new(name: "Reader")
+        author.posts_attributes = {title: "One"}
+        message = "Maximum 5 records are allowed. Got 6 records instead."
+        error = expect_raises(ArgumentError, message) { author.posts_attributes = Array.new(6) { {title: "Extra"} } }
+        error.message.should eq(message)
+        author.nested_attributes_data["posts"].should eq([{"title" => "One"}])
+      end
+    end
+  end
+
   describe "accepts_nested_attributes_for macro" do
     it "generates attribute setter methods" do
       author = NestedAttributeAuthor.new(name: "John Doe")
@@ -158,10 +190,9 @@ describe Grant::NestedAttributes do
       author.save.should be_true
 
       # Verify profile was created
-      profile = NestedAttributeProfile.find_by(author_id: author.id)
-      profile.should_not be_nil
-      profile.not_nil!.bio.should eq("Software developer")
-      profile.not_nil!.website.should eq("https://example.com")
+      profile = NestedAttributeProfile.find_by(author_id: author.id).should_not be_nil
+      profile.bio.should eq("Software developer")
+      profile.website.should eq("https://example.com")
     end
   end
 
@@ -241,10 +272,11 @@ describe Grant::NestedAttributes do
     it "raises error when exceeding limit" do
       posts_attrs = (1..6).map { |i| {title: "NestedAttributePost #{i}"} }
 
-      expect_raises(ArgumentError, /Maximum 5 records/) do
+      error = expect_raises(ArgumentError, "Maximum 5 records are allowed. Got 6 records instead.") do
         author = NestedAttributeAuthor.new(name: "John Doe")
         author.posts_attributes = posts_attrs
       end
+      error.message.should eq("Maximum 5 records are allowed. Got 6 records instead.")
     end
   end
 
@@ -320,7 +352,7 @@ describe Grant::NestedAttributes do
       posts.any? { |post| post.title == "NestedAttributePost 2" }.should be_false
 
       # New post should exist
-      posts.any? { |p| p.title == "NestedAttributePost 3" }.should be_true
+      posts.any? { |post| post.title == "NestedAttributePost 3" }.should be_true
     end
   end
 end

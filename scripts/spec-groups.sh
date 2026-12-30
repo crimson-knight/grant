@@ -34,8 +34,11 @@
 #                           spec/grant/associations=6: its files define the most
 #                           models, and 12 of them peaked near 13 GB)
 #   SPEC_GROUP_WEIGHTS      per-directory cost of one spec file for --shard,
-#                           "dir=n dir=n" (default: spec/grant/associations=3);
-#                           any other file costs 1, and every group adds a fixed
+#                           "dir=n dir=n" (defaults below). The two SQLite
+#                           walks nearly double the build and run time of a
+#                           six-file associations group. Give their group of
+#                           three files a weight of 43 versus 22 for six.
+#                           Any other file costs 1, and every group adds a fixed
 #                           cost of 4 for compiling Grant and the spec models
 #   SPEC_GROUP_LOG_DIR      where per-group logs go (default: .crystal-cache/spec-groups)
 #   SPEC_GROUP_FAILURE_LINES  lines of a failed group's log to print (default: 200)
@@ -106,7 +109,7 @@ only=()
 adapters=()
 shard=""
 dir_max_files="${SPEC_GROUP_DIR_MAX_FILES-spec/grant/associations=6}"
-dir_weights="${SPEC_GROUP_WEIGHTS-spec/grant/associations=3}"
+dir_weights="${SPEC_GROUP_WEIGHTS-spec/grant/associations=3 spec/grant/nested_attributes=13}"
 
 while [ $# -gt 0 ]; do
   case "$1" in

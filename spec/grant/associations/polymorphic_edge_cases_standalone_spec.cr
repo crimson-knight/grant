@@ -1,6 +1,4 @@
-require "spec"
-require "../../../src/grant"
-require "../../../src/adapter/sqlite"
+require "../../spec_helper"
 
 # Standalone edge case tests for polymorphic associations without UUID dependencies
 describe "Grant::Associations::Polymorphic - Edge Cases (Standalone)" do
