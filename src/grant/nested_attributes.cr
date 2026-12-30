@@ -344,14 +344,14 @@ module Grant::NestedAttributes
         id = nil if id.nil? || (id.is_a?(String) && id.blank?)
 
         current = self.{{ assoc_name.id }}
+        unless choice && current.same?(choice.staged || choice.target)
+          choice = Grant::NestedAttributes::ParentChoice({{ target_class.id }}).new(current)
+        end
         if current && current.destroyed?
           # A parent that an earlier save destroyed is gone. The foreign key
           # may name another one by now.
           reset_association({{ assoc_name.stringify }})
           current = read_attribute({{ relationship[:foreign_key].id.stringify }}).nil? ? nil : self.{{ assoc_name.id }}
-        end
-        unless choice && current.same?(choice.staged)
-          choice = Grant::NestedAttributes::ParentChoice({{ target_class.id }}).new(current)
         end
         if current && (update_only || (id && current.primary_key_value.to_s == id.to_s))
           original = choice.target

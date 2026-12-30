@@ -539,23 +539,35 @@ module NestedParentWalk
       @target : String? = "Original"
       @written : Tuple(String?)?
       @destroy = false
+      @removed : String?
+      getter? assigned = false
 
       def assign(name : String?) : Nil
+        @assigned = true
         @target = name
         @written = nil
         stage(name)
       end
 
       def stage(@held : String?, @destroy : Bool = false) : Nil
+        @removed = nil
       end
 
       def save(linked : String?) : Nil
-        @held = nil if @destroy
+        if @destroy && @held
+          @removed = @held
+          @held = nil
+        end
         @written = {linked}
       end
 
-      def finish(ending : Ending) : Nil
-        if ending.commit? && (written = @written)
+      def roll_back : Nil
+        @held = @removed if @removed
+        @written = nil
+      end
+
+      def commit : Nil
+        if written = @written
           @target = written.first
         end
       end
@@ -566,7 +578,7 @@ module NestedParentWalk
     end
 
     getter cases = 0_u16
-    getter failures = [] of String
+    getter list_of_failures = [] of String
     @book = Book.new
     @expected = Expected.new
     @path = ""
@@ -604,14 +616,28 @@ module NestedParentWalk
       Book.transaction do
         if ending.savepoint?
           Book.transaction(requires_new: true) { attempt.call }
+          @expected.roll_back if ending.rollback_then_commit?
           compare(ending.release_then_rollback? ? RULE_RELEASE : RULE_INNER)
         else
           attempt.call
         end
         raise Grant::Transaction::Rollback.new if ending.rollback? || ending.release_then_rollback?
       end
-      @expected.finish(ending)
-      compare(RULE_ROLLBACK)
+      finish(ending)
+    end
+
+    private def finish(ending : Ending) : Nil
+      if ending.rollback? || ending.release_then_rollback?
+        @expected.roll_back
+        compare(RULE_ROLLBACK)
+        parent = @book.publisher
+        if @book.publisher_id != parent.try(&.id)
+          verify(RULE_ROLLBACK, @book.publisher_id.inspect, parent.try(&.id).inspect)
+        end
+      else
+        @expected.commit
+        compare(RULE_COMMIT)
+      end
       cancel
       rule = case ending
              in .release_then_rollback? then RULE_RELEASE
@@ -619,7 +645,7 @@ module NestedParentWalk
              in .commit?                then RULE_COMMIT
              in .rollback?              then RULE_STAGE
              end
-      compare(rule)
+      compare(@expected.assigned? ? RULE_CALLER : rule)
       @book.save.should be_true
       verify(RULE_EMPTY, linked_name, @expected.held)
     end
@@ -667,8 +693,8 @@ module NestedParentWalk
     end
 
     private def verify(rule : String, actual : String?, wanted : String?) : Nil
-      return if actual == wanted || failures.size >= 10
-      failures << "#{rule} (#{@path}) expected #{wanted.inspect}, got #{actual.inspect}"
+      return if actual == wanted || list_of_failures.count(&.starts_with?(rule)) >= 6
+      list_of_failures << "#{rule} (#{@path}) expected #{wanted.inspect}, got #{actual.inspect}"
     end
   end
 
@@ -1008,7 +1034,7 @@ describe Grant::NestedAttributes do
         connection.exec("CREATE TABLE walk_books(id INTEGER PRIMARY KEY, publisher_id INTEGER)")
         history = NestedParentWalk::History.new(connection)
         history.run
-        history.failures.should be_empty
+        history.list_of_failures.should be_empty
         history.cases.should eq(6_144_u16)
       end
     ensure

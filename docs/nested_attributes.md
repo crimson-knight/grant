@@ -244,7 +244,9 @@ end
 
 8. An explicit empty list cancels pending work for that association. If an ID check raises `Grant::RecordNotFound`, the previous child submission stays pending. A child callback that refuses an update adds its error to the owner. Check the owner's errors after saving, then correct the problem and save again.
 
-9. After a transaction or savepoint rolls back, you can retry the staged `belongs_to` parent or cancel it with an empty list. For example, if a book already has a publisher, canceling a rolled-back publisher update keeps the original name. Canceling a rolled-back replacement keeps the original publisher ID. A later assignment or cancellation still applies. After commit, an empty list keeps the saved link. A missing parent is reported again if the callback that supplied its key rolls back.
+9. An empty list gives back the parent that the caller last gave or that was last committed. A parent staged by a form becomes that parent only when the save that stored it is committed for good. For example, save “First” inside a transaction, submit “Second,” then roll back. You can retry “Second” or use `[]` to recover the original publisher and its name. Releasing a savepoint still leaves the outer transaction in charge. With separate databases, the transaction on the publisher's database decides when the publisher commits. A missing parent is reported again if the callback that supplied its key rolls back.
+
+10. A `belongs_to` submission accepts at most one parent hash after filtering, and a second accepted hash raises `ArgumentError` before either changes the current submission (`Maximum 1 record is allowed. Got 2 records instead.`).
 
 ## Limitations
 

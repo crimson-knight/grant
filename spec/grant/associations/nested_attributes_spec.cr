@@ -1396,6 +1396,7 @@ describe "nested attributes" do
             owner.nat_publisher_attributes = [] of Hash(String, String)
             target = ending == :commit ? first : (caller || held)
             restored = owner.nat_publisher
+            restored.should be(target)
             restored_name = restored.try(&.name)
             NatCover.refusing = false
             owner.save.should be_true
@@ -1405,7 +1406,6 @@ describe "nested attributes" do
             wanted << {caller.id, "Caller"} if caller
             wanted << {first.try(&.id), "First"} if form == :new && ending == :commit
             {restored_name, nat_publishers, linked}.should eq({target.try(&.name), wanted, target.try(&.id)})
-            restored.should be(target)
             if form == :partial
               NatCover.all.map { |cover| {cover.nat_magazine_id, cover.color} }.should eq([{owner.id, "Blue"}])
             end
