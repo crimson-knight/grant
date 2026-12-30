@@ -137,6 +137,7 @@ module Grant::SQLiteEngine::Query
     end
   end
 
+  # Builds a name scope for write expressions.
   class Compiler
     # Reserves the INSERT row's slot before any subquery allocates its own.
     # collar: none, conflict_target_differential_spec.cr exercises the table and alias scopes
@@ -212,9 +213,9 @@ module Grant::SQLiteEngine::Query
     # collar: none, conflict_target_differential_spec.cr covers the INSERT and trigger paths
     def self.compile(session : Session, table : WriteTable, upserts : Array(SQL::Upsert), target_name : String) : UpsertPlan?
       return if upserts.empty?
-      info = table.table_info
+      table_info = table.table_info
       compiler = Compiler.new(session)
-      context = compiler.conflict_target_context(info, target_name)
+      context = compiler.conflict_target_context(table_info, target_name)
       generated = table.list_of_columns.select(&.generated?).map(&.position).to_set
       clauses = upserts.map_with_index do |upsert, position|
         targets = upsert.target
@@ -234,7 +235,7 @@ module Grant::SQLiteEngine::Query
           rule = find_conflict_target(table, terms, predicate, ordinal, target_name)
           rowid_target = rule.nil?
         end
-        assignments = upsert.assignments.try { |list| AssignmentList.compile(info, list, generated) }
+        assignments = upsert.assignments.try { |list| AssignmentList.compile(table_info, list, generated) }
         UpsertClause.new(targets.nil?, rowid_target, rule, assignments, upsert.where, target_name)
       end
       new(clauses)
@@ -315,7 +316,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # An explicit COLLATE matches exactly one layer. Every position and
-    # every target must be covered, including repeated columns.
+    # each target needs a match, including repeated columns.
     private def self.target_terms_match?(terms : Array(TargetTerm), positions : Array(Int32), comparator : KeyComparator,
                                          target_name : String, expressions : Array(SQL::Expression)) : Bool
       return false unless positions.size == terms.size
