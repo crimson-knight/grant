@@ -336,14 +336,23 @@ module Grant
         true
       end
 
-      # Drops every table: a database that cannot be deleted.
+      # Drops every table: a SQLite database that cannot be deleted. Foreign keys
+      # are off meanwhile, so rows that reference each other go in any order.
       private def drop_all_tables : Nil
-        adapter.schema.reset!
-        tables = adapter.schema.tables
-        return if tables.empty?
-        statements = Schema::AdapterStatements.new(adapter)
-        tables.each { |table| statements.drop_table(table, if_exists: true) }
-        adapter.reset_schema_caches!
+        adapter.with_connection do |db|
+          adapter.schema.reset!
+          tables = adapter.schema.tables
+          next if tables.empty?
+          enforced = db.scalar("PRAGMA foreign_keys")
+          db.exec "PRAGMA foreign_keys = OFF"
+          begin
+            statements = Schema::AdapterStatements.new(adapter)
+            tables.each { |table| statements.drop_table(table, if_exists: true) }
+          ensure
+            db.exec "PRAGMA foreign_keys = #{enforced}"
+          end
+          adapter.reset_schema_caches!
+        end
       end
 
       private def sqlite? : Bool
