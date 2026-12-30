@@ -372,6 +372,12 @@ describe "SQLite engine: the locks of a refused write" do
         end
       end
 
+      # The first BEGIN IMMEDIATE lasts longer than the 0.3 seconds until the
+      # writer commits, so that COMMIT always meets the reader.
+      TwoFileScenarios.matches_c "goes on with BEGIN IMMEDIATE when a reader was in the way of the writer's COMMIT",
+        RefusedWriteLocks.reader("main") + ["soon main: CREATE TABLE u(b)", "PRAGMA busy_timeout = 900", "BEGIN IMMEDIATE", "free", "PRAGMA busy_timeout = 5000", "BEGIN IMMEDIATE",
+                                            "INSERT INTO main.u VALUES (1)", "SELECT b FROM main.u", "COMMIT"], RefusedWriteLocks::JOURNALS, main: {10}, aux: {10}
+
       # An attached file without a page has no header yet: its schema is number
       # 0, as in a file whose first page another program just wrote.
       describe "for a file that holds nothing yet" do
