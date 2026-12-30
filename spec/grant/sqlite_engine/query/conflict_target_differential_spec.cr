@@ -185,6 +185,10 @@ describe "Conflict target resolution against C SQLite" do
       "CREATE UNIQUE INDEX expr ON p(a+1, lower(b COLLATE NOCASE))",
       "INSERT INTO p AS q VALUES(1,'x') ON CONFLICT(q.a+1,LOWER(q.b COLLATE nocase)) DO NOTHING",
       "INSERT INTO p AS q VALUES(1,'x') ON CONFLICT(q.a+2,LOWER(q.b COLLATE nocase)) DO NOTHING",
+      "INSERT INTO p AS q VALUES(1,'x') ON CONFLICT(q.a+1,LOWER(q.b COLLATE binary)) DO NOTHING",
+      "CREATE UNIQUE INDEX neg ON p(-a) WHERE b NOTNULL",
+      "INSERT INTO p AS q VALUES(1,'x') ON CONFLICT(-q.a) WHERE q.b NOTNULL DO NOTHING",
+      "INSERT INTO p AS q VALUES(1,'x') ON CONFLICT(+q.a) WHERE q.b NOTNULL DO NOTHING",
     ],
     "clause order" => [
       "INSERT INTO p VALUES (1,'y') ON CONFLICT(a) DO UPDATE SET missing=1 ON CONFLICT(p.zzz) DO NOTHING",

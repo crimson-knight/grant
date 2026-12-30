@@ -216,27 +216,28 @@ module Grant::SQLiteEngine::Query
       table_info = table.table_info
       compiler = Compiler.new(session)
       context = compiler.conflict_target_context(table_info, target_name)
-      generated = table.list_of_columns.select(&.generated?).map(&.position).to_set
-      clauses = upserts.map_with_index do |upsert, position|
+      # SQLite analyzes every clause before compiling any DO UPDATE.
+      rules = upserts.map_with_index do |upsert, position|
         targets = upsert.target
         if targets.nil? && position < upserts.size - 1
           raise SQLError.new("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint")
         end
-        rowid_target = false
-        rule = nil
-        if targets
-          terms = targets.map do |term|
-            value = compiler.resolve_expression(term.expression, context)
-            TargetTerm.new(value, term.expression)
-          end
-          predicate = upsert.target_where
-          compiler.resolve_expression(predicate, context) if predicate
-          ordinal = upserts.size > 1 ? position.to_u32 + 1_u32 : nil
-          rule = find_conflict_target(table, terms, predicate, ordinal, target_name)
-          rowid_target = rule.nil?
+        next unless targets
+        terms = targets.map do |term|
+          value = compiler.resolve_expression(term.expression, context)
+          TargetTerm.new(value, term.expression)
         end
+        predicate = upsert.target_where
+        compiler.resolve_expression(predicate, context) if predicate
+        ordinal = upserts.size > 1 ? position.to_u32 + 1_u32 : nil
+        find_conflict_target(table, terms, predicate, ordinal, target_name)
+      end
+      generated = table.list_of_columns.select(&.generated?).map(&.position).to_set
+      clauses = upserts.map_with_index do |upsert, position|
+        rule = rules[position]
+        untargeted = upsert.target.nil?
         assignments = upsert.assignments.try { |list| AssignmentList.compile(table_info, list, generated) }
-        UpsertClause.new(targets.nil?, rowid_target, rule, assignments, upsert.where, target_name)
+        UpsertClause.new(untargeted, !untargeted && rule.nil?, rule, assignments, upsert.where, target_name)
       end
       new(clauses)
     end
@@ -284,11 +285,24 @@ module Grant::SQLiteEngine::Query
       when SQL::BinaryOperation
         key.is_a?(SQL::BinaryOperation) && target.operator == key.operator &&
           same_key_expression?(target.left, key.left, target_name) && same_key_expression?(target.right, key.right, target_name)
-      when SQL::UnaryOperation
-        return false unless key.is_a?(SQL::UnaryOperation)
-        target.operator == key.operator && same_key_expression?(target.operand, key.operand, target_name)
       when SQL::FunctionCall
         key.is_a?(SQL::FunctionCall) && same_key_function?(target, key, target_name)
+      else
+        same_key_operand?(target, key, target_name)
+      end
+    end
+
+    private def self.same_key_operand?(target : SQL::Expression, key : SQL::Expression, target_name : String) : Bool
+      case target
+      when SQL::UnaryOperation
+        return false unless key.is_a?(SQL::UnaryOperation) && target.operator == key.operator
+        same_key_expression?(target.operand, key.operand, target_name)
+      when SQL::Collate
+        return false unless key.is_a?(SQL::Collate) && target.collation.same?(key.collation.value)
+        same_key_expression?(target.operand, key.operand, target_name)
+      when SQL::NullTest
+        return false unless key.is_a?(SQL::NullTest) && target.form == key.form
+        same_key_expression?(target.operand, key.operand, target_name)
       else
         target == key
       end
