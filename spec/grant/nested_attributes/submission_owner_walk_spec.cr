@@ -1,34 +1,99 @@
 require "../../support/test_connection"
 
-# Issues #757, #758, #759 and #760: when a submitted record belongs to which
-# owner, and until when.
+# Issues #757, #758, #759, #760 and #766: when a submitted record belongs to
+# which owner, and until when.
 #
 # From three ways to start, every order of the moves up to a length runs on a
 # real record: submissions, a reset, a parent given by the caller, saves,
 # transactions and savepoints that stay or roll back, copies. `Expected` is a
 # plain list of who submitted what; it knows the four decisions and nothing of
 # Grant. The parent and the children are walked one after the other, because no
-# move of one reads what the other holds.
+# move of one reads what the other holds. The same walk runs with foreign keys
+# of one, two and three columns. Beside a key of several columns stand records
+# of other owners, one for every set of key columns that they share with it.
 module SubmissionOwnerWalk
   DATABASE = "submission_owner_walk"
   # SQLite answers in memory, from a database of the walk's own. A server gets
   # the shorter walk, on the connection of the run.
   IN_MEMORY = {{ (env("CURRENT_ADAPTER") || "sqlite") == "sqlite" }}
-  # The most moves in a path.
-  LONGEST = IN_MEMORY ? 5 : 3
 
   RULE_LINK     = "#757: a dropped submission leaves the link of before it"
   RULE_NEWEST   = "#758: the newest submission is stored once, after a rollback too"
   RULE_OWNER    = "#759: update_only looks at the owner at the moment of the save"
   RULE_COPY     = "#760: a copy has no submission and the original keeps its own"
   NO_COVER      = "Associated record not found for update_only nested attributes"
+  RULE_KEY      = "#766: a record of an owner that shares some key columns stays as it was"
   MOST_FAILURES = 10
+
+  alias Fields = Hash(String, Grant::Columns::Type)
+
+  # What the walk asks of every model: its own key and the key it links to, as
+  # texts; the fields of a key that the caller gives; and its rows, those of
+  # the other owners apart.
+  macro keyed(own, link)
+    def self.key(number : Int32) : Fields
+      {% if own.size == 1 %}
+        Fields.new
+      {% else %}
+        Fields{ {% for column in own %} {{ column }} => {% if column == own.last %} number.to_i64 {% else %} 1_i64 {% end %}, {% end %} }
+      {% end %}
+    end
+
+    def own_text : String
+      ([{% for column in own %} {{ column.id }}, {% end %}] of Grant::Columns::Type).join('-')
+    end
+
+    def link_text : String
+      ([{% for column in link %} {{ column.id }}, {% end %}] of Grant::Columns::Type).join('-')
+    end
+  end
+
+  macro alone
+    def self.in_order : Array(self)
+      order(id: :asc).to_a
+    end
+
+    def self.others : Array(String)
+      [] of String
+    end
+
+    def self.clear_walked : Nil
+      clear
+    end
+  end
+
+  # Rows with a key given by the caller are told apart by when they came.
+  macro among_others
+    column name : String?
+    column came : Int64?
+    before_create :count_in
+
+    class_property last_came = 0_i64
+
+    private def count_in : Nil
+      self.came = self.class.last_came += 1
+    end
+
+    def self.in_order : Array(self)
+      where("name IS NULL OR name NOT LIKE 'Other%'").order(came: :asc).to_a
+    end
+
+    def self.others : Array(String)
+      where("name LIKE 'Other%'").order(came: :asc).to_a.map { |other| "#{other.name} #{other.own_text} #{other.link_text}" }
+    end
+
+    def self.clear_walked : Nil
+      where("name IS NULL OR name NOT LIKE 'Other%'").delete_all
+    end
+  end
 
   class Pub < Grant::Base
     connection {{ (env("CURRENT_ADAPTER") || "sqlite") == "sqlite" ? "submission_owner_walk" : env("CURRENT_ADAPTER") }}
     table owner_walk_pubs
     column id : Int64, primary: true
     column name : String?
+    SubmissionOwnerWalk.keyed(["id"], [] of String)
+    SubmissionOwnerWalk.alone
   end
 
   class Note < Grant::Base
@@ -37,6 +102,8 @@ module SubmissionOwnerWalk
     column id : Int64, primary: true
     column book_id : Int64?
     column name : String?
+    SubmissionOwnerWalk.keyed(["id"], ["book_id"])
+    SubmissionOwnerWalk.alone
   end
 
   class Cover < Grant::Base
@@ -45,6 +112,8 @@ module SubmissionOwnerWalk
     column id : Int64, primary: true
     column book_id : Int64?
     column name : String?
+    SubmissionOwnerWalk.keyed(["id"], ["book_id"])
+    SubmissionOwnerWalk.alone
   end
 
   class Book < Grant::Base
@@ -58,6 +127,75 @@ module SubmissionOwnerWalk
     accepts_nested_attributes_for notes : Note
     accepts_nested_attributes_for cover : Cover, update_only: true
     enable_nested_saves
+    SubmissionOwnerWalk.keyed(["id"], ["pub_id"])
+    SubmissionOwnerWalk.alone
+  end
+
+  {% for size, columns in {"Two" => %w(shop number), "Three" => %w(shop part number)} %}
+    {% books = columns.map { |column| "book_#{column.id}" } %}
+    {% pubs = columns.map { |column| "pub_#{column.id}" } %}
+
+    class Pub{{ size.id }} < Grant::Base
+      connection {{ (env("CURRENT_ADAPTER") || "sqlite") == "sqlite" ? "submission_owner_walk" : env("CURRENT_ADAPTER") }}
+      table owner_walk_pubs_{{ size.id.downcase }}
+      {% for column in columns %}
+        column {{ column.id }} : Int64, primary: true, auto: false
+      {% end %}
+      include Grant::CompositePrimaryKey
+      composite_primary_key {{ columns.map(&.id).splat }}
+      SubmissionOwnerWalk.keyed({{ columns }}, [] of String)
+      SubmissionOwnerWalk.among_others
+    end
+
+    {% for child in %w(Note Cover) %}
+      class {{ child.id }}{{ size.id }} < Grant::Base
+        connection {{ (env("CURRENT_ADAPTER") || "sqlite") == "sqlite" ? "submission_owner_walk" : env("CURRENT_ADAPTER") }}
+        table owner_walk_{{ child.id.downcase }}s_{{ size.id.downcase }}
+        column id : Int64, primary: true
+        {% for column in books %}
+          column {{ column.id }} : Int64?
+        {% end %}
+        SubmissionOwnerWalk.keyed(["id"], {{ books }})
+        SubmissionOwnerWalk.among_others
+      end
+    {% end %}
+
+    class Book{{ size.id }} < Grant::Base
+      connection {{ (env("CURRENT_ADAPTER") || "sqlite") == "sqlite" ? "submission_owner_walk" : env("CURRENT_ADAPTER") }}
+      table owner_walk_books_{{ size.id.downcase }}
+      {% for column in columns %}
+        column {{ column.id }} : Int64, primary: true, auto: false
+        column pub_{{ column.id }} : Int64?
+      {% end %}
+      include Grant::CompositePrimaryKey
+      composite_primary_key {{ columns.map(&.id).splat }}
+      belongs_to :pub, class_name: Pub{{ size.id }}, foreign_key: { {{ pubs.splat }} }
+      has_many :notes, class_name: Note{{ size.id }}, foreign_key: { {{ books.splat }} }
+      has_one :cover, class_name: Cover{{ size.id }}, foreign_key: { {{ books.splat }} }
+      accepts_nested_attributes_for pub : Pub{{ size.id }}
+      accepts_nested_attributes_for notes : Note{{ size.id }}
+      accepts_nested_attributes_for cover : Cover{{ size.id }}, update_only: true
+      enable_nested_saves
+      SubmissionOwnerWalk.keyed({{ columns }}, {{ pubs }})
+      SubmissionOwnerWalk.among_others
+    end
+
+    # One record of each kind for every set of key columns that it shares with
+    # the first book or the first publisher: none, some, but not all.
+    def self.store_others(book : Book{{ size.id }}.class) : Nil
+      ((1 << {{ columns.size }}) - 1).times do |shared|
+        parts = Array(Int64).new({{ columns.size }}) { |index| shared.bit(index) == 1 ? 1_i64 : 9_i64 }
+        fields = Fields{"name" => "Other#{shared}"}
+        own = fields.merge({{ columns }}.zip(parts).to_h)
+        link = fields.merge({{ books }}.zip(parts).to_h)
+        {% for model, given in {"Pub" => "own", "Book" => "own", "Note" => "link", "Cover" => "link"} %}
+          {{ model.id }}{{ size.id }}.new.set_attributes({{ given.id }}).save!
+        {% end %}
+      end
+    end
+  {% end %}
+
+  def self.store_others(book : Book.class) : Nil
   end
 
   enum Start : UInt8
@@ -246,21 +384,29 @@ module SubmissionOwnerWalk
   end
 
   # One book that goes a path of moves, beside what is expected of it.
-  class Trial
+  class Trial(BookModel, PubModel, NoteModel, CoverModel)
     getter expected : Expected
     getter wrong : String? = nil
-    @book : Book
+    @book : BookModel
     @made = 0
 
-    def initialize(start : Start)
+    def initialize(start : Start, @others : Array(Array(String)))
       {% for model in %w(Note Cover Book Pub) %}
-        {{ model.id }}.clear
+        {{ model.id }}Model.clear_walked
       {% end %}
       @expected = Expected.new(start)
-      pub = Pub.create!(name: "Original")
-      @book = Book.new
+      pub = stored_pub("Original", 1)
+      @book = BookModel.new
+      @book.set_attributes(BookModel.key(1))
       @book.pub = pub unless start.stored_without_pub?
       @book.save! unless start.new?
+    end
+
+    private def stored_pub(name : String, number : Int32) : PubModel
+      pub = PubModel.new
+      pub.set_attributes(PubModel.key(number).merge({"name" => name}))
+      pub.save!
+      pub
     end
 
     # Makes the moves from *position* on, up to the end of the transaction that
@@ -282,7 +428,7 @@ module SubmissionOwnerWalk
     private def transact(path : Array(Move), position : Int32) : Int32
       expected.make(Move::Begin, "")
       after = position
-      Book.transaction(requires_new: true) do
+      BookModel.transaction(requires_new: true) do
         after = follow(path, position)
         raise Grant::Transaction::Rollback.new if path[after - 1].roll_back?
       end
@@ -297,10 +443,10 @@ module SubmissionOwnerWalk
       link = expected.copied_link_name
       expected.make(move, name)
       case move
-      when .new_pub?   then @book.pub_attributes = {name: name}
-      when .edit_pub?  then @book.pub_attributes = {id: @book.pub_id, name: name}
+      when .new_pub?   then @book.pub_attributes = PubModel.key(@made + 10).merge({"name" => name})
+      when .edit_pub?  then @book.pub_attributes = {id: @book.link_text, name: name}
       when .reset_pub? then @book.reset_pub
-      when .give_pub?  then @book.pub = Pub.create!(name: name)
+      when .give_pub?  then @book.pub = stored_pub(name, @made + 10)
       when .notes?     then @book.notes_attributes = [{name: "#{name}a"}, {name: "#{name}b"}]
       when .no_notes?  then @book.notes_attributes = [] of Hash(String, String)
       when .cover?     then @book.cover_attributes = {name: name}
@@ -314,20 +460,22 @@ module SubmissionOwnerWalk
       differ("#{RULE_LINK}, #{move}", @book.pub.try(&.name), link) if move.reset_pub?
     end
 
-    private def copy(copy : Book, link : String?, move : Move) : Nil
+    private def copy(copy : BookModel, link : String?, move : Move) : Nil
       differ("#{RULE_COPY}, #{move}", copy.nested_attributes_data, NO_SUBMISSION)
       differ("#{RULE_COPY}, #{move}", copy.pub.try(&.name), link)
+      copy.set_attributes(BookModel.key(@made + 10)) if move.dup?
       differ("#{RULE_COPY}, #{move}", copy.save, true)
       compare(RULE_COPY, move)
     end
 
     private def compare(rule : String, move : Move) : Nil
-      pubs = Pub.order(id: :asc).to_a
-      books = Book.order(id: :asc).to_a
-      places = books.map(&.id)
-      names = {pubs.map(&.name), books.map { |book| pubs.find { |pub| pub.id == book.pub_id }.try(&.name) },
-               Note.order(id: :asc).to_a.map { |note| {places.index(note.book_id), note.name} },
-               Cover.order(id: :asc).to_a.map { |cover| {places.index(cover.book_id), cover.name} }}
+      pubs = PubModel.in_order
+      books = BookModel.in_order
+      places = books.map(&.own_text)
+      names = {pubs.map(&.name), books.map { |book| pubs.find { |pub| pub.own_text == book.link_text }.try(&.name) },
+               NoteModel.in_order.map { |note| {places.index(note.link_text), note.name} },
+               CoverModel.in_order.map { |cover| {places.index(cover.link_text), cover.name} }}
+      differ("#{RULE_KEY}, after #{move}", [PubModel.others, BookModel.others, NoteModel.others, CoverModel.others], @others)
       differ("#{rule}, after #{move}", names, expected.names)
     end
 
@@ -336,11 +484,13 @@ module SubmissionOwnerWalk
     end
   end
 
-  class Walk
+  class Walk(BookModel, PubModel, NoteModel, CoverModel)
     getter cases = 0_u32
     getter failures = [] of String
+    @others : Array(Array(String))
 
     def initialize(@moves : Array(Move), @longest : Int32)
+      @others = [PubModel.others, BookModel.others, NoteModel.others, CoverModel.others]
     end
 
     def run : self
@@ -367,7 +517,7 @@ module SubmissionOwnerWalk
     private def check(start : Start, path : Array(Move)) : Nil
       return if failures.size >= MOST_FAILURES
       @cases += 1
-      trial = Trial.new(start)
+      trial = Trial(BookModel, PubModel, NoteModel, CoverModel).new(start, @others)
       trial.follow(path + [Move::Save, Move::Save], 0)
       trial.wrong.try { |wrong| failures << "#{start}: #{path.join(", ")}: #{wrong}" }
     end
@@ -380,12 +530,17 @@ module SubmissionOwnerWalk
     else
       TestConnection.ensure_registered
     end
-    {% for model in %w(Pub Note Cover Book) %}
-      {{ model.id }}.migrator.drop_and_create
+    {% for size in ["", "Two", "Three"] %}
+      {% for model in %w(Pub Note Cover Book) %}
+        {{ model.id }}{{ size.id }}.migrator.drop_and_create
+      {% end %}
+      store_others(Book{{ size.id }})
     {% end %}
     yield
-    {% for model in %w(Pub Note Cover Book) %}
-      {{ model.id }}.migrator.drop
+    {% for size in ["", "Two", "Three"] %}
+      {% for model in %w(Pub Note Cover Book) %}
+        {{ model.id }}{{ size.id }}.migrator.drop
+      {% end %}
     {% end %}
   ensure
     Grant::ConnectionRegistry.remove_connection(DATABASE, :primary) if IN_MEMORY
@@ -401,9 +556,18 @@ describe Grant::NestedAttributes::Ownership do
     Rules::Link.values.map { |link| Rules.after_save(link) }.should eq([Rules::Link::Caller, Rules::Link::Stored, Rules::Link::Stored, Rules::Link::Dropped])
   end
 
-  it "gives back only the link of a submission that waits, while there is no key" do
-    Rules::Link.values.select { |link| Rules.gives_back?(link, false) }.should eq([Rules::Link::Waiting])
-    Rules::Link.values.select { |link| Rules.gives_back?(link, true) }.should be_empty
+  it "gives back only the link of a submission that waits, while the key is the one it left" do
+    Rules::Link.values.select { |link| Rules.gives_back?(link, true) }.should eq([Rules::Link::Waiting])
+    Rules::Link.values.select { |link| Rules.gives_back?(link, false) }.should be_empty
+    # A key of up to three columns: the same only when all of them are.
+    (1..3).each do |size|
+      left = Array(Grant::Columns::Type).new(size) { |index| index.zero? ? nil : 1_i64 }
+      submitted = Grant::NestedAttributes::SubmittedLink.new(:waiting, left, left)
+      (1 << size).times do |changed|
+        key = left.map_with_index { |value, index| changed.bit(index) == 1 ? 2_i64.as(Grant::Columns::Type) : value }
+        submitted.gives_back?(key).should eq(changed.zero?)
+      end
+    end
   end
 
   it "answers for every link after a rollback" do
@@ -429,16 +593,24 @@ end
 
 describe Grant::NestedAttributes do
   describe "who a submitted record belongs to, in every order of the moves" do
-    { {"a parent", SubmissionOwnerWalk::PARENT_MOVES, 49_884_u32, 966_u32}, {"children", SubmissionOwnerWalk::CHILD_MOVES, 32_290_u32, 727_u32} }.each do |name, moves, cases, cases_on_a_server|
-      it "keeps the four decisions for #{name}", tags: "walk757" do
-        SubmissionOwnerWalk.with_tables do
-          started = Time.instant
-          walk = SubmissionOwnerWalk::Walk.new(moves, SubmissionOwnerWalk::LONGEST).run
-          STDERR.puts "#{name}: #{walk.cases} cases, #{(Time.instant - started).total_seconds.round(1)} s" if ENV["WALK_REPORT"]?
-          walk.failures.should be_empty
-          walk.cases.should eq(SubmissionOwnerWalk::IN_MEMORY ? cases : cases_on_a_server)
+    # The most moves in a path, and the cases: in memory and on a server.
+    {% for size, walks in {
+                            ""      => { {5, 3}, {49_884, 966}, {32_290, 727} },
+                            "Two"   => { {4, 3}, {6_843, 966}, {4_750, 727} },
+                            "Three" => { {3, 3}, {966, 966}, {727, 727} },
+                          } %}
+      { {"a parent", SubmissionOwnerWalk::PARENT_MOVES, {{ walks[1] }}}, {"children", SubmissionOwnerWalk::CHILD_MOVES, {{ walks[2] }}} }.each do |name, moves, cases|
+        it "keeps the decisions for #{name} with a foreign key of {{ size.empty? ? "one column".id : "#{size.id.downcase} columns".id }}", tags: "walk757" do
+          SubmissionOwnerWalk.with_tables do
+            started = Time.instant
+            longest = {{ walks[0] }}[SubmissionOwnerWalk::IN_MEMORY ? 0 : 1]
+            walk = SubmissionOwnerWalk::Walk(SubmissionOwnerWalk::Book{{ size.id }}, SubmissionOwnerWalk::Pub{{ size.id }}, SubmissionOwnerWalk::Note{{ size.id }}, SubmissionOwnerWalk::Cover{{ size.id }}).new(moves, longest).run
+            STDERR.puts "#{name}, key {{ size.id }}: #{walk.cases} cases, #{(Time.instant - started).total_seconds.round(1)} s" if ENV["WALK_REPORT"]?
+            walk.failures.should be_empty
+            walk.cases.should eq(cases[SubmissionOwnerWalk::IN_MEMORY ? 0 : 1])
+          end
         end
       end
-    end
+    {% end %}
   end
 end

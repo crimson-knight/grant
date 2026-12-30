@@ -63,6 +63,19 @@ class Grant::CompositeCollection(Owner, Target)
     all.each { |record| yield record }
   end
 
+  # The members that *keys* name, read from the loaded records or with one
+  # query scoped to the owner's whole key. A missing one raises nothing.
+  # `accepts_nested_attributes_for` uses it to check submitted ids.
+  # :nodoc:
+  # collar: none, generated setters call it. composite_nested_attributes_spec.cr covers an owner's own, a foreign and an empty list.
+  def records_for_ids(keys : Array(Grant::Columns::Type)) : Array(Target)
+    if records = @loaded_records
+      return Grant::NestedAttributes.named(records, keys)
+    end
+    @owner.assert_association_can_lazy_load!(@association_name, @strict_loading_option)
+    Grant::NestedAttributes.find_named(relation, keys)
+  end
+
   # Forgets the cached records so the next read queries again.
   def reset : self
     @loaded_records = nil

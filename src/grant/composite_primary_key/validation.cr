@@ -20,6 +20,7 @@ module Grant::CompositePrimaryKey::Validation
   end
 
   # Validates that all parts of composite key are present
+  # collar: none, the validation declared below calls it. composite_nested_attributes_spec.cr covers a nested record of a new owner.
   def validate_composite_key_presence : Bool
     return true unless self.class.composite_primary_key?
     return true unless new_record? # Only validate on create for non-auto keys
@@ -34,8 +35,9 @@ module Grant::CompositePrimaryKey::Validation
 
       is_auto = self.class.__auto_generated_key_column?(col)
 
-      # Only validate non-auto fields
-      if !is_auto && value.nil?
+      # Only validate non-auto fields. A nested record gets the key of its new
+      # owner after this check, and is checked again before it is written.
+      if !is_auto && value.nil? && !_grant_nested_owner_foreign_key_skipped?(col)
         valid = false
       end
     end

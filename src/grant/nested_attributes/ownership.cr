@@ -17,6 +17,8 @@ module Grant::NestedAttributes
   # * #760: a submission belongs to the record it was given to. `dup` and
   #   `clone` start with an empty list of submitted records; the original keeps
   #   its own. Saving, replacing or emptying one list leaves the other as it was.
+  # * #766: a link is the whole foreign key. All of its columns are given, kept
+  #   and given back together, and a record belongs to an owner when all match.
   #
   # :nodoc:
   module Ownership
@@ -24,7 +26,8 @@ module Grant::NestedAttributes
     enum Link : UInt8
       # The caller, or the row the record was read from.
       Caller
-      # A submission whose parent is not stored yet: the foreign key is empty.
+      # A submission whose parent is not stored yet: the foreign key is empty,
+      # or holds the key that was submitted with the parent.
       Waiting
       # A submission whose parent the record's own save stored.
       Stored
@@ -57,10 +60,11 @@ module Grant::NestedAttributes
     end
 
     # True while the link of before the submission is the one to give back
-    # (#757). A key that is there again came with a rollback, and it counts.
+    # (#757). *same_key* tells that every key column still holds what the
+    # submission left there. Another key came with a rollback, and it counts.
     # collar: none, internal decision over plain values. submission_owner_walk_spec.cr checks its every answer.
-    def self.gives_back?(link : Link, has_key : Bool) : Bool
-      link.waiting? && !has_key
+    def self.gives_back?(link : Link, same_key : Bool) : Bool
+      link.waiting? && same_key
     end
 
     # What a rollback leaves of a submission that waited before the save.
@@ -87,20 +91,29 @@ module Grant::NestedAttributes
     end
   end
 
-  # A `belongs_to` link that a submission changed, with the key of before it.
+  # A `belongs_to` link that a submission changed, with the values of the key
+  # columns before it and those that it left.
   #
   # :nodoc:
   class SubmittedLink
     getter link : Ownership::Link
-    getter key_before : Grant::Columns::Type
+    getter key_before : Array(Grant::Columns::Type)
+    getter key_left : Array(Grant::Columns::Type)
 
-    def initialize(@link : Ownership::Link, @key_before : Grant::Columns::Type = nil)
+    def initialize(@link : Ownership::Link, @key_before = [] of Grant::Columns::Type, @key_left = [] of Grant::Columns::Type)
+    end
+
+    # True while the link of before the submission is the one to give back to a
+    # record that holds *key* now.
+    # collar: none, the generated parent methods alone call this helper. submission_owner_spec.cr covers it.
+    def gives_back?(key : Array(Grant::Columns::Type)) : Bool
+      Ownership.gives_back?(link, key == key_left)
     end
 
     # The same key under another answer.
     # collar: none, the generated parent methods alone call this helper. submission_owner_spec.cr covers it.
     def with(link : Ownership::Link) : self
-      link == @link ? self : SubmittedLink.new(link, key_before)
+      link == @link ? self : SubmittedLink.new(link, key_before, key_left)
     end
   end
 

@@ -489,6 +489,11 @@ module Grant::AssociationOptions
         name = association_name.id.stringify
         owner_key_read = primary_key ? "self.read_attribute(#{primary_key.id.stringify})".id : "self.read_attribute(self.class.primary_name)".id
         record_key_read = primary_key ? "record.read_attribute(#{primary_key.id.stringify})".id : "record.read_attribute(record.class.primary_name)".id
+        # A `belongs_to` with a list of key columns compares them all. A key
+        # that lacks a part reads as nil.
+        composite = foreign_key.is_a?(ArrayLiteral)
+        key_read = composite ? "Grant::CompositeAssociation.key_values(self, #{foreign_key})".id : "read_attribute(#{foreign_key})".id
+        record_key_read = "Grant::CompositeAssociation.key_values(record, #{primary_key})".id if composite
       %}
 
       # The association's options, as methods so `accepts_nested_attributes_for`
@@ -605,11 +610,19 @@ module Grant::AssociationOptions
 
         private def _autosave_takes_key_{{ association_name.id }}?(record : {{ target_class.id }}) : Bool
           return false unless operation = @_autosave_operation
-          operation.take_key?(record.object_id, read_attribute({{ foreign_key }}).nil?, !{{ record_key_read }}.nil?)
+          operation.take_key?(record.object_id, {{ key_read }}.nil?, !{{ record_key_read }}.nil?)
         end
 
         private def _autosave_lacks_{{ association_name.id }}?(operation : Grant::Autosave::Operation) : Bool
-          Grant::Autosave::Rules.refuse?(operation.promised.includes?({object_id, {{ name }}}), read_attribute({{ foreign_key }}).nil?)
+          Grant::Autosave::Rules.refuse?(operation.promised.includes?({object_id, {{ name }}}), {{ key_read }}.nil?)
+        end
+
+        private def _autosave_give_key_{{ association_name.id }}(record : {{ target_class.id }}) : Nil
+          {% if composite %}
+            Grant::CompositeAssociation.give_key(self, {{ foreign_key }}, {{ record_key_read }})
+          {% else %}
+            self.set_attributes({ {{ foreign_key }} => {{ record_key_read }} })
+          {% end %}
         end
 
         private def _autosave_before_save_{{ association_name.id }} : Nil
@@ -619,8 +632,10 @@ module Grant::AssociationOptions
             autosaving = _autosave_on_{{ association_name.id }}?
             if autosaving && record.marked_for_destruction?
               # A key that was given after an earlier save destroyed the parent stays.
-              unless record.destroyed? && self.read_attribute({{ foreign_key }}).to_s != {{ record_key_read }}.to_s
-                clear_nullable_attribute({{ foreign_key }})
+              unless record.destroyed? && {{ key_read }}.to_s != {{ record_key_read }}.to_s
+                {% for column in (composite ? foreign_key : [foreign_key]) %}
+                  clear_nullable_attribute({{ column }})
+                {% end %}
               end
               record.destroy if record.persisted?
             else
@@ -630,14 +645,14 @@ module Grant::AssociationOptions
               record._autosave_save!(operation, self, {{ name }}, autosaving, policy.validate_write?(true, record.new_record?, record.changed?)) if saves_parent
               active = operation.saving.includes?(record.object_id)
               takes_part = saves_parent || active || operation.stored.includes?(record.object_id)
-              gives = Grant::Autosave::Rules.gives?(takes_part, read_attribute({{ foreign_key }}).nil?, Grant::Autosave::Rules.replaces?(autosaving, arrival))
+              gives = Grant::Autosave::Rules.gives?(takes_part, {{ key_read }}.nil?, Grant::Autosave::Rules.replaces?(autosaving, arrival))
               choice = Grant::Autosave::Rules.key(gives, active, !record.new_record? && !{{ record_key_read }}.nil?)
-              self.set_attributes({ {{ foreign_key }} => {{ record_key_read }} }) if choice.take?
+              _autosave_give_key_{{ association_name.id }}(record) if choice.take?
               # The save of the parent can still change the key it is known by.
               if active && !choice.keep?
                 operation.later << Proc(Nil).new do
-                  if operation.stored.includes?(record.object_id) && read_attribute({{ foreign_key }}) != {{ record_key_read }}
-                    self.set_attributes({ {{ foreign_key }} => {{ record_key_read }} })
+                  if operation.stored.includes?(record.object_id) && {{ key_read }} != {{ record_key_read }}
+                    _autosave_give_key_{{ association_name.id }}(record)
                     _autosave_save!(operation, self, {{ name }}, autosaving, false)
                   end
                   _autosave_refuse!(operation, {{ name }}) if _autosave_lacks_{{ association_name.id }}?(operation)

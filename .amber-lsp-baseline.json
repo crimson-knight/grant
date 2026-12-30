@@ -352,7 +352,7 @@
       "library/public-return-type": 1
     },
     "src/grant/association_collection.cr": {
-      "library/public-method-has-spec": 13,
+      "library/public-method-has-spec": 12,
       "library/public-return-type": 2,
       "library/unchecked-cast": 6
     },
