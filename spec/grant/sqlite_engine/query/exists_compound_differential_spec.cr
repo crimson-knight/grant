@@ -32,21 +32,21 @@ module ExistsCompound
   }
 
   # The end of the query, and how many rows it passes over; nil for LIMIT 0.
-  TAILS = {"" => 0, " LIMIT 1" => 0, " LIMIT 1 OFFSET 1" => 1, " LIMIT 0" => nil}
+  TAILS = {"" => 0_u8, " LIMIT 1" => 0_u8, " LIMIT 1 OFFSET 1" => 1_u8, " LIMIT 0" => nil}
 
   # How many rows the compound returns, joined from the left: UNION keeps one
   # of each value so far.
-  def self.row_count(list_of_values : Array(Array(Int32)), list_of_operators : Array(String)) : Int32
+  def self.row_count(list_of_values : Array(Array(Int32)), list_of_operators : Array(String)) : UInt8
     values = list_of_values[0]
     list_of_operators.each_with_index do |operator, index|
       values += list_of_values[index + 1]
       values = values.uniq if operator == "UNION"
     end
-    values.size
+    values.size.to_u8
   end
 
   # The values of s.a for which EXISTS(the query) is true.
-  def self.matching(selects : Array(String), operators : Array(String), skipped : Int32?) : Array(Int32)
+  def self.matching(selects : Array(String), operators : Array(String), skipped : UInt8?) : Array(Int32)
     return [] of Int32 unless skipped
     [1, 2].select { |a| row_count(selects.map { |select_text| SELECTS[select_text][a - 1] }, operators) > skipped }
   end

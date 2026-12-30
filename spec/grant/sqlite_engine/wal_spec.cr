@@ -45,7 +45,7 @@ end
 # Two copies of a database whose log C left with two frames (a CREATE
 # TABLE, committed by the second), their logs cut after *frames* frames:
 # one for C to open, one for Grant.
-private def copies_with_cut_log(frames : Int32) : {String, String}
+private def copies_with_cut_log(frames : UInt8) : {String, String}
   source = wal_database("cut_after_#{frames}")
   copies = {wal_database("cut_after_#{frames}_c"), wal_database("cut_after_#{frames}_grant")}
   shell = SQLiteEngineShell.new(source)
@@ -55,7 +55,7 @@ private def copies_with_cut_log(frames : Int32) : {String, String}
     File.copy("#{source}-wal", "#{copy}-wal")
     File.open("#{copy}-wal", "r+b") do |log|
       log.size.should eq(32 + 2 * (24 + 4096))
-      log.truncate(32 + frames * (24 + 4096))
+      log.truncate(32 + frames.to_u32 * (24 + 4096))
     end
   end
   shell.close
@@ -72,7 +72,7 @@ end
 
 # The names of the tables C and Grant each read from a log cut after
 # *frames* frames, with the wal-index header each builds from it.
-private def recovered_by_c_and_grant(frames : Int32) : { {Array(String), String}, {Array(String), String} }
+private def recovered_by_c_and_grant(frames : UInt8) : { {Array(String), String}, {Array(String), String} }
   c_path, grant_path = copies_with_cut_log(frames)
   shell = SQLiteEngineShell.new(c_path)
   c_tables = shell.run("SELECT name FROM sqlite_schema;")
@@ -423,7 +423,7 @@ describe "Grant::SQLiteEngine WAL mode" do
 
     context "at the boundary: a log cut just before its first commit frame" do
       it_with_the_reference_library "reads no table and starts the frame checksums from the log header's, as C does" do
-        by_c, by_grant = recovered_by_c_and_grant(frames: 1)
+        by_c, by_grant = recovered_by_c_and_grant(frames: 1_u8)
         by_grant.should eq(by_c)
         tables, header = by_grant
         tables.should be_empty
@@ -436,7 +436,7 @@ describe "Grant::SQLiteEngine WAL mode" do
 
     context "just past the boundary: a log that ends with its first commit frame" do
       it "reads the committed table and goes on from that frame's checksum, as C does" do
-        by_c, by_grant = recovered_by_c_and_grant(frames: 2)
+        by_c, by_grant = recovered_by_c_and_grant(frames: 2_u8)
         by_grant.should eq(by_c)
         by_grant.first.should eq(["t"])
       end

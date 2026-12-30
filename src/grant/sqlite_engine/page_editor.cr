@@ -282,7 +282,7 @@ module Grant::SQLiteEngine
       second = freeblock_at(first)
       return false unless second == 0 || u16(second.to_u32) == 0
       size = u16(first.to_u32 + 2)
-      second_size = 0
+      second_size = 0_u16
       top = u16(@header_offset + 5)
       raise CorruptDatabase.new("freeblock #{first} lies above the content area", @number) if top >= first
       if second != 0
@@ -570,7 +570,7 @@ module Grant::SQLiteEngine
         fragments = following.to_u32 - finish
         finish = following.to_u32 + u16(following.to_u32 + 2)
         raise CorruptDatabase.new("freeblock #{following} runs past the usable size", @number) if finish > @usable_size
-        following = u16(following.to_u32).to_u16
+        following = u16(following.to_u32)
       end
       if pointer > first_freeblock_pointer
         previous_end = pointer.to_u32 + u16(pointer.to_u32 + 2)
@@ -616,7 +616,7 @@ module Grant::SQLiteEngine
     # checks this, for every walk along the chain. The field holds 16 bits.
     # Widen before adding a size, since the end can reach 65,536.
     private def freeblock_at(offset : UInt16) : UInt16
-      block = u16(offset.to_u32).to_u16
+      block = u16(offset.to_u32)
       raise CorruptDatabase.new("freeblock #{block} is outside the page", @number) if block > @usable_size - 4
       block
     end
@@ -626,11 +626,20 @@ module Grant::SQLiteEngine
       (@header_offset + 1).to_u16
     end
 
-    private def u16(offset : Int32 | UInt32) : Int32
+    private def u16(offset : Int32) : Int32
       (@data[offset].to_i32 << 8) | @data[offset + 1]
     end
 
-    private def put_u16(offset : Int32 | UInt32, value : Int32 | UInt32) : Nil
+    private def u16(offset : UInt32) : UInt16
+      (@data[offset].to_u16 << 8) | @data[offset + 1]
+    end
+
+    private def put_u16(offset : Int32, value : Int32) : Nil
+      @data[offset] = (value >> 8).to_u8!
+      @data[offset + 1] = value.to_u8!
+    end
+
+    private def put_u16(offset : UInt32, value : UInt32) : Nil
       @data[offset] = (value >> 8).to_u8!
       @data[offset + 1] = value.to_u8!
     end
