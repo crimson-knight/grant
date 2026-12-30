@@ -61,6 +61,8 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
     same "uses defaults when the source is absent", ["CREATE TABLE d(x DEFAULT 4, y DEFAULT 5)"],
       "INSERT INTO d DEFAULT VALUES", "SELECT x, y, changes() FROM d"
     same "refuses an unknown target after a repeat", TABLE, "INSERT INTO b(x, x, z) VALUES (1, 2, 3)"
+    same "refuses an empty list", TABLE, "INSERT INTO b() VALUES (1)"
+    same "refuses a missing expression", TABLE, "INSERT INTO b(x, x) VALUES (1,)"
     same "refuses one extra value after a repeat", TABLE, "INSERT INTO b(x, x) VALUES (1, 2, 3)"
     same "counts every name against the values", TABLE, "INSERT INTO b(x, x) VALUES (1)"
     same "counts every name against a SELECT", TABLE, "INSERT INTO b(x, x) SELECT 1"
@@ -240,7 +242,9 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
     context "just past the boundary: one position twice" do
       it "does not keep both" do
         positions = [1, 1]
-        Journal405.leave_out_repeats(positions, nil, one).should eq([1, -2])
+        mapped = Journal405.leave_out_repeats(positions, nil, one)
+        mapped.should_not eq(positions)
+        mapped.should eq([1, -2])
         Journal405.leave_out_repeats(positions, nil, two).should eq([1, -3])
       end
     end
@@ -272,11 +276,13 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
 
   describe "#compile_insert_source" do
     it "leaves the ignored value of one row unread" do
+      next pending!(SQLiteEngineReferenceLibrary.pending_reason("leaves the ignored value of one row unread")) unless SQLiteEngineReferenceLibrary.linked?
       ReplaceDifferential.last_errors(TABLE + ["INSERT INTO b(x, y, x) VALUES (1, 2, #{OVERFLOW})"]).should eq({nil, nil})
     end
 
     context "at the boundary: no column named twice" do
       it "computes every value" do
+        next pending!(SQLiteEngineReferenceLibrary.pending_reason("computes every value")) unless SQLiteEngineReferenceLibrary.linked?
         errors = ReplaceDifferential.last_errors(TABLE + ["INSERT INTO b(x, y) VALUES (1, #{OVERFLOW})"])
         errors.should eq({"integer overflow", "integer overflow"})
       end
@@ -284,7 +290,9 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
 
     context "just past the boundary: a subquery's own VALUES at the ignored index" do
       it "computes the subquery, which fails" do
+        next pending!(SQLiteEngineReferenceLibrary.pending_reason("computes the subquery, which fails")) unless SQLiteEngineReferenceLibrary.linked?
         errors = ReplaceDifferential.last_errors(KEYED + ["INSERT INTO k(id, id) VALUES (1, (SELECT * FROM (VALUES (#{OVERFLOW}))))"])
+        errors[1].should_not be_nil
         errors.should eq({"integer overflow", "integer overflow"})
       end
     end
@@ -292,18 +300,22 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
 
   describe "#write_rows" do
     it "writes the first value through a view" do
+      next pending!(SQLiteEngineReferenceLibrary.pending_reason("writes the first value through a view")) unless SQLiteEngineReferenceLibrary.linked?
       ReplaceDifferential.last_errors(VIEW + ["INSERT INTO v(y, x, Y) VALUES (1, 2, 3)"]).should eq({nil, nil})
     end
 
     context "at the boundary: a view's columns once each" do
       it "writes each" do
+        next pending!(SQLiteEngineReferenceLibrary.pending_reason("writes each")) unless SQLiteEngineReferenceLibrary.linked?
         ReplaceDifferential.last_errors(VIEW + ["INSERT INTO v(y, x) VALUES (1, 2)"]).should eq({nil, nil})
       end
     end
 
     context "just past the boundary: more values than names" do
       it "is refused" do
+        next pending!(SQLiteEngineReferenceLibrary.pending_reason("is refused")) unless SQLiteEngineReferenceLibrary.linked?
         errors = ReplaceDifferential.last_errors(VIEW + ["INSERT INTO v(x, x) VALUES (1, 2, 3)"])
+        errors[1].should_not be_nil
         errors.should eq({"3 values for 2 columns", "3 values for 2 columns"})
       end
     end
