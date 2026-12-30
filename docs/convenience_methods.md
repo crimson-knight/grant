@@ -33,6 +33,9 @@ ordered_names = User.order(created_at: :desc).pluck(:name)
 users_in_age_range = User.where(age: 25..35).pluck(:name)
 ```
 
+A decimal column comes in the type and with the digits that the record has. See
+[Exact Decimals and Money](core-features/models-and-columns.md#exact-decimals-and-money).
+
 ### pick
 
 Extract column values from the first record only. This is equivalent to `limit(1).pluck(...).first?`.
@@ -364,8 +367,21 @@ Post.update_counters(post_id, {
   :shares => -1
 })
 
-# Also updates updated_at timestamp automatically
+# Refresh updated_at in the same statement
+Post.update_counters(post_id, {:views => 1}, touch: true)
+
+# With scale 2, a price of 10.10 becomes 10.30
+Item.update_counters(item_id, {:price => BigDecimal.new("0.20")})
 ```
+
+For a `BigDecimal` column with a declared `scale:` of 0–15 on SQLite, 0–1000 on PostgreSQL or 0–30 on MySQL, Grant rounds the exact sum once, half away from zero. Null counts as zero.
+SQLite keeps whole sums in the signed 64-bit range. For fractions, keep the stored value and the result within 15 significant digits.
+On SQLite the amount, rounded to the scale for validation, must fit Int64 if whole or have at most 15 significant digits if fractional. Grant raises `ArgumentError` before writing otherwise.
+
+Use a signed integer through Int64, a finite Float32 or Float64, or a BigDecimal. `update_counters` also takes decimal text. `increment_counter` and `decrement_counter` take Int32. SQLite adds in floating point when the scale is missing or outside 0–15, so 10.1 + 0.2 stores 10.299999999999999. Declare a scale of 2 for an exact 10.30.
+
+See [BigDecimal columns](core-features/models-and-columns.md#bigdecimal-columns)
+for the amounts such a column takes and what SQLite can hold.
 
 ## Migration from ActiveRecord
 

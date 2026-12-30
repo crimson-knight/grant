@@ -128,6 +128,16 @@ module Grant::Transaction
     end
   end
 
+  # Raised by `Handle#commit` and `Handle#rollback` while a
+  # `Grant::SchemaTenant.with` block uses the connection that the transaction gives
+  # back to the pool at its end. Nothing was sent, and the transaction is still
+  # open: end it after the block.
+  class TenantBlockOpenError < Grant::ErrorBase
+    def initialize(schema : String)
+      super("The transaction was not ended: the tenant block of #{schema.inspect} still uses its connection. End the transaction after the block, or begin it inside the block.")
+    end
+  end
+
   # Raised when a savepoint name is not a safe SQL identifier.
   class InvalidSavepointNameError < Grant::ErrorBase
   end
@@ -446,6 +456,17 @@ module Grant::Transaction
     nil
   end
 
+  # Returns the handle that a ROLLBACK on *adapter* would take back first: the
+  # last savepoint opened with `begin_transaction`, otherwise the innermost open
+  # transaction, or `nil` without one.
+  # :nodoc:
+  @[TypeOnce]
+  def self.innermost_handle_for?(adapter : Grant::Adapter::Base) : Handle?
+    state = current_state_for?(adapter)
+    return unless state
+    state.manual_savepoints.last? || state.handle
+  end
+
   # Returns the `Handle` of the innermost open transaction, or a null handle.
   @[TypeOnce]
   def self.current_handle : Handle
@@ -706,8 +727,9 @@ module Grant::Transaction
 
   @[TypeOnce]
   private def self.undo_savepoint(state : TransactionState, savepoint : SavepointMarker) : Nil
-    rollback_to_savepoint(state, savepoint.name, savepoint.marks)
-    publish_transaction_end(state, Grant::Events::TransactionOutcome::Rollback, savepoint.started_at, savepoint.name)
+    rollback_to_savepoint(state, savepoint.name, savepoint.marks) do
+      publish_transaction_end(state, Grant::Events::TransactionOutcome::Rollback, savepoint.started_at, savepoint.name)
+    end
   end
 
   # Empties *callbacks* before it runs them, so an error raised by one of them
@@ -761,14 +783,23 @@ module Grant::Transaction
   # When the server has ended the transaction, this savepoint is gone: nothing is
   # sent, so the first error stays the caller's, and the callbacks wait for the
   # end of the transaction, when the connection takes statements again.
-  @[TypeOnce]
-  private def self.rollback_to_savepoint(state : TransactionState, name : String, marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32)) : Nil
-    ended = !state.ended_by.nil?
-    execute_control(state.connection, state.adapter, "ROLLBACK TO SAVEPOINT #{name}") unless ended
-    restore_savepoint_records(state, marks[:records])
-    prune_after_all(state, marks[:after_all])
-    return if ended
-    fire_savepoint_rollback_callbacks(state, marks[:callbacks])
+  # `after_all` blocks need no pruning then: no commit follows that would run them.
+  #
+  # The block completes the caller's own part, see `send_rollback`.
+  private def self.rollback_to_savepoint(state : TransactionState, name : String, marks : NamedTuple(callbacks: Int32, records: Int32, after_all: Int32), & : ->) : Nil
+    if state.ended_by
+      restore_savepoint_records(state, marks[:records])
+      yield
+      return
+    end
+
+    send_rollback(state.connection, state.adapter, "ROLLBACK TO SAVEPOINT #{name}") do
+      Grant::SchemaTenant.set_path_after_rollback(state.adapter, state.raw_connection)
+      restore_savepoint_records(state, marks[:records])
+      prune_after_all(state, marks[:after_all])
+      fire_savepoint_rollback_callbacks(state, marks[:callbacks])
+      yield
+    end
   end
 
   @[TypeOnce]
@@ -925,7 +956,11 @@ module Grant::Transaction
   @[TypeOnce]
   private def self.abort_real(state : TransactionState, callbacks : Array(Proc(Nil))) : Nil
     state.raw_connection.grant_leave_transaction
-    execute_control(state.raw_connection, state.adapter, "ROLLBACK") unless state.begin_pending?
+    return if state.begin_pending?
+
+    send_rollback(state.raw_connection, state.adapter, "ROLLBACK") do
+      Grant::SchemaTenant.set_path_after_rollback(state.adapter, state.raw_connection, goes_back: state.owns_connection?)
+    end
   ensure
     callbacks.concat(finalize_rollback(state))
   end
@@ -980,12 +1015,31 @@ module Grant::Transaction
     callbacks
   end
 
+  # Writes *statement* to the transaction log and sends it. When a log backend
+  # raises, the statement is not sent, and the caller gets the error.
+  @[TypeOnce]
+  private def self.execute_control(conn : DB::Connection, adapter : Grant::Adapter::Base, statement : String) : Nil
+    Grant::Logs::Transaction.debug { statement }
+    send_control(conn, adapter, statement)
+  end
+
+  # Writes *statement*, a ROLLBACK, to the transaction log and sends it, also when
+  # a log backend raises: unsent, it would leave the transaction open on a
+  # connection that goes back to the pool, and the next commit there would store
+  # its rows. The block completes the rollback; then the caller gets the backend's
+  # error.
+  private def self.send_rollback(conn : DB::Connection, adapter : Grant::Adapter::Base, statement : String, & : ->) : Nil
+    Grant::Logs::Transaction.debug { statement }
+  ensure
+    send_control(conn, adapter, statement)
+    yield
+  end
+
   # crystal-mysql's prepared-statement protocol does not implement transaction
   # control commands. Route those statements over COM_QUERY for MySQL; the
   # other adapters accept them through the normal DB execution path.
   @[TypeOnce]
-  private def self.execute_control(conn : DB::Connection, adapter : Grant::Adapter::Base, statement : String) : Nil
-    Grant::Logs::Transaction.debug { statement }
+  private def self.send_control(conn : DB::Connection, adapter : Grant::Adapter::Base, statement : String) : Nil
     if adapter.mysql?
       conn.unprepared.exec(statement)
     else
@@ -1131,10 +1185,11 @@ module Grant::Transaction
     raise NotOpenError.new unless state && handle.open?
 
     if savepoint = handle.savepoint?
-      rollback_to_savepoint(state, savepoint.name, savepoint.marks)
-      handle.settle
-      state.manual_savepoints.delete(handle)
-      publish_transaction_end(state, Grant::Events::TransactionOutcome::Rollback, savepoint.started_at, savepoint.name)
+      rollback_to_savepoint(state, savepoint.name, savepoint.marks) do
+        handle.settle
+        state.manual_savepoints.delete(handle)
+        publish_transaction_end(state, Grant::Events::TransactionOutcome::Rollback, savepoint.started_at, savepoint.name)
+      end
       return
     end
 
@@ -1146,6 +1201,12 @@ module Grant::Transaction
   # callbacks that are due.
   @[TypeOnce]
   private def self.settle_manual(state : TransactionState, outcome : Grant::Events::TransactionOutcome) : Nil
+    # The end gives the connection back, and the tenant's block goes on with it.
+    step = Grant::SchemaTenant.path_step_on(state.raw_connection, state.adapter, Grant::SchemaTenant::PathMoment::BeforeAnEnd, goes_back: state.owns_connection?)
+    if step.refuse? && (schema = Grant::SchemaTenant.schema_on?(state.raw_connection))
+      raise TenantBlockOpenError.new(schema)
+    end
+
     callbacks = [] of Proc(Nil)
     begin
       begin
@@ -1162,7 +1223,24 @@ module Grant::Transaction
   private def self.release_manual(state : TransactionState) : Nil
     state.manual_savepoints.each(&.settle)
     state.manual_savepoints.clear
-    state.connection.release if state.owns_connection?
+    return unless state.owns_connection?
+
+    Grant::SchemaTenant.reset_path_at_return(state.adapter, state.raw_connection)
+    state.raw_connection.release
+  end
+
+  # Whether a handle of this fiber still has a transaction open on *connection*,
+  # which the caller is about to give back to the pool. The transaction owns the
+  # connection from then on, as one that began outside every block does.
+  # :nodoc:
+  @[TypeOnce]
+  def self.keep_connection?(connection : DB::Connection) : Bool
+    return false if connection.closed?
+
+    state = stack_for_current_fiber?.try(&.find { |open| open.manual? && open.open? && open.raw_connection.same?(connection) })
+    return false unless state
+    state.owns_connection = true
+    true
   end
 
   # Runs *block* inside a named savepoint of the open transaction on *adapter*.

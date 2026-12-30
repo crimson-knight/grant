@@ -507,13 +507,19 @@ module Grant::Query::Batches(Model)
       terms = [] of String
       index.times do |earlier|
         terms << "#{structured_field_sql(plan.fields[earlier])} = ?"
-        values << last[earlier]
+        values << stored_cursor_value(plan.fields[earlier], last[earlier])
       end
       terms << "#{structured_field_sql(plan.fields[index])} #{plan.ascending[index] ? ">" : "<"} ?"
-      values << last[index]
+      values << stored_cursor_value(plan.fields[index], last[index])
       alternatives << "(#{terms.join(" AND ")})"
     end
     {"(#{alternatives.join(" OR ")})", values}
+  end
+
+  # *value* as the column *field* stores it: SQLite keeps 19.99 of a decimal
+  # column as 1999 and would compare a bound "19.99" with that.
+  private def stored_cursor_value(field : String, value : Grant::Columns::Type) : Grant::Columns::Type
+    Model.coerce_exact_decimal_value(field.lchop("#{Model.table_name}."), value)
   end
 
   # The relation handed to `in_batches`: the receiver's conditions narrowed to
@@ -528,12 +534,12 @@ module Grant::Query::Batches(Model)
     identity_columns = key_columns
     values = [] of Grant::Columns::Type
     if identity_columns.size == 1
-      identities.each { |identity| values << identity.first }
+      identities.each { |identity| values << stored_cursor_value(identity_columns.first, identity.first) }
       placeholders = Array.new(values.size, "?").join(", ")
       relation.and!("#{structured_field_sql(identity_columns.first)} IN (#{placeholders})", values)
     else
       match = "(#{identity_columns.map { |column| "#{structured_field_sql(column)} = ?" }.join(" AND ")})"
-      identities.each { |identity| identity.each { |value| values << value } }
+      identities.each { |identity| identity.each_with_index { |value, index| values << stored_cursor_value(identity_columns[index], value) } }
       relation.and!("(#{Array.new(identities.size, match).join(" OR ")})", values)
     end
     relation

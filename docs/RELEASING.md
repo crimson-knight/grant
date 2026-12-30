@@ -4,11 +4,11 @@
 
 1. Bump `version:` in `shard.yml`. `src/grant/version.cr` reads it through
    `shards version`.
-2. In `CHANGELOG.md`, rename `## Unreleased` to `## X.Y.Z` (a date may
-   follow, as in `## X.Y.Z - 2026-10-02`) and start a new empty
-   `## Unreleased` above it. The version section must keep its
-   `Minimum Crystal: A.B.C` line, matching the `>=` bound of `crystal:` in
-   `shard.yml`.
+2. Run `ruby scripts/changelog.rb release YYYY-MM-DD`. It moves the entry
+   files of [docs/unreleased](unreleased/README.md) into a section
+   `## X.Y.Z (YYYY-MM-DD)` of `CHANGELOG.md`, in the order of their issue
+   numbers, with the `Minimum Crystal: A.B.C` line from `shard.yml`. Read the
+   section, and put the entries that matter most to an app first.
 3. Re-verify the feature statuses in `docs/parity/parity.json` against the
    PostgreSQL specs.
 4. Run `ruby scripts/version_references.rb write` after `shards-alpha install
@@ -56,16 +56,28 @@ fails if any of these fails:
 
 - the tag is `v` + the `shard.yml` version;
 - `CHANGELOG.md` has a section for that version with a
-  `Minimum Crystal:` line equal to the `shard.yml` floor;
+  `Minimum Crystal:` line equal to the `shard.yml` floor, and no entry file
+  waits in `docs/unreleased/`;
+- every dependency in `shard.yml`, the drivers included, names one version
+  that is published: its repository has the tag `vX.Y.Z`, on the commit that
+  `shard.yml` pins. An app that asks for this Grant and for a driver by its
+  version installs (`scripts/dependency_tags.rb`);
 - the tag's exact commit passes the full `spec.yml` matrix, including both
   MySQL and PostgreSQL versions, both SQLite implementations, the four link
   checks, Windows, the floor version and the coverage check.
 
-Run the first two checks locally before tagging:
+Run the first three checks locally before tagging:
 
 ```sh
-scripts/crystal-floor.sh release-check vX.Y.Z
+SHARDS=shards-alpha scripts/crystal-floor.sh release-check vX.Y.Z
 ```
+
+`SHARDS` names the program that installs the test app; it is `shards` when
+unset. When a dependency has no tag yet, publish its release first: Grant's own
+specs install it by commit and stay green without the tag. Git gives up a
+repository that stays silent over HTTP for 60 seconds
+(`GIT_HTTP_LOW_SPEED_TIME` sets another time), and `shards` asks three times;
+the check then stops and names the dependency.
 
 If the release workflow fails, fix `main`, delete the tag
 (`git push origin :refs/tags/vX.Y.Z`), and tag again.
@@ -111,9 +123,37 @@ issue with the failed jobs and run link, even if main has moved on, unless
 a newer main commit already passed the full matrix. Only a passing full
 run on the current main commit closes the issue.
 
-Which pull requests may merge while that issue is open is decided in
-[#655](https://github.com/crimson-knight/grant/issues/655), not by this
-workflow.
+### Merging while main is red
+
+Check **Main branch repair** on the current PR head. With no open
+`main-red` incident the status passes. During an incident only a repair
+that closes exactly that issue in this repository can pass. For incident
+#42, put `Closes #42` in the repair description. Wait for exactly one
+successful **Required test matrix** on that head. A mention, a manual
+link, a skipped check or an earlier head supplies no repair proof.
+Use a distinct head for the repair, since commit statuses are shared by
+PRs at the same SHA. Resolve duplicate incidents before merging.
+
+The main report workflow reads current GitHub records after it updates
+the incident, after a human changes the incident, when a PR changes and
+when its spec run starts or ends. It updates changed statuses without
+rerunning tests. Both jobs use code checked out from main. An unreadable
+incident or matrix blocks the affected heads. If the open PR list is
+incomplete, the refresh exits with `Cannot read open main pull requests`
+before publishing any status. Treat earlier statuses as stale. Check the
+workflow log for the first line of the GitHub error, restore access and
+rerun the refresh before merging. If the base of a PR changes, push a new head before
+merging so the selector tests against the new base.
+
+For rollout, wait for the first completed report after deployment.
+Confirm every open PR into main has the status on its current SHA.
+The existing merge command holds a head with a pending or failed
+status. For the first incident, record the held head, the eligible
+repair and the same held head after main goes green. A PR opened
+during that incident also receives the current status. Leave the
+ruleset in place for the maintainer to evaluate with that evidence.
+
+### Release proof
 
 A newer push can replace a waiting main run. Check the release commit itself:
 `Required test matrix` verifies every selected job and the individual link
@@ -125,9 +165,8 @@ When code starts using a newer Crystal API, minimum-crystal fails. Then:
 1. Find the first Crystal release that has the API (check its release notes,
    or `src/` of the crystal-lang/crystal tag).
 2. Raise the `>=` bound of `crystal:` in `shard.yml` to that version.
-3. Add a line under `## Unreleased` in `CHANGELOG.md`:
-   `Minimum Crystal: A.B.C` (replace an existing one), plus a "Behavior
-   changes" bullet that names the API and tells users on older Crystal to
-   upgrade or stay on the previous Grant release.
+3. Add an entry file in [docs/unreleased](unreleased/README.md) that names the
+   API and tells users on older Crystal to upgrade or stay on the previous
+   Grant release. The release writes the `Minimum Crystal: A.B.C` line.
 4. Update the version in `README.md` (Requirements), `CLAUDE.md`, and
    `docs/getting-started/installation.md`.

@@ -106,7 +106,8 @@ has written; after that its write fails with a busy or locked error.
 
 A block that holds a transaction, a savepoint, a connection or an advisory lock can stand inside another
 such block, also with a loop or a yielding method in between. Leave the inner one with `next`. This goes for
-`transaction`, `with_lock`, `savepoint`, `with_connection`, `with_advisory_lock` and `SchemaTenant.with`:
+`transaction`, `with_lock`, `savepoint`, `with_connection`, `with_advisory_lock`, `SchemaTenant.with` and
+`disable_referential_integrity`:
 
 ```crystal
 User.transaction do
@@ -121,9 +122,8 @@ end
 
 This is a fault in Crystal 1.22.3: after `break` or `return` the inner block can stay open. Later saves on
 that fiber are then lost, or the connection or the advisory lock stays taken.
-
-Leave a `disable_referential_integrity` block with `next` as well, nested or not. After `return` or `break`
-the checks stay off: on SQLite and PostgreSQL until the open transaction ends, on MySQL for that connection.
+An inner `disable_referential_integrity` block can then skip its switch back; one around it on the same
+connection switches the checks on at its own end.
 
 ### Rescuing a Failed Statement
 
@@ -306,6 +306,9 @@ none is open.
 `lock!`, `reload_with_lock` and `with_lock` reload the row, which would throw away
 unsaved changes, so they raise `Grant::UnsavedChangesLockError` for a changed
 record. Pass `force: true` to discard the changes on purpose.
+
+Attributes submitted for a `belongs_to` parent (`publisher_attributes=`) are no change of
+the record itself: they are discarded without an error, as with `reload`.
 
 ### Block-Based Locking
 

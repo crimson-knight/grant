@@ -16,7 +16,7 @@ require "../../../src/adapter/pg"
 # the first group (0 for the ones, -1 for the first four decimals), and groups
 # of zeros at the end are left out.
 private def numeric_text(weight : Int16, scale : Int16, groups : Array(Int16), sign : Int16 = 0_i16) : String
-  Grant::PG::Numeric.new(groups.size.to_i16, weight, sign, scale, groups).to_s
+  Grant::PG::Numeric.new(groups.size.to_u16, weight, sign, scale, groups).to_s
 end
 
 describe "The text of a PostgreSQL NUMERIC" do

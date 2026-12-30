@@ -1,5 +1,6 @@
 require "./table_definition"
 require "./alter_table"
+require "./sqlite_rebuild_run"
 
 module Grant::Schema
   alias TableName = ::String | Symbol
@@ -110,8 +111,8 @@ module Grant::Schema
                      if_not_exists : Bool = false, temporary : Bool = false,
                      force : Bool | Symbol = false, comment : ::String? = nil,
                      options : ::String? = nil, &) : Nil
-      create_table_statements(name, id, primary_key, if_not_exists, temporary, force, comment, options) { |table| yield table }
-        .each { |sql| execute sql }
+      statements = create_table_statements(name, id, primary_key, if_not_exists, temporary, force, comment, options) { |table| yield table }
+      execute_together(statements)
     end
 
     # Returns the SQL that drops each of *names*, one statement per table.
@@ -120,8 +121,9 @@ module Grant::Schema
       names.map { |name| drop_table_sql(dialect, name.to_s, if_exists, cascade) }.to_a
     end
 
+    # Drops each named table.
     def drop_table(*names : TableName, if_exists : Bool = false, cascade : Bool = false) : Nil
-      drop_table_statements(*names, if_exists: if_exists, cascade: cascade).each { |sql| execute sql }
+      execute_together drop_table_statements(*names, if_exists: if_exists, cascade: cascade)
     end
 
     # Returns the SQL that adds `created_at` and `updated_at` to *table*.
@@ -138,9 +140,10 @@ module Grant::Schema
       render_steps(table.to_s, steps, true)
     end
 
+    # Adds both timestamp columns.
     def add_timestamps(table : TableName, null : Bool = false, precision : Int32? = 6,
                        default : DefaultLiteral | Unset = UNSET, default_sql : ::String? = nil) : Nil
-      execute_batch add_timestamps_statements(table, null, precision, default, default_sql)
+      execute_together add_timestamps_statements(table, null, precision, default, default_sql)
     end
 
     # Returns the SQL that drops `created_at` and `updated_at` from *table*.
@@ -150,8 +153,9 @@ module Grant::Schema
       alter_each(dialect, table.to_s, drops)
     end
 
+    # Removes both timestamp columns.
     def remove_timestamps(table : TableName) : Nil
-      remove_timestamps_statements(table).each { |sql| execute sql }
+      execute_together remove_timestamps_statements(table)
     end
 
     # Returns the SQL that sets the default of *column* to *to*, or to the SQL
@@ -169,10 +173,11 @@ module Grant::Schema
       change_column_default_sql(table.to_s, column.to_s, to, default_sql)
     end
 
+    # Changes the default for the named column.
     def change_column_default(table : TableName, column : ::String | Symbol,
                               to : DefaultLiteral | Unset = UNSET, default_sql : ::String? = nil,
                               from : DefaultLiteral | Unset = UNSET) : Nil
-      execute_batch change_column_default_statements(table, column, to, default_sql, from)
+      execute_together change_column_default_statements(table, column, to, default_sql, from)
     end
 
     # The `ALTER COLUMN ... SET/DROP DEFAULT` statement of PostgreSQL and MySQL.
@@ -281,22 +286,28 @@ module Grant::Schema
     end
 
     # Runs *statements* in order on one connection, then drops the cached
-    # catalog. A failed SQLite table rebuild is rolled back and its
-    # `PRAGMA foreign_keys` restored.
+    # catalog. A failed SQLite table rebuild is rolled back. After a rebuild,
+    # failed or not, `PRAGMA foreign_keys` is what it was before.
+    #
+    # When another SQLite list with a `BEGIN` fails, its transaction is rolled
+    # back too, and `PRAGMA foreign_keys` is on afterward.
+    # collar: none, a list of statements has no bounds; sqlite_rebuild_triggers_spec.cr covers rebuilds and other lists, with and without a failure
     def execute_batch(statements : Array(::String)) : Nil
       return if statements.empty?
       if @in_transaction && statements.any? { |sql| sql.matches?(/\A\s*CREATE\s+(UNIQUE\s+)?INDEX\s+CONCURRENTLY\b/i) || sql.matches?(/\A\s*DROP\s+INDEX\s+CONCURRENTLY\b/i) }
         raise InvalidDefinition.new("CONCURRENTLY cannot run inside a transaction; use transaction(disable_ddl_transaction: true)")
       end
+      rebuild = dialect.sqlite? && SqliteRebuildRun.rebuild?(statements)
       if @in_transaction && statements.includes?("BEGIN")
         unless @rebuilds_in_transaction
           raise InvalidDefinition.new("A SQLite table rebuild cannot run inside a transaction: it must switch foreign key enforcement off first")
         end
-        # The surrounding transaction was opened with foreign keys already off
-        # (see `#transaction`), so the rebuild's own pragmas and transaction
-        # are left out and it commits or rolls back with the rest.
-        statements = statements.reject { |sql| sql == "BEGIN" || sql == "COMMIT" || sql.starts_with?("PRAGMA foreign_keys") }
+        # The surrounding transaction was opened with foreign keys already
+        # off (see `#transaction`), so the statements commit or roll back
+        # with the rest.
+        statements = statements.reject { |sql| sql == "BEGIN" || sql == "COMMIT" || sql.starts_with?("PRAGMA foreign_keys") } unless rebuild
       end
+      return run_rebuild(statements) if rebuild
       begin
         @adapter.open(statements.first) do |db|
           statements.each { |sql| db.exec sql }
@@ -318,6 +329,54 @@ module Grant::Schema
       ensure
         @adapter.reset_schema_caches!
       end
+    end
+
+    # On SQLite several statements that are no table rebuild run in one
+    # savepoint: when one fails, all are undone.
+    # collar: none, a list of statements has no bounds; sqlite_index_text_spec.cr covers a failure in it
+    def execute_together(statements : Array(::String)) : Nil
+      return execute_batch(statements) unless dialect.sqlite? && SqliteStoredSql.needs_savepoint?(statements)
+      execute_in_savepoint(statements)
+    end
+
+    # collar: none, #execute_together reaches it; sqlite_index_text_spec.cr covers a failure there
+    private def execute_in_savepoint(statements : Array(::String)) : Nil
+      @adapter.with_connection do |_|
+        execute_translated "SAVEPOINT grant_schema_batch"
+        begin
+          statements.each { |sql| execute_translated sql }
+          execute_translated "RELEASE grant_schema_batch"
+        rescue error
+          begin
+            execute_translated "ROLLBACK TO grant_schema_batch"
+            execute_translated "RELEASE grant_schema_batch"
+          rescue undo_error : Grant::ErrorBase
+            # SQLite has rolled the transaction back itself.
+            Log.debug(exception: undo_error) { "The savepoint of a schema change was gone" }
+          end
+          raise error
+        end
+      end
+    ensure
+      @adapter.reset_schema_caches!
+    end
+
+    # Raises a `Grant::ErrorBase`: the error class of the SQLite driver, which
+    # a block of several statements would see, is no `DB::Error`.
+    # collar: none, #execute_in_savepoint reaches it; sqlite_schema_batch_spec.cr covers a failure there
+    private def execute_translated(sql : ::String) : Nil
+      @adapter.open(sql, &.exec(sql))
+    end
+
+    # Runs the list of a table rebuild, in the open transaction or in one of its own.
+    # collar: none, #execute_batch reaches it; sqlite_rebuild_triggers_spec.cr covers it there
+    private def run_rebuild(statements : Array(::String)) : Nil
+      @adapter.with_connection do |_|
+        run = SqliteRebuildRun.new(@adapter, statements)
+        @adapter.open(statements.first) { |_| @in_transaction ? run.join_transaction : run.own_transaction }
+      end
+    ensure
+      @adapter.reset_schema_caches!
     end
 
     # Runs the block with its statements in one transaction, for databases
@@ -386,6 +445,21 @@ module Grant::Schema
       {sql, indexes}
     end
 
+    # collar: none, a list of texts has no bounds; sqlite_rebuild_triggers_spec.cr covers tables with and without triggers
+    def catalog_sqlite_triggers(table : ::String) : Array(::String)
+      # Without a schema a statement means the main database here. The name
+      # after ON may be written in another letter case than the table's.
+      schema = SqliteTriggerText.quote(Naming.schema_of(table) || "main")
+      sql = "SELECT sql FROM #{schema}.sqlite_master WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE ORDER BY rowid"
+      triggers = [] of ::String
+      @adapter.open do |db|
+        db.query_each(sql, table.rpartition('.').last) do |rows|
+          triggers << rows.read(::String)
+        end
+      end
+      triggers
+    end
+
     def lookup_column(table : ::String, column : ::String) : ColumnInfo?
       return unless @adapter.schema.table_exists?(table)
       @adapter.schema.columns(table).find { |info| info.name == column }
@@ -419,6 +493,8 @@ module Grant::Schema
     # The `CREATE TABLE` text and index texts `sqlite_master` would hold, for
     # statements that rebuild a SQLite table: `{"posts" => {create_sql, indexes}}`.
     getter sqlite_tables = {} of ::String => {::String, Array(::String)}
+    # The `CREATE TRIGGER` texts of those tables, for the same statements.
+    getter sqlite_triggers = {} of ::String => Array(::String)
     # Catalog answers for guards and default names; nil keys mean unknown.
     getter known_indexes = {} of ::String => Array(IndexInfo)
     getter known_foreign_keys = {} of ::String => Array(ForeignKeyInfo)
@@ -430,6 +506,11 @@ module Grant::Schema
 
     def catalog_sqlite_table(table : ::String) : {::String, Array(::String)}
       @sqlite_tables[table]? || super
+    end
+
+    # collar: none, a list of texts has no bounds; sqlite_rebuild_triggers_spec.cr covers tables with and without triggers
+    def catalog_sqlite_triggers(table : ::String) : Array(::String)
+      @sqlite_triggers[table]? || super
     end
 
     def lookup_indexes(table : ::String) : Array(IndexInfo)?

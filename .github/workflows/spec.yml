@@ -43,6 +43,8 @@ jobs:
           ruby scripts/ci_matrix_test.rb
           ruby scripts/ci_required_jobs_test.rb
           ruby scripts/main_red_test.rb
+          ruby scripts/main_repair_test.rb
+          ruby scripts/main_repair_states_test.rb
       - name: Select suites from the pull request's merge base
         id: select
         env:
@@ -235,6 +237,7 @@ jobs:
             spec/grant/sqlite_engine/query/schema_stamp_spec.cr `
             spec/grant/sqlite_engine/structure_spec.cr `
             spec/grant/sqlite_engine/pending_lock_differential_spec.cr `
+            spec/grant/sqlite_engine/hot_journal_lock_spec.cr `
             spec/grant/sqlite_engine/write_spec.cr `
             spec/grant/sqlite_engine/wal_spec.cr `
             spec/grant/sqlite_engine/commit_steps_spec.cr `
@@ -244,6 +247,8 @@ jobs:
             spec/grant/sqlite_engine/refused_write_locks_differential_spec.cr `
             spec/grant/sqlite_engine/late_file_savepoint_differential_spec.cr `
             spec/grant/sqlite_engine/lock_wait_processes_spec.cr `
+            spec/grant/sqlite_engine/query/select_across_rollback_spec.cr `
+            spec/grant/sqlite_engine/query/held_cursor_spec.cr `
             spec/grant/sqlite_engine/shared_log_processes_spec.cr
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

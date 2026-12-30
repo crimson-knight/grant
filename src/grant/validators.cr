@@ -1063,6 +1063,10 @@ module Grant::Validators
   # record.valid?(context: [:create, :publish])
   # ```
   def valid?(skip_normalization : Bool = false, context : (Symbol | Array(Symbol))? = nil) : Bool
+    previous = @_autosave_operation
+    operation = previous && previous.take_over_check?(object_id) ? previous : Grant::Autosave::Operation.new
+    operation.checked << object_id
+    @_autosave_operation = operation
     # A value that could not be converted to its column's type was recorded
     # as a `ConversionError`. It fails validation, unless a numericality
     # validator on that attribute takes it over and reports `:not_a_number`
@@ -1093,6 +1097,8 @@ module Grant::Validators
     end
 
     errors.empty?
+  ensure
+    @_autosave_operation = previous
   end
 
   # Runs `before_validation`, the validators of *active_contexts* and

@@ -1,4 +1,6 @@
 require "./constraint_definition"
+require "./sqlite_column_use"
+require "./sqlite_trigger_text"
 
 module Grant::Schema
   # Rewrites a SQLite table, for the changes `ALTER TABLE` cannot make: adding
@@ -10,11 +12,23 @@ module Grant::Schema
   # as text, so everything Grant does not model (collations, generated
   # columns, conflict clauses) survives. Then the statements create the new
   # table, copy the rows, drop the old table, rename the new one and recreate
-  # the indexes.
+  # the indexes and the triggers, each from the text SQLite keeps for it.
   #
-  # Cost: the rewrite copies every row under a write lock, and dropping
-  # indexes that mention a removed column means they are not recreated.
-  # Triggers and views on the table are not recreated.
+  # Constraints and indexes that do not name a removed column stay.
+  # `SqliteColumnUse` has the rules for those that do, and the log has a line
+  # about each that goes with the column.
+  #
+  # Cost: the rewrite copies every row under a write lock.
+  #
+  # The table's triggers come back in their old order, so they fire in the
+  # same order, and none of them fires for the copy or the drop. Triggers and
+  # views elsewhere that use the table stay as they are: the RENAME runs with
+  # `legacy_alter_table` on, because at that moment the table they name is gone.
+  #
+  # `AdapterStatements` also recreates the temporary triggers of its
+  # connection, and checks that every trigger and view still works before it
+  # commits. One that does not, for example because it names a removed column,
+  # raises `InvalidDefinition` with its name, and nothing is changed.
   #
   # ```
   # rebuild = Grant::Schema::TableRebuild.new("posts", create_sql, index_sqls)
@@ -22,11 +36,16 @@ module Grant::Schema
   # rebuild.statements # => ["PRAGMA foreign_keys = OFF", "BEGIN", ...]
   # ```
   class TableRebuild
+    # What comes before the name of the table in the name of the new one, until the RENAME.
+    SCRATCH_PREFIX = "__grant_rebuild_"
+
     # One comma-separated item of the `CREATE TABLE` body.
     class Item
       getter kind : Symbol
       property name : ::String?
       property text : ::String
+      @before = ""
+      @after = ""
 
       # The item name, or an empty string for unnamed items. Column items always carry a name.
       def name_or_empty : ::String
@@ -35,20 +54,69 @@ module Grant::Schema
 
       def initialize(@kind : Symbol, @name : ::String?, @text : ::String)
       end
+
+      # Reads *text*, one column or constraint of a `CREATE TABLE`. The
+      # comments *before* and *after* it go where it goes.
+      # :nodoc:
+      # collar: none, SQL text has no bounds; table_rebuild_spec.cr covers its forms
+      def self.read(text : ::String, before : ::String = "", after : ::String = "") : Item
+        words = Grant::SQLiteEngine::CreateStatement.tokenize(text)
+        kind_of_item = :column
+        name = words.first?.try { |word| SqliteStoredSql.unquote(word.text) }
+        if words.first?.try { |word| SqliteStoredSql.table_constraint?(word) }
+          name = nil
+          while words.first?.try(&.keyword?("CONSTRAINT"))
+            name = words[1]?.try { |word| SqliteStoredSql.unquote(word.text) }
+            words = words.skip(2)
+          end
+          kind_of_item = KINDS.find { |word, _| words.first?.try(&.keyword?(word)) }.try(&.last) || :constraint
+        end
+        item_read = new(kind_of_item, name, text.strip)
+        item_read.surround(before, after)
+        item_read
+      end
+
+      # The first word of each table constraint, without its name.
+      KINDS = { {"PRIMARY", :primary_key}, {"FOREIGN", :foreign_key}, {"CHECK", :check}, {"UNIQUE", :unique} }
+
+      protected def surround(@before : ::String, @after : ::String) : Nil
+      end
+
+      # The item as an error or a log line names it.
+      # :nodoc:
+      # collar: none, one text for each kind of item; table_rebuild_spec.cr covers them
+      def owner : ::String
+        return "the column '#{@name}'" if @kind == :column
+        "the constraint #{@name.try { |name| "'#{name}'" } || @text}"
+      end
+
+      # The item for the table named *table* while it has another name, with its
+      # comments. Each comment ends its line, as a `--` comment has to.
+      # :nodoc:
+      # collar: none, SQL text has no bounds; table_rebuild_spec.cr covers its forms
+      def sql(table : ::String) : ::String
+        ::String.build do |io|
+          io << @before << "\n  " unless @before.empty?
+          io << SqliteStoredSql.without_qualifiers(@text, table, owner)
+          io << "\n  " << @after << "\n  " unless @after.empty?
+        end
+      end
     end
 
     getter table : ::String
     getter items : Array(Item)
     getter removed_columns = [] of ::String
     @suffix : ::String
-    @original_columns : Array(::String)
+    # The columns before the change, by `SQL::Name.key`.
+    @original_columns : Set(::String)
+    # What goes with a removed column: the column, and the constraint or index.
+    @gone_with_a_column = [] of {::String, ::String}
 
-    def initialize(@table : ::String, create_sql : ::String, @index_sqls : Array(::String) = [] of ::String)
-      open = create_sql.index('(') || raise InvalidDefinition.new("Cannot read the definition of '#{@table}'")
-      close = Scanner.matching_paren(create_sql, open) || raise InvalidDefinition.new("Cannot read the definition of '#{@table}'")
-      @suffix = create_sql[(close + 1)..].strip
-      @items = Scanner.split_items(create_sql[(open + 1)...close]).map { |text| classify(text) }
-      @original_columns = column_items.map(&.name_or_empty.downcase)
+    def initialize(@table : ::String, create_sql : ::String, @index_sqls : Array(::String) = [] of ::String,
+                   @trigger_sqls : Array(::String) = [] of ::String)
+      list_of_items, @suffix = SqliteStoredSql.table_items(create_sql) || raise InvalidDefinition.new("Cannot read the definition of '#{@table}'")
+      @items = list_of_items.map { |table_item| Item.read(table_item.text, table_item.before, table_item.after) }
+      @original_columns = column_names.map { |name| Grant::SQLiteEngine::SQL::Name.key(name) }.to_set
     end
 
     # Names of the column items, in order.
@@ -57,37 +125,44 @@ module Grant::Schema
     end
 
     def add_column(text : ::String) : Nil
-      item = classify(text)
-      raise InvalidDefinition.new("Column '#{item.name}' already exists in '#{@table}'") if find_column(item.name_or_empty)
+      column = Item.read(text)
+      raise InvalidDefinition.new("Column '#{column.name}' already exists in '#{@table}'") if find_column(column.name_or_empty)
       # Columns go before the table-level constraints.
       position = @items.index { |existing| existing.kind != :column } || @items.size
-      @items.insert(position, item)
+      @items.insert(position, column)
     end
 
+    # Takes out the column *name*, with each table constraint and index that
+    # names it (`SqliteColumnUse`). Raises when the primary key names it, and
+    # changes nothing then.
+    # collar: none, SQL text has no bounds; table_rebuild_spec.cr covers its forms
     def remove_column(name : ::String) : Nil
-      item = find_column(name) || raise InvalidDefinition.new("Column '#{name}' does not exist in '#{@table}'")
-      @items.delete(item)
-      @removed_columns << name
-      @items.reject! do |other|
-        next false if other.kind == :column
-        next false unless Scanner.mentions?(other.text, name)
-        if other.kind == :primary_key
-          raise InvalidDefinition.new("Cannot remove '#{name}': it is part of the primary key of '#{@table}'")
-        end
-        true
+      column = find_column(name) || raise InvalidDefinition.new("Column '#{name}' does not exist in '#{@table}'")
+      constraints = @items.select do |constraint|
+        next false if constraint.kind == :column
+        outcome = SqliteColumnUse.of_item(constraint.text, bare_table, name, constraint.owner)
+        raise InvalidDefinition.new("Cannot remove '#{name}': it is part of the primary key of '#{@table}'") if outcome.stops?
+        outcome.goes?
       end
+      indexes = @index_sqls.select { |sql| SqliteColumnUse.of_index(sql, name).goes? }
+      owners = constraints.map(&.owner) + indexes.map { |sql| SqliteStoredSql.index_owner(sql) }
+      # Every text is read by now, so nothing after this line raises.
+      @items -= constraints << column
+      @index_sqls -= indexes
+      @removed_columns << name
+      owners.each { |owner| @gone_with_a_column << {name, owner} }
     end
 
     # Replaces the definition of column *name*; *block* gets the old text and
     # returns the new one.
     def change_column(name : ::String, & : ::String -> ::String) : Nil
-      item = find_column(name) || raise InvalidDefinition.new("Column '#{name}' does not exist in '#{@table}'")
-      item.text = yield item.text
-      item.name = name
+      column = find_column(name) || raise InvalidDefinition.new("Column '#{name}' does not exist in '#{@table}'")
+      column.text = yield column.text
+      column.name = name
     end
 
     def add_constraint(text : ::String) : Nil
-      @items << classify(text)
+      @items << Item.read(text)
     end
 
     # Removes foreign keys matching *name*, or matching *columns*, including
@@ -96,13 +171,13 @@ module Grant::Schema
       removed = 0
       @items.reject! do |item|
         next false unless item.kind == :foreign_key
-        next false unless (name && item.name.try(&.downcase) == name.downcase) || (columns && Scanner.fk_columns(item.text) == columns.map(&.downcase))
+        next false unless named?(item, name) || lists?(item, columns)
         removed += 1
         true
       end
       if removed == 0 && (wanted = columns) && wanted.size == 1 && name.nil?
         column_items.each do |item|
-          next unless item.name_or_empty.downcase == wanted.first.downcase
+          next unless named?(item, wanted.first)
           stripped = Scanner.strip_references(item.text)
           if stripped != item.text
             item.text = stripped
@@ -117,9 +192,8 @@ module Grant::Schema
       removed = 0
       @items.reject! do |item|
         next false unless item.kind == :check
-        by_name = name && item.name.try(&.downcase) == name.downcase
         by_expression = expression && Scanner.normalize(Scanner.check_expression(item.text)) == Scanner.normalize(expression)
-        next false unless by_name || by_expression
+        next false unless named?(item, name) || by_expression
         removed += 1
         true
       end
@@ -130,9 +204,7 @@ module Grant::Schema
       removed = 0
       @items.reject! do |item|
         next false unless item.kind == :unique
-        by_name = name && item.name.try(&.downcase) == name.downcase
-        by_columns = columns && Scanner.fk_columns(item.text) == columns.map(&.downcase)
-        next false unless by_name || by_columns
+        next false unless named?(item, name) || lists?(item, columns)
         removed += 1
         true
       end
@@ -140,16 +212,21 @@ module Grant::Schema
     end
 
     # The statements that rebuild the table, to run on one connection.
-    # The first and last are `PRAGMA foreign_keys` and must always run.
+    # The first and last are `PRAGMA foreign_keys` and must always run. The last
+    # is always `ON`, as a list cannot know the value before it; when
+    # `AdapterStatements` runs the list, it puts back the value it found.
+    # Raises when another column's own definition names a removed column.
+    # collar: none, it writes SQL text, without bounds; sqlite_rebuild_triggers_spec.cr runs it on both engines
     def statements : Array(::String)
+      check_other_columns
       dialect = Dialect::Sqlite
       schema = Naming.schema_of(@table)
-      bare = @table.rpartition('.').last
+      bare = bare_table
       # The scratch table lives beside the original, in the same attached database.
-      scratch = Naming.in_schema_of(@table, "__grant_rebuild_#{bare}")
-      kept = column_names.map(&.downcase) & @original_columns
-      quoted = kept.map { |column| dialect.quote(column_case(column)) }.join(", ")
-      body = @items.map(&.text).join(",\n  ")
+      scratch = Naming.in_schema_of(@table, "#{SCRATCH_PREFIX}#{bare}")
+      kept = column_names.select { |name| @original_columns.includes?(Grant::SQLiteEngine::SQL::Name.key(name)) }
+      quoted = kept.map { |column| dialect.quote(column) }.join(", ")
+      body = @items.map(&.sql(bare)).join(",\n  ")
       create = "CREATE TABLE #{dialect.quote(scratch)} (\n  #{body}\n)"
       create += " #{@suffix}" unless @suffix.empty?
       result = [
@@ -158,15 +235,49 @@ module Grant::Schema
         create,
         "INSERT INTO #{dialect.quote(scratch)} (#{quoted}) SELECT #{quoted} FROM #{dialect.quote(@table)}",
         "DROP TABLE #{dialect.quote(@table)}",
+        "PRAGMA legacy_alter_table = ON",
         "ALTER TABLE #{dialect.quote(scratch)} RENAME TO #{dialect.quote(bare)}",
+        "PRAGMA legacy_alter_table = OFF",
       ]
       @index_sqls.each do |sql|
-        next if @removed_columns.any? { |column| Scanner.mentions?(sql, column) }
         result << (schema ? qualify_index(sql, schema) : sql)
+      end
+      @trigger_sqls.each do |sql|
+        result << (schema ? SqliteTriggerText.create_in(sql, schema) : sql)
       end
       result << "COMMIT"
       result << "PRAGMA foreign_keys = ON"
+      @gone_with_a_column.each do |column, owner|
+        Log.warn { "Removing the column '#{column}' of '#{@table}' also removes #{owner}, which uses it" }
+      end
       result
+    end
+
+    # collar: none, .statements reaches it; table_rebuild_spec.cr covers it there
+    private def check_other_columns : Nil
+      gone = @removed_columns.reject { |name| find_column(name) }
+      column_items.each do |column|
+        gone.each do |name|
+          next unless SqliteColumnUse.of_item(column.text, bare_table, name, column.owner).stops?
+          raise InvalidDefinition.new("Cannot remove '#{name}': the definition of the column '#{column.name}' of '#{@table}' uses it")
+        end
+      end
+    end
+
+    private def bare_table : ::String
+      @table.rpartition('.').last
+    end
+
+    private def named?(item_with_name : Item, name : ::String?) : Bool
+      own = item_with_name.name
+      return false if own.nil? || name.nil?
+      Grant::SQLiteEngine::SQL::Name.same?(own, name)
+    end
+
+    # True when the first list of *constraint*, a UNIQUE or FOREIGN KEY, is *columns*.
+    # collar: none, a yes or no without bounds; table_rebuild_spec.cr covers both
+    private def lists?(constraint : Item, columns : Array(::String)?) : Bool
+      columns ? Scanner.fk_columns(constraint.text) == columns.map { |name| Grant::SQLiteEngine::SQL::Name.key(name) } : false
     end
 
     # `CREATE INDEX "name"` => `CREATE INDEX "schema"."name"`, so the index
@@ -177,31 +288,12 @@ module Grant::Schema
       end
     end
 
-    private def column_case(lowered : ::String) : ::String
-      column_names.find { |name| name.downcase == lowered } || lowered
-    end
-
     private def column_items : Array(Item)
       @items.select { |item| item.kind == :column }
     end
 
     private def find_column(name : ::String) : Item?
-      column_items.find { |item| item.name_or_empty.downcase == name.downcase }
-    end
-
-    private def classify(text : ::String) : Item
-      stripped = text.strip
-      if match = stripped.match(/\A(?:CONSTRAINT\s+("(?:[^"]|"")+"|`[^`]+`|\[[^\]]+\]|\w+)\s+)?(PRIMARY\s+KEY|FOREIGN\s+KEY|CHECK|UNIQUE)\b/i)
-        kind = case match[2].upcase.gsub(/\s+/, " ")
-               when "PRIMARY KEY" then :primary_key
-               when "FOREIGN KEY" then :foreign_key
-               when "CHECK"       then :check
-               else                    :unique
-               end
-        Item.new(kind, match[1]?.try { |name| Scanner.unquote(name) }, stripped)
-      else
-        Item.new(:column, Scanner.unquote(stripped[/\A("(?:[^"]|"")+"|`[^`]+`|\[[^\]]+\]|'[^']+'|[^\s]+)/]), stripped)
-      end
+      column_items.find { |column| named?(column, name) }
     end
 
     # Text scanning helpers that respect quotes and nested parentheses.
@@ -267,35 +359,26 @@ module Grant::Schema
         items
       end
 
-      # True when *text* uses *name* as an identifier: no word character
-      # comes right before it or right after it. The pattern consumes those
-      # neighbors instead of looking around them, so every regex engine
-      # compiles it.
-      def self.mentions?(text : ::String, name : ::String) : Bool
-        escaped = Regex.escape(name)
-        text.matches?(/(?:^|[^\w])["`\[]?#{escaped}["`\]]?(?:$|[^\w])/i)
-      end
-
-      # Lowercase column names inside the first parenthesis pair of a
-      # `FOREIGN KEY (...)` or `UNIQUE (...)` item.
+      # The columns in the first list of a `FOREIGN KEY (...)` or
+      # `UNIQUE (...)` item, with A to Z in lowercase.
+      # collar: none, SQL text has no bounds; table_rebuild_scanner_spec.cr covers its forms
       def self.fk_columns(text : ::String) : Array(::String)
-        open = text.index('(') || return [] of ::String
-        close = matching_paren(text, open) || return [] of ::String
-        text[(open + 1)...close].split(',').map { |part| unquote(part.strip).downcase }
+        SqliteStoredSql.key_columns(text)
       end
 
+      # The expression of a `CHECK (...)` item.
+      # collar: none, SQL text has no bounds; table_rebuild_scanner_spec.cr covers its forms
       def self.check_expression(text : ::String) : ::String
-        open = text.index('(') || return text
-        close = matching_paren(text, open) || return text
-        text[(open + 1)...close]
+        SqliteStoredSql.first_parentheses(text) || text
       end
 
+      # *expression* in the form in which two equal conditions are the same
+      # text: without comments and parentheses around it, with one space
+      # between words, and with A to Z in lowercase outside texts.
+      # collar: none, SQL text has no bounds; table_rebuild_scanner_spec.cr covers its forms
       def self.normalize(expression : ::String) : ::String
-        trimmed = expression.strip
-        while trimmed.starts_with?('(') && matching_paren(trimmed, 0) == trimmed.size - 1
-          trimmed = trimmed[1...-1].strip
-        end
-        trimmed.gsub(/\s+/, " ").downcase
+        words = SqliteStoredSql.unwrap(Grant::SQLiteEngine::CreateStatement.tokenize(expression))
+        words.join(' ') { |word| word.text.starts_with?('\'') ? word.text : Grant::SQLiteEngine::SQL::Name.key(word.text) }
       end
 
       def self.strip_references(text : ::String) : ::String

@@ -21,6 +21,12 @@ class Grant::Adapter::Pg < Grant::Adapter::Base
     super || (connection.is_a?(Grant::PG::Connection) && connection.transaction_aborted?)
   end
 
+  # Whether a transaction is open on *connection*, also one begun with SQL text,
+  # by the state the server sent with its latest answer. Sends nothing.
+  def transaction_open?(connection : DB::Connection) : Bool
+    connection.is_a?(Grant::PG::Connection) && connection.transaction_open?
+  end
+
   # Normalize PostgreSQL-specific values after the driver has decoded them.
   # Numeric and geometric values use strings to preserve their exact text;
   # arrays use the driver's text representation when their element types are
@@ -567,12 +573,12 @@ class Grant::Adapter::Pg < Grant::Adapter::Base
 end
 
 class Grant::PG::ResultSet
-  # Reads a NUMERIC as an exact number and every other column as `read` does.
+  # Reads a NUMERIC as its exact text and every other column as `read` does.
   # :nodoc:
-  # collar: none, OrderKey.read alone calls it; order_key_spec.cr (reading the key of a row) and sharded_page_parity_spec.cr cover it on PostgreSQL.
+  # collar: none, DecimalReading.driver_value alone calls it; order_key_spec.cr (reading the key of a row) and decimal_pluck_spec.cr cover it on PostgreSQL.
   def read_with_exact_decimal
     value = read
-    value.is_a?(Grant::PG::Numeric) ? Grant::Query::OrderKey.decimal(value.to_s) : value
+    value.is_a?(Grant::PG::Numeric) ? Grant::Query::DecimalReading::ServerDecimal.new(value.to_s) : value
   end
 end
 
