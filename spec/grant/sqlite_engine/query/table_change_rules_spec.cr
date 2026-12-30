@@ -1,7 +1,6 @@
 require "spec"
 require "../../../../src/grant/sqlite_engine"
 require "../../../support/sqlite_engine/column_rename_walk"
-require "../../../support/sqlite_engine/reference_library"
 
 private module TableChangeRules
   alias Edit = Grant::SQLiteEngine::Query::SchemaEdit
@@ -26,6 +25,7 @@ private module TableChangeRules
   # One move on a fresh database, observed before, after and after rollback.
   # A failure in the fixture itself is never an expected refusal of the move.
   def self.trace(run : Run, setup : Array(String), move : String, reads : Array(String)) : Array(String)
+    run.call("PRAGMA legacy_alter_table=OFF").should eq([] of String)
     setup.each do |sql|
       result = run.call(sql)
       raise "#{sql}: #{result.message}" if result.is_a?(Failure)
@@ -50,16 +50,17 @@ private module TableChangeRules
     given[before + 1_u32]
   end
 
-  # In 3.51 renameTableTest restores DQS before preparing a view. In 3.55
+  # Before 3.55 renameTableTest restores DQS before preparing a view. In 3.55
   # it restores DQS afterward. Compare each release to its literal answer,
   # including the rows that distinguish a column from the fallback text.
   def self.view_drop(run : Run, setup : Array(String), expression : String) : Nil
-    version = run.call("SELECT sqlite_version()")
-    strict = case version
-             when [%(["3.51.0"])] then false
-             when [%(["3.55.0"])] then true
-             else                      raise "unknown view drop rules for #{version}"
+    older = run.call("SELECT sqlite_version() < '3.55'")
+    strict = case older
+             when ["[1]"] then false
+             when ["[0]"] then true
+             else              raise "unknown view drop rules for #{older}"
              end
+    run.call("PRAGMA legacy_alter_table=OFF").should eq([] of String)
     setup.each { |sql| run.call(sql).should eq([] of String) }
     run.call("INSERT INTO t VALUES(1, 'a', 'sms'), (2, 'b', 'email')").should eq([] of String)
     schema = "SELECT sql FROM sqlite_schema ORDER BY rowid"
@@ -118,11 +119,6 @@ describe "ALTER TABLE name resolution" do
       end
       count.should eq(80_u8)
     end
-  end
-
-  unless SQLiteEngineReferenceLibrary.linked?
-    pending SQLiteEngineReferenceLibrary.pending_reason("table change walk")
-    next
   end
 
   # collar: none, a source resolves to a table, a subquery or a CTE

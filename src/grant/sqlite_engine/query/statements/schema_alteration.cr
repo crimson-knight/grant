@@ -180,28 +180,34 @@ module Grant::SQLiteEngine::Query
       catalog.rewrite_schema_rows do |record|
         type, name, table_name, root, sql = record[0]?, record[1]?, record[2]?, record[3]?, record[4]?
         next unless type.is_a?(String) && name.is_a?(String) && table_name.is_a?(String)
-        next unless catalog.same?(database) || type == "trigger" || type == "view"
         own = SQL::Name.same?(table_name, old_name)
-        next if type == "index" && !own
+        next unless rename_candidate?(catalog, type, own)
         new_sql = sql
         if sql.is_a?(String) && !name.starts_with?("sqlite_")
           edit = SchemaEdit.new(@session, catalog, source, new_name)
           new_sql = edit.rewrite(sql)
           own = edit.owns_trigger? if type == "trigger"
         end
-        new_object = name
-        new_table = table_name
-        if own
-          new_table = target
-          if type == "table"
-            new_object = target
-          elsif type == "index" && name.starts_with?("sqlite_autoindex_#{old_name}_")
-            new_object = "sqlite_autoindex_#{target}_#{name.rpartition('_').last}"
-          end
-        end
-        next if new_sql == sql && new_object == name && new_table == table_name
-        [type, new_object, new_table, root, new_sql] of Value
+        next if !own && new_sql == sql
+        object, owner = renamed_catalog_names(type, name, table_name, own, target)
+        [type, object, owner, root, new_sql] of Value
       end
+    end
+
+    # Only views and triggers can name a table in another catalog.
+    private def rename_candidate?(catalog : Database, type : String, own : Bool) : Bool
+      return type.in?("trigger", "view") unless catalog.same?(database)
+      type != "index" || own
+    end
+
+    # Only the table and its automatic indexes take a new object name.
+    private def renamed_catalog_names(type : String, name : String, table_name : String, own : Bool, target : String) : {String, String}
+      return {name, table_name} unless own
+      return {target, target} if type == "table"
+      if type == "index" && name.starts_with?("sqlite_autoindex_#{table_name}_")
+        return {"sqlite_autoindex_#{target}_#{name.rpartition('_').last}", target}
+      end
+      {name, target}
     end
 
     # --- RENAME COLUMN ------------------------------------------------------
@@ -430,11 +436,10 @@ module Grant::SQLiteEngine::Query
             raise SQLError.new("error in index #{entry.object_name} after drop column: no such column: #{missing}")
           end
         elsif entry.object_type == "view"
-          # renameTableTest in 3.51 restores DQS before sqlite3SelectPrep.
-          # In 3.55 the change lasts through the preparation of the view.
+          # SQLite 3.55 keeps double-quoted strings off through view preparation.
           previous = @session.checking_drop_view?
           begin
-            @session.checking_drop_view = Session::SQLITE_VERSION != "3.51.0"
+            @session.checking_drop_view = true
             check_view(entry, "after drop column")
           ensure
             @session.checking_drop_view = previous

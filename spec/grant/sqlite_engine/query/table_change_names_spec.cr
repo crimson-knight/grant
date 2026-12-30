@@ -1,5 +1,4 @@
 require "spec"
-require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/write_oracle"
 
 # Compares each step, then has C reopen the file and check its indexes and rows.
@@ -7,7 +6,7 @@ private def check_table_change(setup : Array(String), change : String, stored : 
   directory = File.tempname("table-change")
   pair = SQLiteWriteOracle::Pair.new(directory)
   begin
-    (setup + [change]).each do |sql|
+    (["PRAGMA legacy_alter_table=OFF"] + setup + [change]).each do |sql|
       pair.c_step(sql).outcome.error.should be_nil
       pair.engine_step(sql).outcome.error.should be_nil
     end
@@ -26,11 +25,6 @@ private def check_table_change(setup : Array(String), change : String, stored : 
 end
 
 describe "ALTER TABLE beside another use of the name" do
-  unless SQLiteEngineReferenceLibrary.linked?
-    pending SQLiteEngineReferenceLibrary.pending_reason("table change names")
-    next
-  end
-
   first = "CREATE TABLE t1(a, b)"
   second = "CREATE TABLE t2(b)"
   renamed = %(CREATE TABLE "t3"(a, b))
