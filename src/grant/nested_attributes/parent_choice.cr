@@ -24,11 +24,13 @@ module Grant::NestedAttributes
     # Releases leave callbacks pending. Rollbacks discard their promotions.
     # The parent row and the owner's foreign key may use different databases.
     def self.saved(choice : self?, parent : T?, row : Grant::Transaction::TransactionState?, owner : Grant::Transaction::TransactionState?, &restore_link : -> Nil) : Nil
-      if choice && parent && parent.same?(choice.staged)
-        promote = Proc(Nil).new { choice.commit(parent) }
-        if row
-          row.pending_callbacks << {on_commit: promote, on_rollback: restore_link}
-          return if row.same?(owner)
+      if choice && (choice.staged.nil? || parent.same?(choice.staged))
+        staged = !choice.staged.nil?
+        transaction = staged ? row : owner
+        promote = Proc(Nil).new { choice.commit(parent, staged) }
+        if transaction
+          transaction.pending_callbacks << {on_commit: promote, on_rollback: restore_link}
+          return if transaction.same?(owner)
         else
           promote.call
         end
@@ -37,8 +39,11 @@ module Grant::NestedAttributes
     end
 
     # Promotes this write in commit order, even under a later staged form.
-    protected def commit(parent : T) : Nil
-      @target = parent.destroyed? ? nil : parent
+    protected def commit(parent : T?, staged : Bool) : Nil
+      # Saving again after [] can restore the old link. If both links refer
+      # to the same row, keep the fields of the last actual parent write.
+      return if !staged && @target.try(&.primary_key_value) == parent.try(&.primary_key_value)
+      @target = parent.try(&.destroyed?) ? nil : parent
     end
   end
 end

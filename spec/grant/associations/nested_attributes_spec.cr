@@ -1331,6 +1331,29 @@ describe "nested attributes" do
 
   describe "replacing a parent before its transaction ends" do
     {% for model in [NatMagazine, NatAutoMagazine] %}
+      it "commits only the outer parent after a second save rolls back on {{ model }}", tags: "panel700" do
+        original = NatPublisher.create!(name: "Original")
+        owner = {{ model }}.create!(title: "Weekly", nat_publisher_id: original.id)
+        owner.nat_publisher_attributes = {name: "First"}
+        first = owner.nat_publisher.should_not be_nil
+        {{ model }}.transaction do
+          owner.save.should be_true
+          {{ model }}.transaction(requires_new: true) do
+            owner.nat_publisher_attributes = {name: "Second"}
+            owner.save.should be_true
+            NatPublisher.find!({{ model }}.find!(owner.id).nat_publisher_id).name.should eq("Second")
+            raise Grant::Transaction::Rollback.new
+          end
+          owner.nat_publisher.should_not(be_nil).name.should eq("Second")
+          {{ model }}.find!(owner.id).nat_publisher_id.should eq(first.id)
+        end
+        owner.nat_publisher_attributes = [] of Hash(String, String)
+        owner.nat_publisher.should be(first)
+        owner.save.should be_true
+        {{ model }}.find!(owner.id).nat_publisher_id.should eq(first.id)
+        nat_publishers.should eq([{original.id, "Original"}, {first.id, "First"}])
+      end
+
       {:new, :update, :partial}.each do |form|
         {:outer, :twice, :released, :savepoint, :commit, :caller}.each do |ending|
           it "cancels the second form on {{ model }} after #{form} #{ending}", tags: "panel700" do

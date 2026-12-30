@@ -616,7 +616,10 @@ module NestedParentWalk
       Book.transaction do
         if ending.savepoint?
           Book.transaction(requires_new: true) { attempt.call }
-          @expected.roll_back if ending.rollback_then_commit?
+          if ending.rollback_then_commit?
+            @expected.roll_back
+            verify(RULE_INNER, linked_name, "Original")
+          end
           compare(ending.release_then_rollback? ? RULE_RELEASE : RULE_INNER)
         else
           attempt.call
@@ -629,6 +632,7 @@ module NestedParentWalk
     private def finish(ending : Ending) : Nil
       if ending.rollback? || ending.release_then_rollback?
         @expected.roll_back
+        verify(RULE_ROLLBACK, linked_name, "Original")
         compare(RULE_ROLLBACK)
         parent = @book.publisher
         if @book.publisher_id != parent.try(&.id)
@@ -648,6 +652,8 @@ module NestedParentWalk
       compare(@expected.assigned? ? RULE_CALLER : rule)
       @book.save.should be_true
       verify(RULE_EMPTY, linked_name, @expected.held)
+      linked = @connection.query_all("SELECT publisher_id FROM walk_books", as: Int64?).first
+      verify(RULE_EMPTY, linked.inspect, @book.publisher.try(&.id).inspect)
     end
 
     private def move(action : Action, name : String) : Nil
