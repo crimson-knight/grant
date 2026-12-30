@@ -25,8 +25,8 @@ private module TextParentFixture
 
   # The old C scan could miss an integer child unless another index seek
   # converted the TEXT key first. Grant applies parent affinity in either order.
-  def self.check(setup : Array(String), change : String, parents : Rows, children : Rows,
-                 refused : Bool = false, orphan_in_351 : Bool = false, sibling_rows : Rows? = EMPTY) : Nil
+  def self.children_after(setup : Array(String), change : String, parents : Rows,
+                          refused : Bool = false, orphan_in_351 : Bool = false, sibling_rows : Rows? = EMPTY) : Rows
     ReplaceDifferential.with_pair do |pair|
       (["PRAGMA foreign_keys = ON"] + setup).each do |sql|
         pair.c_step(sql).outcome.error.should be_nil
@@ -42,7 +42,6 @@ private module TextParentFixture
       reference.outcome.error.should eq(refused && !orphan ? REFUSAL : nil)
 
       rows(pair.engine_step("SELECT * FROM p ORDER BY rowid")).should eq(parents)
-      rows(pair.engine_step("SELECT * FROM c ORDER BY rowid")).should eq(children)
       rows(pair.engine_step("PRAGMA foreign_key_check")).should be_empty
       rows(pair.c_step("PRAGMA foreign_key_check")).should eq(orphan ? ORPHAN : EMPTY)
       if orphan
@@ -58,6 +57,7 @@ private module TextParentFixture
         rows(pair.c_step("SELECT * FROM d")).should eq(expected)
         rows(pair.engine_step("SELECT * FROM d")).should eq(expected)
       end
+      rows(pair.engine_step("SELECT * FROM c ORDER BY rowid"))
     end
   end
 end
@@ -77,31 +77,31 @@ describe "an integer child of a TEXT parent (#387)" do
     update = "UPDATE p SET a = 'next'"
 
     it "SET NULL clears integer 4 when the WITHOUT ROWID sibling is empty" do
-      TextParentFixture.check([parent, child, sibling] + inserts, delete, empty, cleared)
+      TextParentFixture.children_after([parent, child, sibling] + inserts, delete, empty).should eq(cleared)
     end
     cascade = "CREATE TABLE c(x REFERENCES p(a) ON DELETE CASCADE)"
     it "CASCADE removes integer 4 when the WITHOUT ROWID sibling is empty" do
-      TextParentFixture.check([parent, cascade, sibling] + inserts, delete, empty, empty)
+      TextParentFixture.children_after([parent, cascade, sibling] + inserts, delete, empty).should eq(empty)
     end
     it "SET NULL clears the child with the sibling declared first" do
-      TextParentFixture.check([parent, sibling, child] + inserts, delete, empty, cleared)
+      TextParentFixture.children_after([parent, sibling, child] + inserts, delete, empty).should eq(cleared)
     end
     it "SET NULL clears the child between two WITHOUT ROWID siblings" do
       setup = [parent, sibling, child, "CREATE TABLE e(z INT PRIMARY KEY REFERENCES p(a)) WITHOUT ROWID"]
-      TextParentFixture.check(setup + inserts, delete, empty, cleared)
+      TextParentFixture.children_after(setup + inserts, delete, empty).should eq(cleared)
     end
     it "an occupied sibling refuses DELETE and restores the child" do
-      TextParentFixture.check([parent, child, sibling] + inserts + ["INSERT INTO d VALUES (4)"],
-        delete, original, four, refused: true, sibling_rows: four)
+      TextParentFixture.children_after([parent, child, sibling] + inserts + ["INSERT INTO d VALUES (4)"],
+        delete, original, refused: true, sibling_rows: four).should eq(four)
     end
     it "SET NULL reaches the child with a secondary index on the sibling" do
-      TextParentFixture.check([parent, child, "CREATE TABLE d(y INT REFERENCES p(a))", "CREATE INDEX dy ON d(y)"] + inserts,
-        delete, empty, cleared)
+      TextParentFixture.children_after([parent, child, "CREATE TABLE d(y INT REFERENCES p(a))", "CREATE INDEX dy ON d(y)"] + inserts,
+        delete, empty).should eq(cleared)
     end
     {"TEXT", "INT"}.each do |type|
       it "SET NULL clears a #{type} child" do
-        TextParentFixture.check([parent, "CREATE TABLE c(x #{type} REFERENCES p(a) ON DELETE SET NULL)", sibling] + inserts,
-          delete, empty, cleared)
+        TextParentFixture.children_after([parent, "CREATE TABLE c(x #{type} REFERENCES p(a) ON DELETE SET NULL)", sibling] + inserts,
+          delete, empty).should eq(cleared)
       end
     end
 
@@ -109,40 +109,40 @@ describe "an integer child of a TEXT parent (#387)" do
       {"RESTRICT", "NO ACTION"}.each do |action|
         rule = "CREATE TABLE c(x REFERENCES p(a) ON #{event} #{action})"
         it "#{action} refuses #{event} and preserves both rows" do
-          TextParentFixture.check([parent, rule, sibling] + inserts, change, original, four, refused: true)
+          TextParentFixture.children_after([parent, rule, sibling] + inserts, change, original, refused: true).should eq(four)
         end
         it "#{action} protects the child from #{event} with the sibling first in Grant" do
-          TextParentFixture.check([parent, sibling, rule] + inserts,
-            change, original, four, refused: true, orphan_in_351: action == "NO ACTION")
+          TextParentFixture.children_after([parent, sibling, rule] + inserts,
+            change, original, refused: true, orphan_in_351: action == "NO ACTION").should eq(four)
         end
       end
       defaults = [parent, "CREATE TABLE c(x DEFAULT 9 REFERENCES p(a) ON #{event} SET DEFAULT)", sibling] + inserts
       change_one = "#{change} WHERE a = '4'"
       other = [["9", 2_i64] of Grant::SQLiteEngine::Value]
       it "#{event} sets default 9 when its parent exists" do
-        TextParentFixture.check(defaults + ["INSERT INTO p VALUES (9, 2)"],
-          change_one, (event == "DELETE" ? empty : updated) + other, [[9_i64] of Grant::SQLiteEngine::Value])
+        TextParentFixture.children_after(defaults + ["INSERT INTO p VALUES (9, 2)"],
+          change_one, (event == "DELETE" ? empty : updated) + other).should eq([[9_i64] of Grant::SQLiteEngine::Value])
       end
       it "#{event} refuses a missing default parent and restores 4" do
-        TextParentFixture.check(defaults, change_one, original, four, refused: true)
+        TextParentFixture.children_after(defaults, change_one, original, refused: true).should eq(four)
       end
     end
 
     updating = [parent, "CREATE TABLE c(x REFERENCES p(a) ON UPDATE CASCADE)", sibling] + inserts
     it "UPDATE CASCADE copies the new text key" do
-      TextParentFixture.check(updating, update, updated, [["next"] of Grant::SQLiteEngine::Value])
+      TextParentFixture.children_after(updating, update, updated).should eq([["next"] of Grant::SQLiteEngine::Value])
     end
     it "UPDATE CASCADE copies text 5 with the sibling first" do
       setup = [parent, sibling, "CREATE TABLE c(x REFERENCES p(a) ON UPDATE CASCADE)"] + inserts
-      TextParentFixture.check(setup, "UPDATE p SET a = 5", [["5", 1_i64] of Grant::SQLiteEngine::Value], [["5"] of Grant::SQLiteEngine::Value])
+      TextParentFixture.children_after(setup, "UPDATE p SET a = 5", [["5", 1_i64] of Grant::SQLiteEngine::Value]).should eq([["5"] of Grant::SQLiteEngine::Value])
     end
     it "UPDATE SET NULL clears the integer child" do
-      TextParentFixture.check([parent, "CREATE TABLE c(x REFERENCES p(a) ON UPDATE SET NULL)", sibling] + inserts,
-        update, updated, cleared)
+      TextParentFixture.children_after([parent, "CREATE TABLE c(x REFERENCES p(a) ON UPDATE SET NULL)", sibling] + inserts,
+        update, updated).should eq(cleared)
     end
     it "updating another parent leaves integer 4 alone" do
-      TextParentFixture.check(updating + ["INSERT INTO p VALUES (5, 2)"],
-        "#{update} WHERE a = '5'", original + [["next", 2_i64] of Grant::SQLiteEngine::Value], four)
+      TextParentFixture.children_after(updating + ["INSERT INTO p VALUES (5, 2)"],
+        "#{update} WHERE a = '5'", original + [["next", 2_i64] of Grant::SQLiteEngine::Value]).should eq(four)
     end
 
     composite = [
@@ -155,11 +155,11 @@ describe "an integer child of a TEXT parent (#387)" do
     other_parent = [["5", "two"] of Grant::SQLiteEngine::Value]
     untouched = [[5_i64, "two"] of Grant::SQLiteEngine::Value, [nil, "one"] of Grant::SQLiteEngine::Value]
     it "composite DELETE skips a NULL term and the other key" do
-      TextParentFixture.check(composite, "#{delete} WHERE a = '4'", other_parent, untouched)
+      TextParentFixture.children_after(composite, "#{delete} WHERE a = '4'", other_parent).should eq(untouched)
     end
     replacement = [["next", "new"] of Grant::SQLiteEngine::Value]
     it "composite UPDATE follows column names in a reversed index" do
-      TextParentFixture.check(composite, "#{update}, b = 'new' WHERE a = '4'", replacement + other_parent, replacement + untouched)
+      TextParentFixture.children_after(composite, "#{update}, b = 'new' WHERE a = '4'", replacement + other_parent).should eq(replacement + untouched)
     end
 
     {
@@ -169,12 +169,12 @@ describe "an integer child of a TEXT parent (#387)" do
       "a two-term sibling seek" => ["CREATE UNIQUE INDEX ab ON p(a,b)", "CREATE TABLE d(y INT, z INT, PRIMARY KEY(y,z), FOREIGN KEY(y,z) REFERENCES p(a,b)) WITHOUT ROWID"],
     }.each do |layout, list_of_siblings|
       it "SET NULL clears 4 with #{layout} except in C 3.51.0" do
-        TextParentFixture.check([parent, child] + list_of_siblings + inserts,
-          delete, empty, cleared, orphan_in_351: true, sibling_rows: list_of_siblings.empty? ? nil : empty)
+        TextParentFixture.children_after([parent, child] + list_of_siblings + inserts,
+          delete, empty, orphan_in_351: true, sibling_rows: list_of_siblings.empty? ? nil : empty).should eq(cleared)
       end
       it "CASCADE deletes 4 with #{layout} except in C 3.51.0" do
-        TextParentFixture.check([parent, cascade] + list_of_siblings + inserts,
-          delete, empty, empty, orphan_in_351: true, sibling_rows: list_of_siblings.empty? ? nil : empty)
+        TextParentFixture.children_after([parent, cascade] + list_of_siblings + inserts,
+          delete, empty, orphan_in_351: true, sibling_rows: list_of_siblings.empty? ? nil : empty).should eq(empty)
       end
     end
   else
