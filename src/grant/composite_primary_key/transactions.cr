@@ -290,7 +290,7 @@ module Grant::CompositePrimaryKey::Transactions
     end
 
     touched_columns.each { |column_name| write_attribute(column_name, touch_time) }
-    clear_dirty_tracking_for([attribute_name] + touched_columns, counter: attribute_name)
+    clear_dirty_tracking_for([attribute_name] + touched_columns)
     self
   end
 
