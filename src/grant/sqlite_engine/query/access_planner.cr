@@ -375,7 +375,7 @@ module Grant::SQLiteEngine::Query
     private def check_partial_index_hint(entry : FromEntry, terms : Array(Expr)) : Nil
       hint = entry.indexed_by
       layout = hint && entry.table.try(&.index_named(hint))
-      return unless layout && layout.partial? && PartialIndexUse.never_usable?(layout, entry, terms)
+      return unless layout && PartialIndexUse.never_usable?(layout, entry, terms)
       raise SQLError.new("no query solution")
     end
 
