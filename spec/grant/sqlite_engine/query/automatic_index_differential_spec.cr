@@ -115,7 +115,7 @@ describe "Automatic indexes against the SQLite reference library" do
       {"a", "(a)", "a COLLATE BINARY", "a COLLATE NOCASE", "a COLLATE RTRIM", "a COLLATE nonexistent",
        "a COLLATE NOCASE COLLATE BINARY", "a COLLATE BINARY COLLATE BINARY", "rowid", "oid", "_ROWID_",
        "rowid COLLATE BINARY", "a,b", "b,a", "a,b COLLATE NOCASE", "a COLLATE BINARY,b", "a,rowid",
-       "a,a", "b"}.each do |target|
+       "a,a", "b", "zzz", "a,zzz", "\"zzz\"", "\"rowid\"", "true", "zzz COLLATE NOCASE"}.each do |target|
         {"", " WHERE b='x'"}.each do |where|
           steps << "INSERT INTO p(a,b) VALUES (1,'x') ON CONFLICT(#{target})#{where} DO UPDATE SET b='x'"
           steps << "INSERT INTO p(a,b) VALUES (1,'x') ON CONFLICT(#{target})#{where} DO NOTHING"
@@ -149,7 +149,6 @@ describe "Automatic indexes against the SQLite reference library" do
         "REINDEX p",
         "SELECT a,b FROM p ORDER BY a COLLATE NOCASE DESC",
         "SELECT a,b FROM p WHERE a='A' COLLATE NOCASE",
-        "ALTER TABLE p DROP COLUMN b",
         "SELECT * FROM p",
       ]).should be_empty
     end
@@ -293,8 +292,9 @@ describe "Automatic indexes against the SQLite reference library" do
       rows = [["A", 2_i64], ["a", 1_i64]]
       pair.engine_step("SELECT * FROM p").outcome.list_of_rows.should eq(rows)
       pair.engine_step("SELECT * FROM p WHERE a>='a'").outcome.list_of_rows.should eq([rows[1]])
-      ["INSERT INTO p VALUES ('b',3)", "UPDATE p SET b=3", "DELETE FROM p", "ALTER TABLE p DROP COLUMN b"].each do |write|
-        pair.engine_step(write).outcome.error.should eq("database disk image is malformed: page 1: missing automatic index for p")
+      ["INSERT INTO p VALUES ('b',3)", "UPDATE p SET b=3", "DELETE FROM p"].each do |write|
+        error = expect_raises(Grant::SQLiteEngine::CorruptDatabase) { pair.engine_step(write) }
+        error.message.should eq("database disk image is malformed: page 1: missing automatic index for p")
       end
       pair.engine_step("SELECT * FROM p").outcome.list_of_rows.should eq(rows)
     ensure

@@ -219,6 +219,7 @@ module Grant::SQLiteEngine::Query
             unless expression.is_a?(SQL::ColumnReference)
               raise SQLError.new("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint")
             end
+            check_target_name(info, expression)
             {expression.column.value, collation}
           end
           rule = find_conflict_target(table, names, upsert.target_where)
@@ -228,6 +229,17 @@ module Grant::SQLiteEngine::Query
         UpsertClause.new(targets.nil?, rowid_target, rule, assignments, upsert.where, target_name)
       end
       new(clauses)
+    end
+
+    # SQLite resolves each name of a target before it looks for a key. A name
+    # in double quotes that names no column is a text there.
+    # collar: none, UpsertPlan.compile uses it in automatic_index_differential_spec.cr
+    private def self.check_target_name(table_info : TableInfo, reference : SQL::ColumnReference) : Nil
+      name = reference.column.value
+      return if reference.table || reference.column.text.starts_with?('"') || table_info.column_index(name)
+      return if !table_info.without_rowid? && RowidName.rowid?(table_info, name)
+      return if SQL::Name.same?(name, "true") || SQL::Name.same?(name, "false")
+      raise SQLError.new("no such column: #{name}")
     end
 
     # sqlite3UpsertAnalyzeTarget: the rowid by a bare name, else the first
