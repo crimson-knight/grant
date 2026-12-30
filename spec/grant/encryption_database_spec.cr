@@ -21,6 +21,19 @@ end
 
 EncryptedUser.migrator.drop_and_create
 
+# Decimal columns beside an encrypted one.
+class EncryptedOrder < Grant::Base
+  connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+  table encrypted_orders
+
+  column id : Int64, primary: true
+  column price : Grant::Decimal128?, precision: 12, scale: 2
+  column rate : Grant::Decimal128?, precision: 18, scale: 4
+  column cost : Grant::Money?, precision: 12, scale: 2, currency: "USD"
+
+  encrypts :email, deterministic: true
+end
+
 describe "Grant::Encryption Database Integration" do
   # Use consistent keys for testing
   test_primary_key = Base64.strict_encode("test_primary_key_32_bytes_long!!".to_slice)
@@ -263,6 +276,28 @@ describe "Grant::Encryption Database Integration" do
       results = EncryptedUser.where_encrypted(name: "Alice", email: "alice2@example.com")
       results.size.should eq(1)
       results.first.not_nil!.id.should eq(user3.id.not_nil!)
+    end
+
+    it "finds the row with that price, however the price is written" do
+      EncryptedOrder.migrator.drop_and_create
+      # 0.20 and 20.00 differ only in the place of the decimal point.
+      small, meant = {"0.20", "20.00"}.map do |text|
+        amount = Grant::Decimal128.parse(text)
+        EncryptedOrder.create!(email: "a@example.com", price: amount, rate: amount, cost: Grant::Money.new(amount, "USD"))
+      end
+      amount = Grant::Decimal128.parse("20.00")
+      found = [
+        EncryptedOrder.where_encrypted(email: "a@example.com", price: amount),
+        EncryptedOrder.where_encrypted(email: "a@example.com", price: "20.00"),
+        EncryptedOrder.where_encrypted(email: "a@example.com", price: 20),
+        EncryptedOrder.where_encrypted(email: "a@example.com", rate: amount),
+        EncryptedOrder.where_encrypted(email: "a@example.com", rate: 20.0),
+        EncryptedOrder.where_encrypted(email: "a@example.com", cost: "20.00"),
+      ]
+      found.map(&.to_a.map(&.id)).should eq([[meant.id]] * found.size)
+      EncryptedOrder.find_by_encrypted(price: "0.20").try(&.id).should eq(small.id)
+    ensure
+      EncryptedOrder.migrator.drop
     end
   end
 end

@@ -100,6 +100,14 @@ class Grant::Query::Builder(Model)
       raise ArgumentError.new("Bulk writes with a chunked IN list cannot preserve limit or offset")
     end
 
+    {% if Model.instance_vars.any? { |var| (ann = var.annotation(Grant::Column)) && ann[:money] } %}
+      values = Grant::ModelArgs.new
+      assignments.each { |column, value| values[column] = value }
+      Model.__pair_money!(values)
+      assignments = values.map { |column, value| {column.to_s, Model.__decimal_operand(column.to_s, value)} }
+    {% else %}
+      assignments = assignments.map { |column, value| {column, Model.__decimal_operand(column, value)} }
+    {% end %}
     if should_chunk_in?
       return chunked_update_all(assignments)
     end

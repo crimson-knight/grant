@@ -64,6 +64,11 @@ class Grant::Query::Builder(Model)
     end
 
     columns_sql = columns.map { |column| structured_field_sql(column) }
+    if columns.any? { |column| Grant::Query::DecimalReading.declaration(Model, column).kind.fixed? }
+      tuples = tuples.map do |tuple|
+        tuple.map_with_index { |value, index| Model.__decimal_operand(columns[index], value) }
+      end
+    end
     values = [] of Grant::Columns::Type
     statement = if use_or_expansion?(strategy, tuples)
                   tuple_or_expansion_sql(columns_sql, tuples, values, negated)

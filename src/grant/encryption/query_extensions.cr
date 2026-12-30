@@ -23,7 +23,7 @@ module Grant::Encryption
             end
           else
             clauses << "#{key} = ?"
-            params << value
+            params << __decimal_operand(key_str, value)
           end
         end
 

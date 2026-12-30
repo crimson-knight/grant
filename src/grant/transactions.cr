@@ -14,6 +14,18 @@ module Grant
 end
 
 module Grant::Transactions
+  # An import adapter reads attributes by string key, which gives the model
+  # value. Supply the same storage units as a structured assignment instead.
+  private record DecimalImportRow(Model), model : Model do
+    delegate set_timestamps, to_h, to: @model
+
+    # Reads one declared value in database units.
+    # collar: none, the import adapters call it. decimal_roads_spec.cr checks all import modes.
+    def read_attribute(field : String) : Grant::Columns::Type
+      Model.__decimal_operand(field, @model.read_attribute(field))
+    end
+  end
+
   # Opt-out macro: `partial_updates false` makes `save` write every column of
   # an existing record again, as older Grant versions did.
   macro partial_updates(value)
@@ -173,6 +185,24 @@ module Grant::Transactions
       instance
     end
 
+    # Only SQLite needs to turn these model amounts into coefficients.
+    # collar: none, the three import overloads pass this slice into the adapter. decimal_comparison_spec.cr checks the public calls.
+    private def __import_rows(records : Array(self)) : Array(self) | Array(DecimalImportRow(self))
+      {% if @type.instance_vars.any? { |var| (ann = var.annotation(Grant::Column)) && ann[:exact_decimal] } %}
+        if adapter.sqlite?
+          return records.map { |record| DecimalImportRow(self).new(record) }
+        end
+      {% end %}
+      records
+    end
+
+    # Check the last record before inserting the first batch.
+    private def __check_import_currencies(records : Array(self) | Grant::Collection(self)) : Nil
+      {% if @type.instance_vars.any? { |column| column.has_default_value? && (ann = column.annotation(Grant::Column)) && ann[:money_currency] } %}
+        records.each(&.__check_default_currency)
+      {% end %}
+    end
+
     # Bulk-inserts every record in *model_array* using batched `INSERT`
     # statements — far faster than calling `#save` per record.
     #
@@ -199,6 +229,7 @@ module Grant::Transactions
     # ```
     def import(model_array : Array(self) | Grant::Collection(self), batch_size : Int32 = model_array.size) : Nil
       guard_writes!
+      __check_import_currencies(model_array)
       {% begin %}
         {% primary_key = @type.instance_vars.find { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:primary] } %}
         {% raise raise "A primary key must be defined for #{@type.name}." unless primary_key %}
@@ -208,8 +239,9 @@ module Grant::Transactions
           slice.each do |i|
             i.before_save
             i.before_create
+            i.__prepare_currency_defaults
           end
-          adapter.import(table_name, {{primary_key.name.stringify}}, {{ann[:auto]}}, fields_duplicate, slice)
+          adapter.import(table_name, {{ primary_key.name.stringify }}, {{ ann[:auto] }}, fields_duplicate, __import_rows(slice))
           slice.each do |i|
             i.after_create
             i.after_save
@@ -243,6 +275,9 @@ module Grant::Transactions
     # ```
     def import(model_array : Array(self) | Grant::Collection(self), update_on_duplicate : Bool, columns : Array(String), batch_size : Int32 = model_array.size) : Nil
       guard_writes!
+      __check_import_currencies(model_array)
+      columns = columns.dup
+      __pair_money_update!(columns)
       {% begin %}
         {% primary_key = @type.instance_vars.find { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:primary] } %}
         {% raise raise "A primary key must be defined for #{@type.name}." unless primary_key %}
@@ -252,8 +287,9 @@ module Grant::Transactions
           slice.each do |i|
             i.before_save
             i.before_create
+            i.__prepare_currency_defaults
           end
-          adapter.import(table_name, {{primary_key.name.stringify}}, {{ann[:auto]}}, fields_duplicate, slice, update_on_duplicate: update_on_duplicate, columns: columns)
+          adapter.import(table_name, {{ primary_key.name.stringify }}, {{ ann[:auto] }}, fields_duplicate, __import_rows(slice), update_on_duplicate: update_on_duplicate, columns: columns)
           slice.each do |i|
             i.after_create
             i.after_save
@@ -285,6 +321,7 @@ module Grant::Transactions
     # ```
     def import(model_array : Array(self) | Grant::Collection(self), ignore_on_duplicate : Bool, batch_size : Int32 = model_array.size) : Nil
       guard_writes!
+      __check_import_currencies(model_array)
       {% begin %}
         {% primary_key = @type.instance_vars.find { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:primary] } %}
         {% raise raise "A primary key must be defined for #{@type.name}." unless primary_key %}
@@ -294,8 +331,9 @@ module Grant::Transactions
           slice.each do |i|
             i.before_save
             i.before_create
+            i.__prepare_currency_defaults
           end
-          adapter.import(table_name, {{primary_key.name.stringify}}, {{ann[:auto]}}, fields_duplicate, slice, ignore_on_duplicate: ignore_on_duplicate)
+          adapter.import(table_name, {{ primary_key.name.stringify }}, {{ ann[:auto] }}, fields_duplicate, __import_rows(slice), ignore_on_duplicate: ignore_on_duplicate)
           slice.each do |i|
             i.after_create
             i.after_save
@@ -307,6 +345,31 @@ module Grant::Transactions
     rescue err
       raise DB::Error.new(err.message, cause: err)
     end
+  end
+
+  # A typed default bypasses the setter that checks the fixed currency.
+  # :nodoc:
+  # collar: none, called before save or import. decimal_comparison_spec.cr checks a later invalid batch.
+  def __check_default_currency : Nil
+    {% for column in @type.instance_vars %}
+      {% if column.has_default_value? && (ann = column.annotation(Grant::Column)) && ann[:money_currency] %}
+        Grant::MoneyWrite.check_fixed!({{ column.name.stringify }}, @{{ column.id }}.try(&.currency.code), {{ ann[:money_currency] }})
+      {% end %}
+    {% end %}
+  end
+
+  # Supplies companion codes for defaults before save or import.
+  # :nodoc:
+  # collar: none, save and import call this on a new record. decimal_roads_spec.cr exercises both.
+  def __prepare_currency_defaults : Nil
+    # A typed default initializes the instance variable without the setter
+    # that normally supplies the companion currency.
+    {% for column in @type.instance_vars %}
+      {% if column.has_default_value? && (definition = column.annotation(Grant::Column)) && definition[:money] && !definition[:money_currency] %}
+        # Currency belongs to the Money value at every precision.
+        @{{ column.id }}_currency = @{{ column.id }}.try(&.currency.code)
+      {% end %}
+    {% end %}
   end
 
   private def __create(skip_timestamps : Bool = false)
@@ -612,6 +675,8 @@ module Grant::Transactions
           else
             __run_around_create do
               __before_create
+              __check_default_currency
+              __prepare_currency_defaults
               __create(skip_timestamps: skip_timestamps)
               __after_create
               queue_commit_callback(:after_create_commit) if responds_to?(:queue_commit_callback)
@@ -867,7 +932,7 @@ module Grant::Transactions
       {% primary_key = @type.instance_vars.find { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:primary] } %}
       {% raise raise "A primary key must be defined for #{@type.name}." unless primary_key %}
 
-      string_args = args.to_h.transform_keys(&.to_s)
+      string_args = self.class.__direct_assignments(args)
       readonly_field = string_args.keys.find { |column_name| self.class.readonly_attributes.includes?(column_name) }
       if readonly_field
         raise Grant::ReadOnlyRecordError.new("#{self.class.name}##{readonly_field} is read only")
@@ -894,6 +959,11 @@ module Grant::Transactions
         return true
       end
 
+      # Tenant writes already bind through update_all. Direct writes still
+      # have the model amounts returned by read_attribute.
+      fields.each_with_index do |column_name, index|
+        params[index] = self.class.__decimal_operand(column_name, params[index])
+      end
       params << persisted_primary_key
 
       begin

@@ -148,6 +148,7 @@ class Grant::Query::Builder(Model)
   # Post.in_order_of(:status, ["published", "draft"]).select
   # ```
   @[TypeOnce]
+  # collar: none, in_order_of_spec.cr checks its limit. decimal_entry_points_spec.cr checks a list of amounts.
   def in_order_of!(column : Symbol | String, values : Array, filter : Bool = true) : self
     name = column.to_s
     unless Grant::Query::SqlExpression.identifier?(name)
@@ -166,7 +167,8 @@ class Grant::Query::Builder(Model)
         if value.nil?
           sql << " WHEN #{qualified} IS NULL THEN #{position}"
         else
-          sql << " WHEN #{qualified} = #{order_literal(value)} THEN #{position}"
+          operand = value.is_a?(Grant::Columns::Type) ? Model.__decimal_operand(name, value) : value
+          sql << " WHEN #{qualified} = #{order_literal(operand)} THEN #{position}"
         end
       end
     end

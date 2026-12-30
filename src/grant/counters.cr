@@ -97,12 +97,22 @@ module Grant::Counters
       {% else %}
         __require_single_counter_key
         return 0_i64 if ids.empty?
-        affected = 0_i64
-        ids.each_slice(MAX_IDS_PER_STATEMENT) do |slice|
-          affected += __apply_counter_update(current_scope.where(primary_name, :in, slice), counters, touch)
+        __write_counter_batches(ids.size > MAX_IDS_PER_STATEMENT, counters) do
+          affected = 0_i64
+          ids.each_slice(MAX_IDS_PER_STATEMENT) do |slice|
+            affected += __apply_counter_update(current_scope.where(primary_name, :in, slice), counters, touch)
+          end
+          affected
         end
-        affected
       {% end %}
+    end
+
+    # Runs every batch of one call. A later batch can still refuse a different
+    # currency, so several batches with Money share a savepoint: the earlier
+    # ones roll back even if the caller rescues inside a transaction.
+    private def __write_counter_batches(several : Bool, counters : Hash(K, T), & : -> Int64) : Int64 forall K, T
+      return yield unless several && counters.each_value.any?(Grant::Money)
+      transaction(requires_new: true) { yield } || raise Grant::ErrorBase.new("Money update rolled back")
     end
 
     private def __counter_key_columns : Array(String)
@@ -124,14 +134,18 @@ module Grant::Counters
       scope = current_scope
       assembler = scope.assembler
       assembler.where
-      reserved = assembler.numbered_parameters.size.to_u64 + counters.size + __counter_touch_columns(touch).size
+      # A Money column with its own currency column also binds the code, or NULL.
+      codes = counters.each_key.count { |column| __money_companion(column.to_s) }
+      reserved = assembler.numbered_parameters.size.to_u64 + counters.size + codes + __counter_touch_columns(touch).size
       selection = KeySelection.decide(__counter_key_columns, keys, adapter.bulk_bind_limit.to_u16,
         reserved, Grant.settings.positive_in_clause_limit.to_u32, postgres: adapter.postgres?)
-      affected = 0_i64
-      selection.values.each_slice(selection.batch_size) do |batch|
-        affected += __apply_counter_update(scope.where_tuples(selection.columns, batch), counters, touch)
+      __write_counter_batches(selection.values.size > selection.batch_size, counters) do
+        affected = 0_i64
+        selection.values.each_slice(selection.batch_size) do |batch|
+          affected += __apply_counter_update(scope.where_tuples(selection.columns, batch), counters, touch)
+        end
+        affected
       end
-      affected
     end
 
     # :nodoc:
@@ -158,6 +172,7 @@ module Grant::Counters
       set_clause = [] of String
       set_values = [] of Grant::Columns::Type
       placeholder_index = where_parameters.size
+      currency_checks = nil
 
       counters.each do |column, delta|
         field = column.to_s
@@ -179,7 +194,17 @@ module Grant::Counters
         {% end %}
         # The signed minimum fits the bind, but its magnitude does not.
         set_clause << "#{column_name} = COALESCE(#{column_name}, 0) + #{placeholder}"
-        set_values << delta
+        binding = __money_delta(field, delta)
+        set_values << __decimal_operand(field, delta)
+        if binding
+          currency, code = binding
+          placeholder_index += 1
+          set_clause << "#{quote(currency)} = #{adapter.parameter_placeholder(placeholder_index)}"
+          set_values << code
+          if code
+            (currency_checks ||= [] of Grant::MoneyWrite::Balance).push(Grant::MoneyWrite::Balance.new(field, currency, code))
+          end
+        end
       end
 
       __counter_touch_columns(touch).each do |column|
@@ -196,6 +221,16 @@ module Grant::Counters
                end
 
       mark_write_operation
+      if currency_checks
+        return transaction do
+          currency_checks.each { |check| check.verify(adapter, quoted_table_name, where_clause, where_parameters) }
+          __write_counter_values(sql, values)
+        end || raise Grant::ErrorBase.new("Currency check rolled back")
+      end
+      __write_counter_values(sql, values)
+    end
+
+    private def __write_counter_values(sql : String, values : Array(Grant::Columns::Type)) : Int64
       affected = 0_i64
       elapsed_time = Time.measure do
         # Pass the statement so a driver failure is translated with its SQL, and

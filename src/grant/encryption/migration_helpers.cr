@@ -261,7 +261,8 @@ module Grant::Encryption
 
       loop do
         relation = model_class.order({key_column => :asc}).limit(batch_size)
-        relation = relation.where(key_column, :gt, last) unless first
+        # A raw condition binds *last* as stored; `where(key, :gt, last)` takes an amount.
+        relation = relation.where("#{model_class.quote(key_column)} > ?", last) unless first
         assembler = relation.assembler
         sql = assembler.pluck_sql(names)
         arguments = assembler.numbered_parameters

@@ -11,6 +11,7 @@ class CounterLine < Grant::Base
   column code : String, primary: true, auto: false
   column n : Int32
   column price : BigDecimal?, precision: 15, scale: 2
+  column fee : Grant::Money?, precision: 18, scale: 2
   column seen_at : Time?
   composite_primary_key shop_id, code
 end
@@ -154,6 +155,50 @@ describe "Counters on a composite key" do
         CounterLine.find!({2, "b"}).n.should eq(5)
       ensure
         Grant.settings.in_clause_limit = previous
+      end
+    end
+
+    context "with Money in several statements" do
+      it "rolls back the first statement when the third key has a different currency" do
+        keys = [{1, "a"}, {1, "b"}, {2, "a"}]
+        ["USD", "USD", "EUR"].each_with_index do |currency, index|
+          line = CounterLine.find!(keys[index])
+          line.fee = Grant::Money.new("5", currency)
+          line.save!
+        end
+        previous = Grant.settings.in_clause_limit
+        begin
+          Grant.settings.in_clause_limit = 2
+          delta = {:fee => Grant::Money.new("1", "USD")}
+          CounterLine.transaction do
+            expect_raises(ArgumentError, "cannot add USD to fee in EUR") { CounterLine.update_counters(keys, delta) }
+          end
+          keys.map { |key| CounterLine.find!(key).fee }.should eq(["USD", "USD", "EUR"].map { |currency| Grant::Money.new("5", currency) })
+          CounterLine.update_counters(keys.first(2), delta).should eq(2)
+          CounterLine.find!({1, "b"}).fee.should eq(Grant::Money.new("6", "USD"))
+        ensure
+          Grant.settings.in_clause_limit = previous
+        end
+      end
+
+      it "counts the currency code when it fills a statement to the bind limit" do
+        # Three reserved binds (fee, its currency and seen_at), then two per key.
+        capacity = CURRENT_ADAPTER == "mysql" ? 32_766_u16 : 16_381_u16
+        previous = Grant.settings.in_clause_limit
+        begin
+          Grant.settings.in_clause_limit = 40_000
+          [capacity, capacity + 1].each do |length|
+            keys = Array.new(length) { |index| {index.to_i64 + 1, "a"} }
+            CounterLine.update_counters(keys, {:fee => Grant::Money.new("1", "USD")}, touch: :seen_at).should eq(2)
+          end
+          CounterLine.find!({2, "a"}).fee.should eq(Grant::Money.new("2", "USD"))
+          CounterLine.find!({2, "b"}).fee.should be_nil
+          keys = Array.new(capacity) { |index| {index.to_i64 + 1, "a"} }
+          CounterLine.update_counters(keys, {:fee => nil}, touch: :seen_at).should eq(2)
+          CounterLine.find!({2, "a"}).fee.should be_nil
+        ensure
+          Grant.settings.in_clause_limit = previous
+        end
       end
     end
 
