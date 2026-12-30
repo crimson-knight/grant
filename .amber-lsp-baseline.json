@@ -1140,7 +1140,7 @@
       "library/public-method-has-spec": 5
     },
     "src/grant/sqlite_engine/query/date_time.cr": {
-      "library/public-method-has-spec": 16
+      "library/public-method-has-spec": 15
     },
     "src/grant/sqlite_engine/query/date_time_functions.cr": {
       "library/public-method-has-spec": 10,
@@ -1424,7 +1424,7 @@
       "library/public-method-has-spec": 1
     },
     "src/grant/validators.cr": {
-      "library/public-method-has-spec": 15,
+      "library/public-method-has-spec": 13,
       "library/public-return-type": 7,
       "library/unchecked-cast": 1
     },
