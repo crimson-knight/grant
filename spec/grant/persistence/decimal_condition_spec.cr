@@ -50,13 +50,14 @@ private def key_conditions : Array(KeyCondition)
 end
 
 {% for digits in [18, 20] %}
-  {% parent = "ConditionOwner#{digits}".id; kid = "ConditionChild#{digits}".id; sub = "ConditionSub#{digits}".id; mark = "ConditionMark#{digits}".id %}
+  {% parent = "ConditionOwner#{digits}".id; kid = "ConditionChild#{digits}".id; sub = "ConditionSub#{digits}".id; mark = "ConditionMark#{digits}".id; label = "ConditionLabel#{digits}".id %}
   class {{ parent }} < Grant::Base
     connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
     table condition_owners_{{ digits }}
     column code : Grant::Decimal128, primary: true, auto: false, precision: {{ digits }}, scale: 2
     has_many :children, class_name: {{ kid }}, primary_key: :code, foreign_key: :owner_code
     has_many :marks, class_name: {{ mark }}, as: :subject, primary_key: :code
+    has_many :labels, class_name: {{ label }}, primary_key: :code, foreign_key: :owner_code
   end
 
   class {{ kid }} < Grant::Base
@@ -101,11 +102,21 @@ end
     belongs_to :subject, polymorphic: true, foreign_key: subject_id : Grant::Decimal128?, optional: true
   end
 
+  # Has a column with the name of the owner's key.
+  class {{ label }} < Grant::Base
+    connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+    table condition_labels_{{ digits }}
+    column id : Int64, primary: true, auto: false
+    column owner_code : Grant::Decimal128?, precision: {{ digits }}, scale: 2
+    column code : String?
+  end
+
   describe "a rejected condition at precision {{ digits }}" do
     before_all do
       {{ parent }}.migrator.drop_and_create
       {{ kid }}.migrator.drop_and_create
       {{ mark }}.migrator.drop_and_create
+      {{ label }}.migrator.drop_and_create
       {{ sub }}.create!(id: 1_i64)
       %w[20 0.20].each_with_index do |text, index|
         amount = Grant::Decimal128.parse(text)
@@ -114,10 +125,12 @@ end
         pointer = {{ mark }}.new(id: index.to_i64 + 1)
         pointer.subject = owner
         pointer.save!
+        {{ label }}.create!(id: index.to_i64 + 1, owner_code: amount, code: "tag")
       end
     end
 
     after_all do
+      {{ label }}.migrator.drop
       {{ mark }}.migrator.drop
       {{ kid }}.migrator.drop
       {{ parent }}.migrator.drop
@@ -298,6 +311,19 @@ end
         end
       end
       differences.should eq([] of String)
+    end
+
+    it "names the key's own table when a later join brings a column of the same name" do
+      codes = {2_i64 => Grant::Decimal128.new(20), 3_i64 => Grant::Decimal128.parse("0.20")}
+      checked = 0
+      key_conditions.each do |key|
+        next unless key.value.nil? || key.value.is_a?(Array) || key.operator == :ltgt
+        relation = {{ parent }}.all.not { |scope| scope.where(:code, key.operator, key.value) }.joins(:labels)
+        expected = (key.false_ids - [1_i64]).map { |id| codes[id] }.sort!
+        relation.to_a.compact_map(&.code).sort!.should eq(expected)
+        checked += 1
+      end
+      checked.should eq(30)
     end
 
     it "answers beside a joined column in the same block" do
