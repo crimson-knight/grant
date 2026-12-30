@@ -261,15 +261,19 @@ describe Grant::Counters::DecimalColumn do
       # MAX + 1 stay real on both.
       minimum_type = "CASE sqlite_version() WHEN '3.51.0' THEN 'real' ELSE 'integer' END"
       [
-        {Int64::MIN, -1_i16, "TYPEOF(price) = #{minimum_type} AND price = -9223372036854775808"},
-        {Int64::MIN, -2048_i16, "TYPEOF(price) = 'real' AND price = -9223372036854777856.0"},
-        {Int64::MAX, 1_i16, "TYPEOF(price) = 'real' AND price = 9223372036854775808.0"},
-      ].each do |endpoint, step, expected|
+        {Int64::MIN, -1_i16, minimum_type, "-9223372036854775808"},
+        {Int64::MIN, -2048_i16, "'real'", "-9223372036854777856.0"},
+        {Int64::MAX, 1_i16, "'real'", "9223372036854775808.0"},
+      ].each do |endpoint, step, storage, value|
         row = DecimalWalkRow.create!(price: BigDecimal.new(0))
         DecimalWalkRow.update_counters(row.id!, {:price => endpoint})
         DecimalWalkRow.find!(row.id!).price.should eq(BigDecimal.new(endpoint))
         DecimalWalkRow.update_counters(row.id!, {:price => step})
-        DecimalWalkRow.where(id: row.id!).where(expected).count.should eq(1), expected
+        # In a combined WHERE, SQLite can substitute the comparison literal
+        # for the column inside TYPEOF and hide the actual storage class.
+        stored = DecimalWalkRow.where(id: row.id!)
+        stored.where("TYPEOF(price) = #{storage}").count.should eq(1), storage
+        stored.where("price = #{value}").count.should eq(1), value
       end
     end
 
