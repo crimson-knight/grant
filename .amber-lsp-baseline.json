@@ -374,7 +374,7 @@
       "library/public-return-type": 1
     },
     "src/grant/associations/composite_association.cr": {
-      "library/public-method-has-spec": 16,
+      "library/public-method-has-spec": 15,
       "library/unsynchronized-class-variable": 1
     },
     "src/grant/associations/composite_collection.cr": {
@@ -814,8 +814,7 @@
     },
     "src/grant/query/where_composition.cr": {
       "library/public-method-has-spec": 19,
-      "library/public-return-type": 1,
-      "library/unchecked-cast": 1
+      "library/public-return-type": 1
     },
     "src/grant/query_analysis.cr": {
       "library/public-method-has-spec": 4,
@@ -835,8 +834,7 @@
     },
     "src/grant/querying.cr": {
       "library/public-method-has-spec": 9,
-      "library/public-return-type": 6,
-      "library/unchecked-cast": 1
+      "library/public-return-type": 6
     },
     "src/grant/readonly.cr": {
       "library/public-method-has-spec": 2

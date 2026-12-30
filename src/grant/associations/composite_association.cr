@@ -32,6 +32,7 @@ module Grant::CompositeAssociation
   # names the association registered; a blank *primary_key* means the parent's
   # own key columns.
   @[TypeOnce]
+  # collar: none, the join collector calls it. associations_spec.cr checks composite joins.
   def self.join_on(belongs_to : Bool, owner : Grant::Base.class, target : Grant::Base.class,
                    reference : String, current_table : String, foreign_key : String, primary_key : String) : String
     foreign_columns = foreign_key.split(',')
@@ -65,6 +66,7 @@ module Grant::CompositeAssociation
   # The values of *columns* on *record*, or nil when any part is unset (a
   # key with a NULL part references nothing).
   @[TypeOnce]
+  # collar: none, the association preloaders call it. decimal_key_lookup_spec.cr checks typed foreign keys.
   def self.key_values(record : Grant::Base, columns : Array(String)) : Array(Grant::Columns::Type)?
     values = columns.map { |column| record.__read_key(column) }
     values.any?(Nil) ? nil : values
@@ -111,6 +113,7 @@ module Grant::CompositeAssociation
   # Copies *parent*'s key columns into *record*'s foreign key columns; a nil
   # parent clears them.
   @[TypeOnce]
+  # collar: none, the composite belongs_to writer calls it. associations_spec.cr checks assigning a composite parent.
   def self.assign_belongs_to(record : Grant::Base, parent : Grant::Base?, foreign_keys : Array(String), primary_keys : Array(String)?) : Nil
     if parent
       keys = primary_keys || raise ArgumentError.new("#{record.class.name}: the referenced key columns are unknown")
@@ -130,6 +133,7 @@ module Grant::CompositeAssociation
 
   # Sets *columns* of *record* to *values*.
   @[TypeOnce]
+  # collar: none, the composite collection writer calls it. associations_spec.cr checks assigning each key part.
   def self.assign_key(record : Grant::Base, columns : Array(String), values : Array(Grant::Columns::Type)) : Nil
     ensure_same_size(columns, values)
     columns.each_with_index do |column, index|

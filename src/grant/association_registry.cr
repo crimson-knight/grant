@@ -37,6 +37,8 @@ module Grant
     end
 
     # Identifies a foreign key even when only the parent declares the association.
+    # :nodoc:
+    # collar: none, the structured equality builder calls it. decimal_key_lookup_spec.cr checks foreign keys with and without an inverse.
     def self.key_column?(model : String, column : String) : Bool
       @@registry.any? do |owner, associations|
         associations.any? do |_, meta|

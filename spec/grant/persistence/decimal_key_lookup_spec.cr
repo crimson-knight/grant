@@ -170,6 +170,10 @@ end
       column notes_count : Int32 = 0
       column updated_at : Time?
       has_many :notes, class_name: {{ note }}, foreign_key: :owner_code, primary_key: :code, dependent: :delete_all
+      {% if precision == 18 && scale == 2 %}
+        accepts_nested_attributes_for notes : WalkNote18s2, allow_destroy: true
+        enable_nested_saves
+      {% end %}
       has_one :single_note, class_name: {{ note }}, foreign_key: :owner_code, primary_key: :code
       has_many :ends, class_name: {{ endpoint }}, through: :notes, source: :endpoint
       has_many :back_notes, class_name: {{ note }}, through: :ends, source: :back
@@ -185,6 +189,7 @@ end
       connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
       table walk_notes_{{ tag }}
       column id : Grant::Decimal128, precision: 19, scale: 2, primary: true, auto: false
+      column label : String?
       column owner_code : Grant::Decimal128?
       column endpoint_id : Int64?
       belongs_to :owner, class_name: {{ owner }}, foreign_key: :owner_code, primary_key: :code, optional: true, counter_cache: :notes_count, touch: true
@@ -298,6 +303,41 @@ end
         {{ note }}.order(:endpoint_id).to_a.map { |row| {row.id, row.owner_code} }.should eq(before)
       end
 
+      {% if precision == 18 && scale == 2 %}
+        it "resolves a submitted ID before validation, update and destruction" do
+          WalkOwner18s2.transaction do
+            parent = WalkOwner18s2.find!(20)
+            parent.notes.to_a
+            parent.notes_attributes = [{id: "20", label: "changed"}]
+            parent.save!
+            WalkNote18s2.order(:endpoint_id).to_a.map(&.label).should eq([nil, "changed", nil])
+            parent = WalkOwner18s2.find!(20)
+            parent.notes_attributes = [{id: "20.000", _destroy: true}]
+            parent.save!
+            WalkNote18s2.order(:endpoint_id).to_a.map(&.endpoint_id).should eq([1, 3])
+            raise Grant::Transaction::Rollback.new
+          end
+        end
+
+        it "distinguishes an impossible lookup from an explicit NULL and refuses lossy assignment" do
+          WalkNote18s2.transaction do
+            note = WalkNote18s2.find!(20)
+            note.owner_code = nil
+            note.save!
+            WalkNote18s2.where(owner_code: nil).to_a.map(&.endpoint_id).should eq([2])
+            WalkNote18s2.where(owner_code: "bad").to_a.should be_empty
+            WalkNote18s2.where(owner_code: ["bad", nil]).to_a.map(&.endpoint_id).should eq([2])
+            WalkNote18s2.where(owner: "bad").to_a.should be_empty
+            WalkNote18s2.find_by(owner_code: "bad").should be_nil
+            WalkNote18s2.where(id: "20").or(:id, :eq, "abc").to_a.map(&.endpoint_id).should eq([2])
+            message = "WalkNote18s2#owner_code has scale 4, and 20.00001 has more fractional digits; round it first (Grant never rounds)"
+            expect_raises(Grant::DecimalColumnError, message) { note.owner_code = Grant::Decimal128.parse("20.00001") }
+            note.owner_code.should be_nil
+            raise Grant::Transaction::Rollback.new
+          end
+        end
+      {% end %}
+
       it "refuses only SQLite comparisons of incompatible stored columns" do
         if CURRENT_ADAPTER == "sqlite" && ({{ precision }} > 18 || {{ scale }} != 4)
           message = "SQLite cannot compare {{ owner }}.code (precision {{ precision }}, scale {{ scale }}) with {{ note }}.owner_code (precision 18, scale 4). Give both columns the same declaration."
@@ -336,6 +376,21 @@ describe "a wide decimal primary key with a default" do
       DefaultWideKey.count.should eq(0)
     ensure
       DefaultWideKey.migrator.drop
+    end
+  end
+end
+
+describe "ordinary lookup costs" do
+  it "keeps an integer list in one SELECT with repeated and absent IDs" do
+    WalkEnd18s2.migrator.drop_and_create
+    begin
+      WalkEnd18s2.create!(id: 20_i64)
+      queries = StatementRecorder.statements do
+        WalkEnd18s2.find([20, 21, 20]).map(&.id).should eq([20_i64, 20_i64])
+      end
+      StatementRecorder.count(queries, "SELECT", "walk_ends_18s2").should eq(1)
+    ensure
+      WalkEnd18s2.migrator.drop
     end
   end
 end

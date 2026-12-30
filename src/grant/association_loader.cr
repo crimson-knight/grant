@@ -131,6 +131,7 @@ module Grant
     # ---- batch distribution, called from the generated `_eager_batch_load` ----
 
     @[TypeOnce]
+    # collar: none, the generated belongs_to loader calls it. decimal_key_lookup_spec.cr checks lookup by parent amount.
     def self.preload_belongs_to(records : Array(Grant::Base), name : String, foreign_key : String,
                                 primary_key : String, loader : BatchLoader) : Nil
       key_values = key_values(records, foreign_key)
@@ -150,6 +151,7 @@ module Grant
     end
 
     @[TypeOnce]
+    # collar: none, the generated collection loader calls it. decimal_key_lookup_spec.cr checks children grouped by owner amount.
     def self.preload_has(records : Array(Grant::Base), name : String, primary_key : String,
                          foreign_key : String, loader : BatchLoader, collection : Bool) : Nil
       owner_values = key_values(records, primary_key)
@@ -182,6 +184,7 @@ module Grant
     # *owner_key*, then targets whose *target_key* matches the join rows'
     # *join_target_key*.
     @[TypeOnce]
+    # collar: none, the generated through loader calls it. decimal_key_lookup_spec.cr checks matching both hops.
     def self.preload_through(records : Array(Grant::Base), name : String,
                              owner_key : String, join_owner_key : String,
                              join_target_key : String, target_key : String,
@@ -218,6 +221,7 @@ module Grant
     end
 
     @[TypeOnce]
+    # collar: none, the generated polymorphic loader calls it. polymorphic_preload_spec.cr checks each parent type.
     def self.preload_polymorphic_belongs_to(records : Array(Grant::Base), name : String, foreign_key : String,
                                             type_column : String, primary_key : String?) : Nil
       ids_by_type = {} of String => Array(Grant::Columns::Type)
@@ -292,6 +296,7 @@ module Grant
 
     # Distinct non-nil values of *key* across *records*, in first-seen order.
     @[TypeOnce]
+    # collar: none, the association preloaders call it. decimal_key_lookup_spec.cr checks typed foreign keys.
     def self.key_values(records : Array(Grant::Base), key : String) : Array(Grant::Columns::Type)
       seen = Set(Grant::Columns::Type).new
       values = [] of Grant::Columns::Type

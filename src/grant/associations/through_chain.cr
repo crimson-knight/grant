@@ -168,6 +168,7 @@ module Grant::Associations
     # over every model before the target. Tables are aliased so a model can
     # appear twice in one chain.
     @[TypeOnce]
+    # collar: none, the nested through reader calls it. decimal_key_lookup_spec.cr checks matching each hop.
     private def sub_select : String
       @links.each_with_index do |link, index|
         next if index.zero?

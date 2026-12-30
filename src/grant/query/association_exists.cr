@@ -60,6 +60,7 @@ module Grant::Query::AssociationHops
   # The join condition of *hop* between *owner_ref* and *target_ref* (quoted
   # table names or aliases). Bind values the condition needs (a polymorphic
   # type) are appended to *values*.
+  # collar: none, the associated and missing predicates call it. decimal_key_lookup_spec.cr checks SQLite join mismatches.
   def self.condition(hop : Hop, owner_ref : String, target_ref : String, values : Array(Grant::Columns::Type), quoted : Bool = true) : String
     reflection = hop.reflection
     quote = hop.target_class
@@ -77,10 +78,11 @@ module Grant::Query::AssociationHops
 
     name = ->(column : String) { quoted ? quote.quote(column) : column }
     parts = foreign_columns.map_with_index do |foreign, index|
-      Grant::Query::DecimalReading.check_key_pair(parent, primary_columns[index], belongs ? hop.owner_class : hop.target_class, foreign)
       if belongs
+        Grant::Query::DecimalReading.check_key_pair(parent, primary_columns[index], hop.owner_class, foreign)
         "#{target_ref}.#{name.call(primary_columns[index])} = #{owner_ref}.#{name.call(foreign)}"
       else
+        Grant::Query::DecimalReading.check_key_pair(parent, primary_columns[index], hop.target_class, foreign)
         "#{target_ref}.#{name.call(foreign)} = #{owner_ref}.#{name.call(primary_columns[index])}"
       end
     end

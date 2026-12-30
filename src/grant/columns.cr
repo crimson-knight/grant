@@ -1084,6 +1084,7 @@ module Grant::Columns
 
   # Reads an association key as an amount, independent of the source adapter.
   # :nodoc:
+  # collar: none, association readers and writers call it. decimal_key_lookup_spec.cr checks amounts transferred between declarations.
   def __read_key(column : String | Symbol) : Grant::Columns::Type
     value = read_attribute(column)
     value.is_a?(Grant::StoredDecimal) ? value.decimal : value

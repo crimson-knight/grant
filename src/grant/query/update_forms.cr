@@ -78,6 +78,7 @@ module Grant::Query::Batches(Model)
   end
 
   @[TypeOnce]
+  # collar: none, update and update! call it. decimal_key_lookup_spec.cr checks input order and absent IDs.
   private def update_many(ids : Array, attributes_list : Array, bang : Bool) : Array(Model)
     Model.guard_writes!
     unless ids.size == attributes_list.size

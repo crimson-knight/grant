@@ -721,6 +721,7 @@ module Grant::Querying
       adapter.exists? quoted_table_name, clause, params
     end
 
+    # collar: none, find_by and find_sole_by call it. decimal_key_lookup_spec.cr checks the original spelling on a miss.
     private def build_find_by_clause(criteria : Grant::ModelArgs)
       keys = criteria.keys
       criteria_hash = Hash(Symbol | String, Grant::Columns::Type).new

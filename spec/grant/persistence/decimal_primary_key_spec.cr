@@ -424,6 +424,16 @@ describe "a decimal primary key on #{CURRENT_ADAPTER}" do
       end
     end
 
+    it "matches each part of a tuple and keeps the requested order" do
+      keys = [{"20", 1_i64}, {"1.011", 1_i64}, {"0.200", 1_i64}, {"20.0", 1_i64}]
+      KeyPair.all.find_keys(keys).map(&.label).should eq(["20.00", "0.20", "20.00"])
+      expect_raises(Grant::Querying::NotFound, "(1.011, 1)") { KeyPair.all.find_keys!(keys) }
+      {Grant::Query::TupleStrategy::RowValue, Grant::Query::TupleStrategy::OrExpansion}.each do |strategy|
+        KeyPair.all.where_keys(keys.first(2), strategy).to_a.map(&.label).should eq(["20.00"])
+        KeyPair.all.where_not_tuples({:price, :place}, keys.first(2), strategy).to_a.map(&.label).should eq(["0.20"])
+      end
+    end
+
     it "excludes only the named pair" do
       pair = KeyPair.find_by!(label: "20.00")
       KeyPair.all.excluding(pair).to_a.map(&.label).should eq(["0.20"])

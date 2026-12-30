@@ -117,7 +117,7 @@ class Grant::AssociationCollection(Owner, Target)
   def find(value) : Target?
     record = if records = memory_records
                key = Target.__key_identity(value) || return
-               records.find { |item| Target.__key_identity(item.primary_key_value) == key }
+               records.find { |record| Target.__key_identity(record.primary_key_value) == key }
              else
                adopt(scope.where(Target.primary_name, :eq, value.as(Grant::Columns::Type)).first)
              end
@@ -130,7 +130,7 @@ class Grant::AssociationCollection(Owner, Target)
   def find(ids : Array) : Array(Target)
     if records = memory_records
       wanted = ids.compact_map { |id| Target.__key_identity(id) }
-      wanted.compact_map { |key| records.find { |item| Target.__key_identity(item.primary_key_value) == key } }
+      wanted.compact_map { |key| records.find { |record| Target.__key_identity(record.primary_key_value) == key } }
     else
       adopt(scope.find(ids))
     end
@@ -147,6 +147,7 @@ class Grant::AssociationCollection(Owner, Target)
 
   # Like `find(ids)`, raising `Grant::Querying::NotFound` naming every key that
   # has no record in the association.
+  # collar: none, collection list lookup calls it. decimal_key_lookup_spec.cr checks missing IDs in input order.
   def find!(ids : Array) : Array(Target)
     found = find(ids)
     if found.size != ids.size

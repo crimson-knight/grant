@@ -102,6 +102,7 @@ class Grant::LoadedAssociationCollection(Owner, Target)
     find_by(**args) || raise Grant::Querying::NotFound.new("No record found where #{args.map { |key, value| "#{key} = #{value}" }.join(" and ")}")
   end
 
+  # collar: none, loaded association filtering calls it. decimal_key_lookup_spec.cr checks loaded predicates.
   def where(**args)
     filtered = @records.select do |record|
       args.to_h.all? { |key, value| Target.__matches_key?(key.to_s, record.read_attribute(key.to_s), value) }
@@ -137,6 +138,7 @@ class Grant::LoadedAssociationCollection(Owner, Target)
     record
   end
 
+  # collar: none, loaded collection append calls it. decimal_key_lookup_spec.cr checks the foreign key assigned to each member.
   def <<(record : Target) : self
     association_owner = owner
     owner_value = association_owner.__read_key(primary_key)
@@ -231,6 +233,7 @@ class Grant::LoadedAssociationCollection(Owner, Target)
     self
   end
 
+  # collar: none, loaded collection build and append call it. decimal_key_lookup_spec.cr checks the child key after assignment.
   private def assign_to_owner(record : Target) : Nil
     association_owner = owner
     record.write_attribute(foreign_key, association_owner.__read_key(primary_key))

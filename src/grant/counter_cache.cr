@@ -120,6 +120,7 @@ module Grant::CounterCache
     # ```
     # User.reset_counters(1, :posts)
     # ```
+    # collar: none, the model counter API calls it. decimal_key_lookup_spec.cr checks the correlated comparison.
     def reset_counters(id : Grant::Querying::IdValue, *associations : Symbol, touch : Bool | Symbol | Array(Symbol) = false) : Int64
       guard_writes!
       updated = 0_i64

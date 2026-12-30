@@ -83,6 +83,7 @@ module Grant::Query::DecimalReading
 
     # A key matches only if the destination can store the amount exactly.
     # Nil signals a miss. Callers handle explicit SQL NULL separately.
+    # collar: none, model key binding calls it. decimal_key_lookup_spec.cr checks exact limits and inexact misses.
     def stored_key(value : Grant::Columns::Type, on_sqlite : Bool) : Grant::Columns::Type
       return value unless kind.fixed?
       amount = if value.is_a?(Grant::Decimal128)
@@ -128,6 +129,7 @@ module Grant::Query::DecimalReading
   end
 
   # Checks a column pair only when SQL compares the stored values directly.
+  # collar: none, joins and through subqueries call it. decimal_key_lookup_spec.cr checks both declarations in the error.
   def self.check_key_pair(left : Grant::Base.class, column : String?, right : Grant::Base.class, other : String?) : Nil
     return unless column && other
     first = left.__decimal_declaration(column, decimal_only: true)

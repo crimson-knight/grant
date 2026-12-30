@@ -185,7 +185,12 @@ class Grant::Query::Builder(Model)
       elsif item.nil?
         has_nil = true
       else
-        scalars << Model.__decimal_operand(field, item)
+        if Model.__decimal_lookup?(field)
+          bound = Model.__stored_key(field, item)
+          scalars << bound unless bound.nil?
+        else
+          scalars << Model.__decimal_operand(field, item)
+        end
       end
     end
 
@@ -281,12 +286,8 @@ class Grant::Query::Builder(Model)
   # collar: none, the named association filters call it. decimal_primary_key_spec.cr checks one owner and a list.
   private def add_association_condition(join : Symbol, name : String, value) : Nil
     reflection = Grant::AssociationRegistry.reflection(Model.name, name) || raise Grant::AssociationNotFoundError.new(Model.name, name)
-    entries = association_key_entries(value)
     foreign_key = reflection.foreign_key
-    entries = entries.compact_map do |key, type|
-      bound = Model.__stored_key(foreign_key, key)
-      {bound, type} unless bound.nil? && !key.nil?
-    end
+    entries = association_key_entries(foreign_key, value)
 
     if entries.empty?
       own_where_fields << {join: join, stmt: "1=0", value: nil.as(Grant::Columns::Type)}
@@ -343,15 +344,18 @@ class Grant::Query::Builder(Model)
   # Foreign key and polymorphic type name for each value passed under an
   # association name: a record contributes its primary key and class name, a
   # scalar or nil is taken as the key itself.
-  private def association_key_entries(value) : Array(Tuple(Grant::Columns::Type, String?))
+  private def association_key_entries(foreign_key : String, value) : Array(Tuple(Grant::Columns::Type, String?))
     entries = [] of Tuple(Grant::Columns::Type, String?)
     if value.is_a?(Array)
-      value.each { |item| entries.concat(association_key_entries(item)) }
+      value.each { |member| entries.concat(association_key_entries(foreign_key, member)) }
     elsif value.is_a?(Grant::Base)
       key_name = value.class.primary_name || raise ArgumentError.new("#{value.class.name} has no primary key to match an association against")
-      entries << {value.read_attribute(key_name).as(Grant::Columns::Type), value.class.polymorphic_name}
+      key = value.read_attribute(key_name)
+      bound = Model.__stored_key(foreign_key, key)
+      entries << {bound, value.class.polymorphic_name} if key.nil? || !bound.nil?
     elsif value.is_a?(Grant::Columns::Type)
-      entries << {value, nil.as(String?)}
+      bound = Model.__stored_key(foreign_key, value)
+      entries << {bound, nil.as(String?)} if value.nil? || !bound.nil?
     else
       raise ArgumentError.new("Cannot compare an association with a #{value.class.name}")
     end

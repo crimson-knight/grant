@@ -140,6 +140,7 @@ module Grant::Normalization
 
     # Matches submitted IDs to loaded rows, including form values.
     # :nodoc:
+    # collar: none, list and collection finders call it. decimal_key_lookup_spec.cr checks spelling and order.
     def __key_identity(value : Grant::Columns::Type) : Grant::Columns::Type
       {% begin %}
         {% pk = @type.instance_vars.find { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:primary] } %}
@@ -158,17 +159,22 @@ module Grant::Normalization
     # Keeps the strict comparison contract of ordinary narrow amount columns.
     # :nodoc:
     def __decimal_lookup?(field : String) : Bool
-      shape = Grant::Query::DecimalReading.declaration(self, field)
+      if field.includes?('.')
+        qualifier, _, column = field.rpartition('.')
+        model = qualifier == table_name ? self : Grant::Query::JoinedColumns.model_for(name, qualifier)
+        return false unless model
+      else
+        column = field
+        model = self
+      end
+      shape = model.__decimal_declaration(column, decimal_only: true)
       return false unless shape.kind.fixed?
-      return true if shape.text_on_sqlite?
-      qualifier, _, column = field.rpartition('.')
-      model = qualifier.empty? || qualifier == table_name ? self : Grant::Query::JoinedColumns.model_for(name, qualifier)
-      return false unless model
-      column == model.primary_name || Grant::AssociationRegistry.key_column?(model.name, column)
+      shape.text_on_sqlite? || column == model.primary_name || Grant::AssociationRegistry.key_column?(model.name, column)
     end
 
     # Checks equality in a loaded association without equating a miss with NULL.
     # :nodoc:
+    # collar: none, loaded collection filters call it. decimal_key_lookup_spec.cr checks NULL and equivalent amounts.
     def __matches_key?(field : String, actual : Grant::Columns::Type, requested : Grant::Columns::Type) : Bool
       return actual.nil? && requested.nil? if actual.nil? || requested.nil?
       return actual == requested unless __decimal_declaration(field).kind.fixed?
@@ -198,9 +204,9 @@ module Grant::Normalization
       if value.is_a?(Array) && shape.kind.fixed? && __decimal_lookup?(field)
         on_sqlite = decimal_sqlite?
         if shape.integer_on_sqlite? && on_sqlite
-          return value.compact_map { |item| shape.stored_key(item, true).as?(Int64) if item.is_a?(Grant::Columns::Type) }
+          return value.compact_map { |key| shape.stored_key(key, true).as?(Int64) if key.is_a?(Grant::Columns::Type) }
         end
-        return value.compact_map { |item| shape.stored_key(item, on_sqlite).as?(String) if item.is_a?(Grant::Columns::Type) }
+        return value.compact_map { |key| shape.stored_key(key, on_sqlite).as?(String) if key.is_a?(Grant::Columns::Type) }
       end
       if shape.integer_on_sqlite?
         on_sqlite = decimal_sqlite?

@@ -161,6 +161,7 @@ class Grant::AssociationCollection(Owner, Target)
   end
 
   # :ditto:
+  # collar: none, loaded collection lookups call it. decimal_key_lookup_spec.cr checks loaded criteria against the target key.
   def find_by(args : Grant::ModelArgs) : Target?
     record = if records = memory_records
                records.find do |record|
@@ -400,6 +401,7 @@ class Grant::AssociationCollection(Owner, Target)
     self
   end
 
+  # collar: none, ids= and replace call it. decimal_key_lookup_spec.cr checks the exact members removed when IDs are replaced.
   private def apply_difference(wanted : Array(Target)) : Nil
     current = ids
     current_keys = current.map { |key| Target.__key_identity(key) }
@@ -438,6 +440,7 @@ class Grant::AssociationCollection(Owner, Target)
   end
 
   # Drops blank and duplicate ids, keeping the first spelling of each.
+  # collar: none, ids= and nested assignment calls it. decimal_key_lookup_spec.cr checks equivalent decimal IDs in one list.
   def normalize_ids(list : Array) : Array(Grant::Columns::Type)
     seen = Set(Grant::Columns::Type).new
     result = [] of Grant::Columns::Type
@@ -452,6 +455,7 @@ class Grant::AssociationCollection(Owner, Target)
 
   # The records for *keys*, found with one `IN` query. Raises
   # `Grant::RecordNotFound` when any key has no row.
+  # collar: none, ids= and delete call it. decimal_key_lookup_spec.cr checks lookup before association writes.
   def records_for_ids!(keys : Array(Grant::Columns::Type)) : Array(Target)
     return [] of Target if keys.empty?
 
@@ -468,6 +472,7 @@ class Grant::AssociationCollection(Owner, Target)
   # raising for a missing one: read from the loaded records when the collection
   # is loaded, otherwise found with one `WHERE pk IN (...)` query scoped to the
   # owner. `accepts_nested_attributes_for` uses it to check submitted ids.
+  # collar: none, nested assignment calls it. decimal_key_lookup_spec.cr checks the loaded and queried member paths.
   def records_for_ids(keys : Array(Grant::Columns::Type)) : Array(Target)
     return [] of Target if keys.empty?
 
@@ -484,6 +489,7 @@ class Grant::AssociationCollection(Owner, Target)
   # collection, whose source association on the join model is *source_name*.
   #
   # :nodoc:
+  # collar: none, through collections call it. through_writers_spec.cr checks join row inserts and removals.
   def through_writer(source_name : String, source_type : String? = nil) : Grant::Associations::ThroughWriter
     if @through
       raise Grant::Associations::ThroughWriteError.new("Cannot write through #{Owner.name}##{@association_name}: a nested has_many :through is read-only")
@@ -516,6 +522,7 @@ class Grant::AssociationCollection(Owner, Target)
     Grant::Associations::ThroughWriter.new(target_key, insert, remove)
   end
 
+  # collar: none, through_writer calls it. through_writers_spec.cr checks source and owner columns.
   private def through_columns(source_name : String, source_type : String?) : Tuple(String, String, String?)
     # A polymorphic source (`source_type:`) writes its type next to the key.
     type_column = nil.as(String?)
@@ -738,6 +745,7 @@ class Grant::AssociationCollection(Owner, Target)
   end
 
   # Points a single record at the owner and saves it when needed.
+  # collar: none, concat and append call it. collection_build_create_spec.cr checks appending a child.
   private def attach_direct(record : Target) : Nil
     key_changed = record.__read_key(@foreign_key.to_s) != owner_key
     if key_changed && !owner_key.nil?
@@ -772,6 +780,7 @@ class Grant::AssociationCollection(Owner, Target)
   end
 
   # Saves unsaved targets and inserts the join rows, in one transaction.
+  # collar: none, concat_through and save_pending call it. through_writers_spec.cr checks transferring target keys.
   private def persist_through(records : Array(Target), bang : Bool) : Nil
     writer = through_writer
     keys = [] of Grant::Columns::Type
@@ -790,6 +799,7 @@ class Grant::AssociationCollection(Owner, Target)
 
   # Removes the records with primary keys *keys* without loading them, unless a
   # remove hook is declared and needs the records.
+  # collar: none, apply_difference calls it. collection_ids_spec.cr checks removing the right loaded IDs.
   private def remove_by_keys(keys : Array(Grant::Columns::Type)) : Nil
     return if keys.empty?
 
@@ -945,6 +955,7 @@ class Grant::AssociationCollection(Owner, Target)
     owner.__counter_adjust_in_memory(column, delta)
   end
 
+  # collar: none, delete and destroy call it. decimal_key_lookup_spec.cr checks membership at another scale.
   private def member?(record : Target) : Bool
     return true if @loaded_records.try(&.includes?(record))
     return false unless record.__read_key(@foreign_key.to_s) == owner_key
