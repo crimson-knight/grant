@@ -151,13 +151,14 @@ module Grant::CounterCache
     end
 
     # Adds *by* (default `1`) to *column* of the row with primary key *id* with
-    # one atomic `col = col + n` UPDATE. Returns the number of rows changed.
-    def increment_counter(column : Symbol | String, id : Grant::Querying::IdValue, by : Int32 = 1, touch : Bool | Symbol | Array(Symbol) = false) : Int64
+    # one atomic UPDATE per batch. Accepts a whole composite key or an array
+    # of ordered key tuples. Returns the number of rows changed.
+    def increment_counter(column : Symbol | String, id : Grant::Querying::IdValue | Tuple | NamedTuple | Array(Tuple), by : Int32 = 1, touch : Bool | Symbol | Array(Symbol) = false) : Int64
       update_counters(id, {column => by}, touch)
     end
 
     # Subtracts *by* (default `1`) from *column*; see `increment_counter`.
-    def decrement_counter(column : Symbol | String, id : Grant::Querying::IdValue, by : Int32 = 1, touch : Bool | Symbol | Array(Symbol) = false) : Int64
+    def decrement_counter(column : Symbol | String, id : Grant::Querying::IdValue | Tuple | NamedTuple | Array(Tuple), by : Int32 = 1, touch : Bool | Symbol | Array(Symbol) = false) : Int64
       update_counters(id, {column => -by.to_i64}, touch)
     end
 

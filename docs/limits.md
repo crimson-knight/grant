@@ -143,7 +143,20 @@ On SQLite the amount, rounded to the scale for validation, must fit Int64 if who
 
 SQLite adds in floating point when the scale is missing or outside 0–15, so 10.1 + 0.2 stores 10.299999999999999. Declare a scale of 2 for an exact 10.30. A pending edit of a very large value can lose a cent the same way: 1000000000000000 set to null, plus 0.01, stores 0. At scale 2 it stores 0.01.
 
-`increment` and `decrement` change memory. Their `!` forms also write the counter, including a pending edit to that decimal. Other edits stay pending. A later save leaves the written counter alone, unless the model sets `partial_updates false` and so writes every column. Use the declared spelling. A case variant raises `ArgumentError`. On a composite key, use `increment!` or `decrement!` on the record. The three class calls reject a partial key with `ArgumentError`.
+`increment` and `decrement` change memory. Their `!` forms also write the counter, including a pending edit to that decimal. Other edits stay pending. A later save leaves the written counter alone, unless the model sets `partial_updates false` and so writes every column. Use the declared spelling. A case variant raises `ArgumentError`.
+
+For a model with `composite_primary_key shop_id, code`, all three class calls accept an ordered tuple, a named tuple with both columns, or an array of ordered tuples.
+
+```crystal
+keys = [{1, "a"}, {2, "b"}]
+CounterLine.update_counters(keys, {:n => 3})
+CounterLine.increment_counter(:n, keys, by: 2)
+CounterLine.decrement_counter(:n, keys)
+```
+
+The result is the affected row count. An empty list returns zero without SQL. A scalar, wrong tuple size, missing column or nil part raises `ArgumentError` naming the key columns before the first statement, even when the bad key comes last.
+
+Each batch contains at most `Grant.settings.in_clause_limit` whole keys. Grant subtracts the scope, counter and timestamp binds from the adapter budget (32,766 on SQLite, 32,767 on PostgreSQL and 65,535 on MySQL). PostgreSQL batches also stop at 1,000 tuples to bound parser stack use. Like single-ID lists, each batch runs as a separate atomic update. Use a transaction around the call if every batch must succeed together.
 
 | Call | Supported amounts for exact sums |
 |---|---|
