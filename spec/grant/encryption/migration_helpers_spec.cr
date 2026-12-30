@@ -20,7 +20,23 @@ class MigEncLegacy < Grant::Base
   encrypts :ssn
 end
 
+# Ends a batch walk that never reaches its last row: the helpers quote the key
+# for each batch, and a walk over four rows needs far fewer than 2,000 names.
+module MigEncStepLimit
+  macro included
+    class_property names_left = 2_000_u16
+
+    def self.quote(name : String) : String
+      raise "the batch walk repeats its rows" if names_left.zero?
+      self.names_left -= 1
+      super
+    end
+  end
+end
+
 class MigEncDecimalKey < Grant::Base
+  include MigEncStepLimit
+
   connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
   table mig_enc_decimal_keys
 
@@ -30,6 +46,8 @@ end
 
 # SQLite keeps this key as text, the one above as whole hundredths.
 class MigEncWideDecimalKey < Grant::Base
+  include MigEncStepLimit
+
   connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
   table mig_enc_wide_decimal_keys
 
@@ -49,6 +67,7 @@ def mig_enc_with_decimal_keys(model : Grant::Base.class, precision : UInt8, & : 
   mig_enc_exec("DROP TABLE IF EXISTS #{model.table_name}")
   mig_enc_exec("CREATE TABLE #{model.table_name} (code #{type} PRIMARY KEY, ssn VARCHAR(255))")
   stored.each_with_index { |code, index| mig_enc_exec("INSERT INTO #{model.table_name} VALUES (#{code}, 'ssn #{MIG_ENC_DECIMAL_CODES[index]}')") }
+  model.names_left = 2_000_u16 if model.responds_to?(:names_left=)
   yield
 ensure
   mig_enc_exec("DROP TABLE IF EXISTS #{model.table_name}")

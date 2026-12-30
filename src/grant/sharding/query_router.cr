@@ -70,6 +70,8 @@ module Grant::Sharding
       key_names = @shard_config.key_column_names
       # Need all declared keys present to resolve deterministically.
       return unless key_names.all? { |name| shard_keys.has_key?(name) }
+      # A record is placed by the text of its amount, and 1.5 equals 1.50.
+      return if key_names.any? { |name| decimal_key?(name) }
 
       values = key_names.map { |name| shard_keys[name] }
 
@@ -87,6 +89,12 @@ module Grant::Sharding
       end
     end
 
+    # Whether *name* is declared as Grant::Decimal128 or Grant::Money. A query on
+    # such a key visits every shard.
+    private def decimal_key?(name : String) : Bool
+      Grant::Query::DecimalReading.declaration(@model, name).kind.fixed?
+    end
+
     # Prunes the shards a `where` on the first shard-key column can reach:
     # `>=`, `>`, `<=`, `<` (alone or together), a `Range` (inclusive or
     # exclusive, begin- or endless), `BETWEEN`, and the `>= ? AND <= ?` form.
@@ -101,6 +109,8 @@ module Grant::Sharding
       return unless resolver
       key_name = @shard_config.key_column_names.first?
       return unless key_name
+      # Ranges hold text or integers, and a decimal is neither.
+      return if decimal_key?(key_name)
       return if query.where_fields.any? { |condition| condition[:join] != :and }
 
       pruned = nil.as(Array(Symbol)?)
