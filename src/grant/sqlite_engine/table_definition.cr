@@ -135,6 +135,15 @@ module Grant::SQLiteEngine
       kept
     end
 
+    # Looks up a one-based automatic index suffix before converting it
+    # to an array offset. A corrupt suffix can exceed the host array range.
+    # collar: none, automatic_index_spec.cr covers the two slots and invalid suffixes
+    def automatic_index_terms(index_name : String) : Array(IndexDefinition::KeyTerm)?
+      number = index_name.rpartition('_').last.to_u32?
+      return unless number && number > 0_u32 && number <= @list_of_unique_constraint_terms.size
+      @list_of_unique_constraint_terms[number - 1_u32]?
+    end
+
     # Index of the column named *column_name* (case-insensitive), or nil.
     def column_index(column_name : String) : Int32?
       @list_of_columns.index { |column| SQL::Name.same?(column.column_name, column_name) }

@@ -525,8 +525,10 @@ module Grant::SQLiteEngine
       indexes = current_schema.list_of_indexes.select { |index| index.table_name.compare(entry.object_name, case_insensitive: true) == 0 }
       # An older file may lack a tree for a differently collated key.
       # Writing through the remaining trees would silently allow duplicates.
-      expected = definition.list_of_unique_constraints.size - (definition.without_rowid? ? 1 : 0)
-      if indexes.count(&.sql.nil?) < expected
+      expected = definition.list_of_unique_constraints.size.to_u32
+      present = indexes.count(&.sql.nil?).to_u32
+      present += 1_u32 if definition.without_rowid?
+      if present < expected
         raise CorruptDatabase.new("missing automatic index for #{entry.object_name}", 1_u32)
       end
       layouts = indexes.map { |index| IndexLayout.build(index, definition, text_encoding) }

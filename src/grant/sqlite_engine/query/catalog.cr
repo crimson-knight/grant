@@ -278,9 +278,7 @@ module Grant::SQLiteEngine::Query
     # collar: none, index_info calls it in automatic_index_differential_spec.cr
     private def self.automatic_collations(definition : TableDefinition, layout : IndexLayout) : Array(String)?
       return if layout.entry.sql
-      number = layout.entry.object_name.rpartition('_').last.to_i?
-      terms = number && number > 0 ? definition.list_of_unique_constraint_terms[number - 1]? : nil
-      return unless terms
+      terms = definition.automatic_index_terms(layout.entry.object_name) || return
       list = terms.map_with_index do |term, offset|
         term.collation || definition.list_of_columns[layout.list_of_key_positions[offset]].collation
       end

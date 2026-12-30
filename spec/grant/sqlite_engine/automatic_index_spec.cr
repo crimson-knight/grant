@@ -290,6 +290,21 @@ describe Grant::SQLiteEngine::SQL::AutomaticKey do
     schema.index_record_affinities(index).should eq([Grant::SQLiteEngine::Affinity::Text, Grant::SQLiteEngine::Affinity::Text])
   end
 
+  it "reads the first and last automatic slots and refuses missing, zero, past-end and overflowing numbers" do
+    table = AutomaticIndexWalk::Table.parse("CREATE TABLE p(a UNIQUE, b UNIQUE)")
+    table.automatic_index_terms("sqlite_autoindex_p_1").should eq(table.list_of_unique_constraint_terms.first)
+    table.automatic_index_terms("sqlite_autoindex_p_2").should eq(table.list_of_unique_constraint_terms.last)
+    {"", "x", "-1", "0", "3", "2147483648", "4294967295", "4294967296"}.each do |suffix|
+      index_name = "sqlite_autoindex_p_#{suffix}"
+      table.automatic_index_terms(index_name).should be_nil
+      entry = Grant::SQLiteEngine::SchemaEntry.new("index", index_name, "p", 3_u32, nil)
+      message = "database disk image is malformed: page 1: automatic index #{index_name} matches no constraint of p"
+      expect_raises(Grant::SQLiteEngine::CorruptDatabase, message) do
+        Grant::SQLiteEngine::IndexLayout.build(entry, table, Grant::SQLiteEngine::TextEncoding::UTF8)
+      end
+    end
+  end
+
   it "bounds allocation for deciding an already resolved pair" do
     left = AutomaticIndexWalk::Key.new([{"a", "binary"}], nil)
     right = AutomaticIndexWalk::Key.new([{"a", "nocase"}], nil)

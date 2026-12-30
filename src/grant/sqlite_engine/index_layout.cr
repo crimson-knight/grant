@@ -146,8 +146,7 @@ module Grant::SQLiteEngine
         definition = IndexDefinition.parse(sql)
         return {definition.list_of_key_terms, definition.unique?, definition.partial?}
       end
-      number = entry.object_name.rpartition('_').last.to_i?
-      terms = number && number > 0 ? table.list_of_unique_constraint_terms[number - 1]? : nil
+      terms = table.automatic_index_terms(entry.object_name)
       raise CorruptDatabase.new("automatic index #{entry.object_name} matches no constraint of #{table.table_name}", 1_u32) unless terms
       {terms, true, false}
     end

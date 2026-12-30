@@ -1543,9 +1543,9 @@ module Grant::SQLiteEngine::Query
         return if position == IndexLayout::EXPRESSION
         return unless comparator.list_of_key_columns[term].collation == parent_info.list_of_collations[position]
         column_name = parent_info.list_of_column_names[position]
-        offset = names.index { |name| SQL::Name.same?(name, column_name) }
+        offset = names.index { |name| SQL::Name.same?(name, column_name) }.try(&.to_u16)
         return unless offset
-        offsets << offset.to_u16
+        offsets << offset
       end
       offsets
     end

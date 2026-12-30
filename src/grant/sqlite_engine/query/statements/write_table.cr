@@ -112,7 +112,7 @@ module Grant::SQLiteEngine::Query
     getter primary_key_conflict = ConflictAction::Default
     # Where a WITHOUT ROWID table's PRIMARY KEY sits in `list_of_indexes`'
     # check order: C checks it as the index it was created as.
-    getter primary_key_position = 0
+    getter primary_key_position = 0_u32
 
     # The order unique keys are checked in without an upsert: every index,
     # with nil standing for a WITHOUT ROWID table's PRIMARY KEY.
@@ -151,7 +151,7 @@ module Grant::SQLiteEngine::Query
       # list and keeps the REPLACE indexes at the end. An index moves there
       # when a constraint makes it REPLACE, ahead of the ones already there.
       replacing, others = rules.reverse.partition(&.conflict.replace?)
-      replacing.sort_by! { |rule| -(deciding_offset(list_of_keys, key_terms(rule.layout)) || 0) }
+      replacing.sort_by! { |rule| -(deciding_offset(list_of_keys, key_terms(rule.layout)) || 0_u32).to_i64 }
       @list_of_indexes = others + replacing
       @primary_key_position = primary_key_slot(others, replacing, list_of_keys) if without_rowid?
     end
@@ -161,23 +161,19 @@ module Grant::SQLiteEngine::Query
     # number sqlite_master lacks (its b-tree is the table's), so the indexes
     # created after it (higher numbers, then CREATE INDEX) are ahead of it.
     # A REPLACE key is ahead of the indexes that became REPLACE before it.
-    private def primary_key_slot(others : Array(IndexRule), replacing : Array(IndexRule), list_of_keys : Array(KeyConstraint)) : Int32
+    private def primary_key_slot(others : Array(IndexRule), replacing : Array(IndexRule), list_of_keys : Array(KeyConstraint)) : UInt32
       if @primary_key_conflict.replace? && (key = list_of_keys.find(&.primary_key?))
-        decided = deciding_offset(list_of_keys, key.list_of_terms) || 0
-        newer = replacing.count { |rule| (deciding_offset(list_of_keys, key_terms(rule.layout)) || 0) > decided }
-        return others.size + newer
+        decided = deciding_offset(list_of_keys, key.list_of_terms) || 0_u32
+        newer = replacing.count { |rule| (deciding_offset(list_of_keys, key_terms(rule.layout)) || 0_u32) > decided }.to_u32
+        return others.size.to_u32 + newer
       end
       prefix = "sqlite_autoindex_#{name}_"
-      numbers = (others + replacing).compact_map do |rule|
-        object_name = rule.layout.entry.object_name
-        object_name.starts_with?(prefix) ? object_name[prefix.size..].to_i? : nil
-      end.to_set
-      key_number = (1..).find { |number| !numbers.includes?(number) } || 1
+      key_number = definition.primary_index_number || raise SchemaError.new("PRIMARY KEY missing on table #{name}")
       others.count do |rule|
         object_name = rule.layout.entry.object_name
-        number = object_name.starts_with?(prefix) ? object_name[prefix.size..].to_i? : nil
+        number = object_name.starts_with?(prefix) ? object_name[prefix.size..].to_u32? : nil
         number.nil? || number > key_number
-      end
+      end.to_u32
     end
 
     def name : String
@@ -369,8 +365,8 @@ module Grant::SQLiteEngine::Query
     # *terms* its conflict action: constraints with the same terms share one
     # index, which takes the first ON CONFLICT clause any of them writes. Nil
     # when none writes one.
-    private def deciding_offset(list_of_keys : Array(KeyConstraint), terms : Array({Int32, Collation})) : Int32?
-      list_of_keys.index { |constraint| !constraint.conflict.default? && constraint.list_of_terms == terms }
+    private def deciding_offset(list_of_keys : Array(KeyConstraint), terms : Array({Int32, Collation})) : UInt32?
+      list_of_keys.index { |constraint| !constraint.conflict.default? && constraint.list_of_terms == terms }.try(&.to_u32)
     end
 
     # The conflict action of the index the constraints on *terms* share.

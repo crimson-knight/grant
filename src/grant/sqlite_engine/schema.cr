@@ -122,8 +122,7 @@ module Grant::SQLiteEngine
       end
       # Automatic indexes are named sqlite_autoindex_<table>_<n>, numbered in
       # the order their constraints appear.
-      number = index_entry.object_name.rpartition('_').last.to_i?
-      terms = number && number > 0 ? table.list_of_unique_constraint_terms[number - 1]? : nil
+      terms = table.automatic_index_terms(index_entry.object_name)
       terms || [] of IndexDefinition::KeyTerm
     end
 
