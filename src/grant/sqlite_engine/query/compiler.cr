@@ -924,6 +924,7 @@ module Grant::SQLiteEngine::Query
       if table = column.table
         entry = entries.find { |candidate| candidate.match_name.compare(table.value, case_insensitive: true) == 0 }
         raise SQLError.new("no such table: #{table.value}") unless entry
+        @session.schema_edit.try(&.bound_qualifier(table, entry))
         entry.visible_column_count.times { |index| append_column(entry, index, context, expanded, result_columns) }
         return
       end

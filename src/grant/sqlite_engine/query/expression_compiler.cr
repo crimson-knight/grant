@@ -256,7 +256,7 @@ module Grant::SQLiteEngine::Query
       end
       current = context
       while current
-        if found = resolve_in(current, reference.column, table_name, schema_database)
+        if found = resolve_in(current, reference, table_name, schema_database)
           mark_correlated(context, current, found)
           return found
         end
@@ -296,9 +296,7 @@ module Grant::SQLiteEngine::Query
         current = current.hides_outer_names? ? nil : current.parent
       end
       if table_name.nil? && reference.column.text.starts_with?('"')
-        # SQLite's double-quoted string literal fallback (DQS).
-        @session.column_rename.try(&.literal(reference.column))
-        return ConstantExpr.new(column_name)
+        return double_quoted_text(reference.column)
       end
       if table_name.nil?
         # sqlite3ExprIdToTrueFalse: an unresolved TRUE or FALSE is 1 or 0.
@@ -309,6 +307,13 @@ module Grant::SQLiteEngine::Query
         end
       end
       unresolved_column(schema_name, table_name, column_name)
+    end
+
+    private def double_quoted_text(column : SQL::Name) : ConstantExpr
+      raise SQLError.new(SchemaAlteration.no_such_column(column.text)) if @session.checking_drop_view?
+      @session.schema_edit.try(&.literal(column))
+      @session.column_rename.try(&.literal(column))
+      ConstantExpr.new(column.value)
     end
 
     private def unresolved_column(schema_name : String?, table_name : String?, column_name : String) : NoReturn
@@ -347,8 +352,9 @@ module Grant::SQLiteEngine::Query
     end
 
     # lookupName within one query level.
-    private def resolve_in(context : QueryContext, column : SQL::Name, table_name : String?,
+    private def resolve_in(context : QueryContext, reference : SQL::ColumnReference, table_name : String?,
                            schema_database : Database? = nil) : Expr?
+      column = reference.column
       column_name = column.value
       # One pass over the FROM entries, with no list of candidates or
       # matches: every statement resolves each of its column names here.
@@ -363,6 +369,7 @@ module Grant::SQLiteEngine::Query
           # rowid only after it has tried `excluded`.
           next if match && entry.excluded_row?
           table = entry.table
+          reference.table.try { |name| @session.schema_edit.try(&.bound_qualifier(name, entry)) }
           @session.column_rename.try(&.bound(column, entry, index.to_u32))
           found = table && table.rowid_alias == index ? rowid_expression(entry) : column_expression(entry, index)
           ambiguous = true if match
@@ -385,6 +392,7 @@ module Grant::SQLiteEngine::Query
           with_rowid = entry
         end
         if with_rowid
+          reference.table.try { |name| @session.schema_edit.try(&.bound_qualifier(name, with_rowid)) }
           @session.column_rename.try(&.bound(column, with_rowid, nil))
           return rowid_expression(with_rowid)
         end
