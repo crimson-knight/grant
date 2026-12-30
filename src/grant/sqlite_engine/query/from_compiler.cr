@@ -54,6 +54,7 @@ module Grant::SQLiteEngine::Query
           raise SQLError.new("a NATURAL join may not have an ON or USING clause")
         end
         entry, source = compile_source(item.source, context)
+        @session.schema_edit.try(&.from_entry(item.source, entry))
         if errors = @list_of_column_errors
           @list_of_column_errors = nil
           (list_of_refused ||= [] of {FromEntry, SQL::FromItem, Array(ColumnError)}) << {entry, item, errors}
@@ -208,6 +209,7 @@ module Grant::SQLiteEngine::Query
           return {entry, MaterializedSource.new(slot, plan.producer, !plan.outer_slots.empty?).as(RowSource)}
         end
       end
+      schema ||= @session.schema_edit.try(&.fixed_schema)
       if schema && !@session.schema?(schema)
         raise SQLError.new("no such table: #{schema}.#{name}")
       end
