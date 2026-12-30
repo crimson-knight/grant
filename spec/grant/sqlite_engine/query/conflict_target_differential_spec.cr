@@ -79,6 +79,23 @@ describe Grant::SQLiteEngine::Query::Compiler do
         context.parent.should be_nil
       end
     end
+    context "at the boundary of the target database" do
+      it "finds the main table through its alias" do
+        with_target_session do |session|
+          session.prepare("INSERT INTO p AS q VALUES(1,'x') ON CONFLICT(main.q.a) DO NOTHING").step.should be_false
+        end
+      end
+    end
+
+    context "just past the boundary of the target database" do
+      it "names the full reference on an unknown schema" do
+        with_target_session do |session|
+          expect_raises(Grant::SQLiteEngine::SQLError, "no such column: other.q.a") do
+            session.prepare("INSERT INTO p AS q VALUES(1,'x') ON CONFLICT(other.q.a) DO NOTHING")
+          end
+        end
+      end
+    end
   end
 end
 

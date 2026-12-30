@@ -301,12 +301,24 @@ end
 
 describe Grant::SQLiteEngine::TableDefinition do
   describe "#automatic_index_terms" do
-    it "reads the first and last slots and refuses missing, zero, past-end and overflowing numbers" do
+    it "reads the first slot" do
       table = AutomaticIndexWalk::Table.parse("CREATE TABLE p(a UNIQUE, b UNIQUE)")
       table.automatic_index_terms("sqlite_autoindex_p_1").should eq(table.list_of_unique_constraint_terms.first)
-      table.automatic_index_terms("sqlite_autoindex_p_2").should eq(table.list_of_unique_constraint_terms.last)
-      {"", "x", "-1", "0", "3", "2147483648", "4294967295", "4294967296"}.each do |suffix|
-        table.automatic_index_terms("sqlite_autoindex_p_#{suffix}").should be_nil
+    end
+
+    context "at the boundary of the automatic index slots" do
+      it "reads the last slot" do
+        table = AutomaticIndexWalk::Table.parse("CREATE TABLE p(a UNIQUE, b UNIQUE)")
+        table.automatic_index_terms("sqlite_autoindex_p_2").should eq(table.list_of_unique_constraint_terms.last)
+      end
+    end
+
+    context "just past the boundary of the automatic index slots" do
+      it "refuses missing, zero, past-end and overflowing numbers" do
+        table = AutomaticIndexWalk::Table.parse("CREATE TABLE p(a UNIQUE, b UNIQUE)")
+        {"", "x", "-1", "0", "3", "2147483648", "4294967295", "4294967296"}.each do |suffix|
+          table.automatic_index_terms("sqlite_autoindex_p_#{suffix}").should be_nil
+        end
       end
     end
   end
