@@ -13,11 +13,15 @@ private def check_conflict(message : String, expected_callbacks : Array(String),
   EarlyExitDatabase.prepare do
     callbacks = ConflictNote.list_of_callbacks
     callbacks.clear
-    first = ConflictNote.with_connection { |raw| raw }
+    # Server pools can rotate idle connections. Give the next borrower just
+    # this one, and check its identity in case the pool discarded it.
+    Grant::ConnectionRegistry.establish_connection(database: "early_exit", adapter: EarlyExitDatabase::ADAPTER_CLASS,
+      url: EarlyExitDatabase.url, role: :primary, pool_size: 1, initial_pool_size: 1, max_idle_pool_size: 1)
+    first_id = 0_u64
     answer = "returned"
     statements = TransactionSqlRecorder.record do
       ConflictNote.with_connection do |raw|
-        raw.same?(first).should be_true
+        first_id = raw.object_id
         yield raw
       end
     rescue error
@@ -30,7 +34,7 @@ private def check_conflict(message : String, expected_callbacks : Array(String),
     ConflictNote.transaction_open?.should be_false
     ConflictNote.adapter.active_checkouts.should eq(0_u8)
     ConflictNote.with_connection do |next_raw|
-      next_raw.same?(first).should be_true
+      next_raw.object_id.should eq(first_id)
       next_raw.transaction { :ok }.should eq(:ok)
       ConflictNote.create!(body: "next")
     end
@@ -106,6 +110,18 @@ describe DB::Connection do
         end
       end
 
+      it "protects a manual Grant transaction from a raw block" do
+        check_conflict(GRANT_OPEN, ["rollback outer"]) do |raw|
+          handle = ConflictNote.connection.begin_transaction
+          begin
+            ConflictNote.create!(body: "outer")
+            raw.transaction { :inside }
+          ensure
+            handle.rollback
+          end
+        end
+      end
+
       it "protects a Grant savepoint from a raw handle" do
         check_conflict(GRANT_OPEN, ["rollback outer"]) do |raw|
           ConflictNote.transaction do
@@ -132,6 +148,19 @@ describe DB::Connection do
           end
           EarlyExitDatabase.stored.should eq(["outer"])
           ConflictNote.list_of_callbacks.should eq(["rollback inner", "commit outer"])
+        end
+      end
+
+      it "releases an unused deferred transaction on the same connection" do
+        EarlyExitDatabase.prepare do
+          ConflictNote.with_connection do |raw|
+            statements = TransactionSqlRecorder.record do
+              ConflictNote.transaction(Grant::Transaction::Options.new(lazy_begin: true)) { :unused }
+            end
+            statements.should be_empty
+            raw.transaction { :ok }.should eq(:ok)
+          end
+          EarlyExitDatabase.stored.should be_empty
         end
       end
 
