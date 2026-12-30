@@ -443,7 +443,7 @@ module Grant::SQLiteEngine::Query
     # The parser turns a single-quoted index key into a column reference.
     # Inside an expression a single-quoted value stays a literal.
     private def check_dropped_reference(expression : SQL::Expression, column_name : String, label : String) : Nil
-      expression.column_references.each do |reference|
+      expression.column_references.reverse_each do |reference|
         next unless reference.column.same?(column_name)
         message = if table = reference.table
                     "no such column: #{table.value}.#{reference.column.value}"

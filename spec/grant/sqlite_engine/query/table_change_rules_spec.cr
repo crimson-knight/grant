@@ -163,28 +163,25 @@ describe "ALTER TABLE name resolution" do
 
   # collar: none, a name either bound before the drop or fell back to text
   describe "#literal" do
-    it "keeps quoted text and refuses a real column in the same object" do
-      budget = TableChangeRules::Budget.new
-      table = "CREATE TABLE t(id, email, channel"
-      {"'email'", %("email"), "email", "[email]", "`email`", %("absent")}.each do |term|
-        {false, true}.each do |also|
-          expr = "channel <> #{term}" + (also ? " AND email IS NOT NULL" : "")
-          refused = also || !term.in?("'email'", %("absent"))
-          {
-            [table + ", CHECK(#{expr}))"],
-            [table + " CHECK(#{expr}))"],
-            [table + ")", "CREATE INDEX i ON t(channel) WHERE #{expr}"],
-            [table + ")", "CREATE INDEX i ON t((#{expr}))"],
-            [table + ")", "CREATE VIEW v AS SELECT id FROM t WHERE #{expr}"],
-          }.each do |setup|
-            budget.advance
+    table = "CREATE TABLE t(id, email, channel"
+    {"'email'", %("email"), "email", "[email]", "`email`", %("absent")}.each do |term|
+      {"channel <> #{term}", "channel <> #{term} AND email IS NOT NULL", "email IS NOT NULL AND channel <> #{term}"}.each do |expr|
+        refused = expr.includes?("IS NOT NULL") || !term.in?("'email'", %("absent"))
+        {
+          [table + ", CHECK(#{expr}))"],
+          [table + " CHECK(#{expr}))"],
+          [table + ")", "CREATE INDEX i ON t(channel) WHERE #{expr}"],
+          [table + ")", "CREATE INDEX i ON t((#{expr}))"],
+          [table + ")", "CREATE VIEW v AS SELECT id FROM t WHERE #{expr}"],
+        }.each do |setup|
+          it "keeps quoted text and refuses a real column in #{setup.last}" do
             reads = ["SELECT * FROM t"]
             reads << "SELECT * FROM v" if setup.last.starts_with?("CREATE VIEW")
-            TableChangeRules.compare(setup + ["INSERT INTO t VALUES(1, 'a', 'sms')"], TableChangeRules::DROP, reads, refused)
+            result = TableChangeRules.compare(setup + ["INSERT INTO t VALUES(1, 'a', 'sms')"], TableChangeRules::DROP, reads, refused)
+            result.starts_with?("error: ").should eq(refused)
           end
         end
       end
-      budget.steps.should eq(60_u16)
     end
   end
 
