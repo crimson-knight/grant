@@ -2,6 +2,8 @@ module Grant::SQLiteEngine::Query
   class Session
     # Collects bindings only while compiling a stored statement for ALTER TABLE.
     property schema_edit : SchemaEdit? = nil
+    # SQLite 3.55 keeps double-quoted strings off through view validation.
+    property? checking_drop_view = false
   end
 
   # Edits token identities from one parse. Expanded views have their own tokens,

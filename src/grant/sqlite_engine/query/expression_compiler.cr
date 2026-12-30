@@ -296,10 +296,7 @@ module Grant::SQLiteEngine::Query
         current = current.hides_outer_names? ? nil : current.parent
       end
       if table_name.nil? && reference.column.text.starts_with?('"')
-        # SQLite's double-quoted string literal fallback (DQS).
-        @session.schema_edit.try(&.literal(reference.column))
-        @session.column_rename.try(&.literal(reference.column))
-        return ConstantExpr.new(column_name)
+        return double_quoted_text(reference.column)
       end
       if table_name.nil?
         # sqlite3ExprIdToTrueFalse: an unresolved TRUE or FALSE is 1 or 0.
@@ -310,6 +307,13 @@ module Grant::SQLiteEngine::Query
         end
       end
       unresolved_column(schema_name, table_name, column_name)
+    end
+
+    private def double_quoted_text(column : SQL::Name) : ConstantExpr
+      raise SQLError.new(SchemaAlteration.no_such_column(column.text)) if @session.checking_drop_view?
+      @session.schema_edit.try(&.literal(column))
+      @session.column_rename.try(&.literal(column))
+      ConstantExpr.new(column.value)
     end
 
     private def unresolved_column(schema_name : String?, table_name : String?, column_name : String) : NoReturn

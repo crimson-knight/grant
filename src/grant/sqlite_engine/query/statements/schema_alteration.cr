@@ -430,8 +430,15 @@ module Grant::SQLiteEngine::Query
             raise SQLError.new("error in index #{entry.object_name} after drop column: no such column: #{missing}")
           end
         elsif entry.object_type == "view"
-          # An unresolved double-quoted name in a view still reads as text.
-          check_view(entry, "after drop column")
+          # renameTableTest in 3.51 restores DQS before sqlite3SelectPrep.
+          # In 3.55 the change lasts through the preparation of the view.
+          previous = @session.checking_drop_view?
+          begin
+            @session.checking_drop_view = Session::SQLITE_VERSION != "3.51.0"
+            check_view(entry, "after drop column")
+          ensure
+            @session.checking_drop_view = previous
+          end
         end
       end
     end

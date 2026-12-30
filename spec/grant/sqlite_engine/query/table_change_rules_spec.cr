@@ -50,6 +50,43 @@ private module TableChangeRules
     given[before + 1_u32]
   end
 
+  # In 3.51 renameTableTest restores DQS before preparing a view. In 3.55
+  # it restores DQS afterward. Compare each release to its literal answer,
+  # including the rows that distinguish a column from the fallback text.
+  def self.view_drop(run : Run, setup : Array(String), expression : String) : Nil
+    version = run.call("SELECT sqlite_version()")
+    strict = case version
+             when [%(["3.51.0"])] then false
+             when [%(["3.55.0"])] then true
+             else                      raise "unknown view drop rules for #{version}"
+             end
+    setup.each { |sql| run.call(sql).should eq([] of String) }
+    run.call("INSERT INTO t VALUES(1, 'a', 'sms'), (2, 'b', 'email')").should eq([] of String)
+    schema = "SELECT sql FROM sqlite_schema ORDER BY rowid"
+    original = setup.map { |sql| [sql].inspect }
+    rows = ["[1]", "[2]"]
+    run.call(schema).should eq(original)
+    run.call("SELECT * FROM v").should eq(rows)
+    run.call("BEGIN").should eq([] of String)
+    if strict || expression.includes?("IS NOT NULL")
+      column = if strict && expression.starts_with?("channel")
+                 %("email" - should this be a string literal in single-quotes?)
+               else
+                 "email"
+               end
+      run.call(DROP).should eq(Failure.new("error in view v after drop column: no such column: #{column}"))
+      run.call(schema).should eq(original)
+      run.call("SELECT * FROM v").should eq(rows)
+    else
+      run.call(DROP).should eq([] of String)
+      run.call(schema).should eq([["CREATE TABLE t(id, channel)"].inspect, [setup.last].inspect])
+      run.call("SELECT * FROM v").should eq(["[1]"])
+    end
+    run.call("ROLLBACK").should eq([] of String)
+    run.call(schema).should eq(original)
+    run.call("SELECT * FROM v").should eq(rows)
+  end
+
   # A finite product. Every case uses a new pair of databases.
   class Budget
     getter steps = 0_u16
@@ -174,13 +211,17 @@ describe "ALTER TABLE name resolution" do
           [table + ")", "CREATE VIEW v AS SELECT id FROM t WHERE #{expr}"],
         }.each do |setup|
           it "keeps quoted text and refuses a real column in #{setup.last}" do
-            reads = ["SELECT * FROM t"]
             view = setup.last.starts_with?("CREATE VIEW")
-            reads << "SELECT * FROM v" if view
-            text = term.in?("'email'", %("absent")) || (view && term == %("email"))
-            refused = expr.includes?("IS NOT NULL") || !text
-            result = TableChangeRules.compare(setup + ["INSERT INTO t VALUES(1, 'a', 'sms')"], TableChangeRules::DROP, reads, refused)
-            result.starts_with?("error: ").should eq(refused)
+            if view && term == %("email")
+              ColumnRenameWalk.in_c { |run| TableChangeRules.view_drop(run, setup, expr) }
+              ColumnRenameWalk.in_grant { |run| TableChangeRules.view_drop(run, setup, expr) }
+            else
+              reads = ["SELECT * FROM t"]
+              reads << "SELECT * FROM v" if view
+              refused = expr.includes?("IS NOT NULL") || !term.in?("'email'", %("absent"))
+              result = TableChangeRules.compare(setup + ["INSERT INTO t VALUES(1, 'a', 'sms')"], TableChangeRules::DROP, reads, refused)
+              result.starts_with?("error: ").should eq(refused)
+            end
           end
         end
       end
