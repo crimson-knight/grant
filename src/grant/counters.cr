@@ -2,9 +2,9 @@ require "./strict_annotations"
 require "./timestamps"
 
 # Atomic counter updates. `col = COALESCE(col, 0) + n` runs in the database, so
-# concurrent writers never lose an increment, and an id list is a single
-# `WHERE pk IN (...)` statement. A scaled `BigDecimal` column holds the exact decimal
-# afterward (see `Grant::Counters::DecimalColumn`).
+# concurrent writers never lose an increment, and each batch of ids is one
+# statement. Composite keys stay together within a batch.
+# A scaled `BigDecimal` column holds the exact decimal afterward (see `Grant::Counters::DecimalColumn`).
 #
 # ```
 # Post.update_counters(1, {:views_count => 1, :likes_count => -1})
@@ -13,13 +13,17 @@ require "./timestamps"
 module Grant::Counters
   MAX_IDS_PER_STATEMENT = 10_000
 
+  # A row-value IN can exhaust the PostgreSQL parser stack before it
+  # reaches the bind limit. Keep its tuple count within Grant's default.
+  PG_COUNTER_TUPLE_LIMIT = 1_000_u16
+
   # The complete row predicate and the number of whole keys per UPDATE.
   # :nodoc:
   record KeySelection, columns : Array(String), values : Array(Array(Grant::Columns::Type)), batch_size : UInt16 do
     # Checks every key before the first write. A named key follows declaration
     # order too, even when the caller gave its fields in another order.
     def self.decide(columns : Array(String), keys : Array(Tuple | NamedTuple), bind_limit : UInt16,
-                    reserved : UInt64, tuple_limit : UInt32) : self
+                    reserved : UInt64, tuple_limit : UInt32, *, postgres : Bool = false) : self
       values = keys.map do |key|
         parts = [] of Grant::Columns::Type
         if key.size == columns.size && columns.size > 1
@@ -35,11 +39,12 @@ module Grant::Counters
         parts
       end
 
-      if reserved + columns.size > bind_limit
+      if reserved >= bind_limit || columns.size > bind_limit.to_u64 - reserved
         raise ArgumentError.new("Counter update cannot fit one key (#{columns.join(", ")}) in #{bind_limit} binds")
       end
       capacity = ((bind_limit.to_u64 - reserved) // columns.size).to_u16
       batch_size = {capacity, tuple_limit}.min.to_u16
+      batch_size = {batch_size, PG_COUNTER_TUPLE_LIMIT}.min if postgres
       # A repeated tuple must not receive the delta twice across a split.
       values.uniq! if values.size > batch_size
       new(columns, values, batch_size)
@@ -97,14 +102,16 @@ module Grant::Counters
     end
 
     private def __counter_key_columns : Array(String)
-      if self.responds_to?(:composite_primary_key_columns) && self.composite_primary_key?
-        return self.composite_primary_key_columns.map(&.to_s)
+      model = self
+      if model.responds_to?(:composite_primary_key_columns) && model.composite_primary_key?
+        return model.composite_primary_key_columns.map(&.to_s)
       end
       [primary_name]
     end
 
     private def __require_single_counter_key : Nil
-      return unless self.responds_to?(:composite_primary_key?) && self.composite_primary_key?
+      model = self
+      return unless model.responds_to?(:composite_primary_key?) && model.composite_primary_key?
       raise KeySelection.incomplete_key(__counter_key_columns)
     end
 
@@ -115,7 +122,7 @@ module Grant::Counters
       assembler.where
       reserved = assembler.numbered_parameters.size.to_u64 + counters.size + __counter_touch_columns(touch).size
       selection = KeySelection.decide(__counter_key_columns, keys, adapter.bulk_bind_limit.to_u16,
-        reserved, Grant.settings.positive_in_clause_limit.to_u32)
+        reserved, Grant.settings.positive_in_clause_limit.to_u32, postgres: adapter.postgres?)
       affected = 0_i64
       selection.values.each_slice(selection.batch_size) do |batch|
         affected += __apply_counter_update(scope.where_tuples(selection.columns, batch), counters, touch)

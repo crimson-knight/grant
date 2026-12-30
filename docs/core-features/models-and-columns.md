@@ -247,7 +247,15 @@ On SQLite the amount, rounded to the scale for validation, must fit Int64 if who
 
 Use a signed integer through Int64, a finite Float32 or Float64, or a BigDecimal. `update_counters` also takes decimal text. `increment_counter` and `decrement_counter` take Int32. `increment` and `decrement` change memory. Their `!` forms also write the counter, including a pending edit to that decimal. Other edits stay pending. A later save leaves the written counter alone, unless the model sets `partial_updates false` and so writes every column.
 
-Use the declared spelling. A case variant raises `ArgumentError`. On a composite key, use `increment!` or `decrement!` on the record. The three class calls reject a partial key with `ArgumentError`. See [counter limits](../limits.md#amounts-added-to-a-bigdecimal-column) for details.
+Use the declared spelling. A case variant raises `ArgumentError`. With a composite primary key, pass each part in declaration order or name every column. For example, `CounterLine` declares `composite_primary_key shop_id, code` and a price with scale 2.
+
+```crystal
+CounterLine.update_counters({1, "a"}, {:price => BigDecimal.new("0.20")}, touch: :seen_at)
+CounterLine.increment_counter(:n, {1, "a"})
+CounterLine.decrement_counter(:n, {code: "a", shop_id: 1}, by: 2)
+```
+
+Each call changes only the matching row in the current scope. A partial key or a nil part raises `ArgumentError` before the update. See [counter limits](../limits.md#amounts-added-to-a-bigdecimal-column) for details.
 
 SQLite adds in floating point when the scale is missing or outside 0–15, so 10.1 + 0.2 stores 10.299999999999999. Declare a scale of 2 for an exact 10.30. A pending edit of a very large value can lose a cent the same way: 1000000000000000 set to null, plus 0.01, stores 0. At scale 2 it stores 0.01.
 
