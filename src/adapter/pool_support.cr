@@ -318,7 +318,7 @@ abstract class DB::Connection
 
   # Checks crystal-db 0.15.0's own flag before either manager sends SQL.
   # :nodoc:
-  def grant_check_transaction!(start : Grant::Transaction::Start) : Nil
+  def grant_check_transaction!(start : Grant::TransactionStart) : Nil
     return unless start.conflicts_with?(@transaction, @grant_transaction_reserved)
 
     owner = @transaction ? "crystal-db" : "Grant"

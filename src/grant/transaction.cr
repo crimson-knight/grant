@@ -15,12 +15,10 @@ module Grant
       super(message)
     end
   end
-end
 
-module Grant::Transaction
   # The manager asking to start a transaction. Settlement starts neither.
   # :nodoc:
-  enum Start : UInt8
+  enum TransactionStart : UInt8
     None
     Model
     Driver
@@ -31,7 +29,9 @@ module Grant::Transaction
       (model? && driver_open) || (driver? && grant_open)
     end
   end
+end
 
+module Grant::Transaction
   # Raise this inside a `transaction` block to roll the transaction back without
   # propagating an error past the block. The block returns normally and any
   # `after_rollback` callbacks fire.

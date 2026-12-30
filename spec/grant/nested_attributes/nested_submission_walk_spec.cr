@@ -129,7 +129,7 @@ require "../../spec_helper"
     end
 
     alias Fields = Hash(String, Grant::Columns::Type)
-    alias Progress = Grant::NestedAttributes::Entry
+    alias Progress = Grant::NestedSubmission::Entry
     alias Row = {Int64, Int64, String, String, String}
     alias Payload = {UInt32, Fields}
 
@@ -529,7 +529,7 @@ require "../../spec_helper"
       it "keeps unsigned submission positions at both edges" do
         fields = {"text" => "hello"} of String => Grant::Columns::Type
         {0_u32, UInt32::MAX}.each do |position|
-          entry = Grant::NestedAttributes::Entry.new(fields, position)
+          entry = Grant::NestedSubmission::Entry.new(fields, position)
           entry.position.should eq(position)
           entry.stored?.should be_false
           entry.pending_copy.should eq(fields)
@@ -539,7 +539,7 @@ require "../../spec_helper"
           entry.position.should eq(position)
         end
         {-1_i64, 4_294_967_296_i64}.each do |outside|
-          error = expect_raises(OverflowError, "Arithmetic overflow") { Grant::NestedAttributes::Entry.new(fields, outside.to_u32) }
+          error = expect_raises(OverflowError, "Arithmetic overflow") { Grant::NestedSubmission::Entry.new(fields, outside.to_u32) }
           error.message.should eq("Arithmetic overflow")
         end
       end

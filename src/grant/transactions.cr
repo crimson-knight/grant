@@ -11,9 +11,7 @@ module Grant
       super("Cannot #{action} a destroyed #{model_name}")
     end
   end
-end
 
-module Grant::Transactions
   # An import adapter reads attributes by string key, which gives the model
   # value. Supply the same storage units as a structured assignment instead.
   private record DecimalImportRow(Model), model : Model do
@@ -25,7 +23,9 @@ module Grant::Transactions
       Model.__decimal_operand(field, @model.read_attribute(field))
     end
   end
+end
 
+module Grant::Transactions
   # Opt-out macro: `partial_updates false` makes `save` write every column of
   # an existing record again, as older Grant versions did.
   macro partial_updates(value)
@@ -624,7 +624,7 @@ module Grant::Transactions
   # ```
   def save(*, validate : Bool = true, skip_timestamps : Bool = false, context : (Symbol | Array(Symbol))? = nil) : Bool
     previous = @_autosave_operation
-    operation = previous && previous.take_over?(object_id) ? previous : Grant::Autosave::Operation.new
+    operation = previous && previous.take_over?(object_id) ? previous : Grant::AutosaveCall::Operation.new
     @_autosave_operation = operation
     operation.saving << object_id
     _autosave_arrive(operation)
