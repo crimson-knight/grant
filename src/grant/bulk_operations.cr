@@ -131,6 +131,11 @@ module Grant::BulkOperations
         {% ann = ivar.annotation(Grant::Column) %}
         {% app_type = ivar.type.union_types.reject { |type| type == Nil }.first %}
       when {{ ivar.name.stringify }}
+        {% if ann[:money] %}
+          if __decimal_declaration(column).integer_on_sqlite? && value.is_a?(Grant::Columns::Type)
+            Grant::MoneyWrite.code(column, value)
+          end
+        {% end %}
         {% if ann[:converter] %}
           if value.is_a?({{ app_type }})
             return {{ ann[:converter] }}.to_db(value)
@@ -202,6 +207,7 @@ module Grant::BulkOperations
     values = rows.map do |row|
       converted = Hash(String | Symbol, Grant::Columns::Type).new
       row.each { |key, value| converted[key.to_s] = __bulk_cast(key.to_s, value) }
+      __pair_money!(converted)
       converted
     end
     values = __apply_tenant_to_bulk_attributes(values)
@@ -312,6 +318,7 @@ module Grant::BulkOperations
                        skipped.concat(auto_created)
                        columns.reject { |column| skipped.includes?(column) }
                      end
+    __pair_money_update!(update_columns)
     Grant::Bulk::Conflict.new(mode, target, update_columns, guard_column: guard)
   end
 

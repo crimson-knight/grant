@@ -380,3 +380,8 @@ to bind the amount in the column's storage units.
 Pass amounts directly to structured filters and assignments. Check existing
 rows against the original records. The upgrade changes future operations and
 leaves previously stored values in place.
+
+For a Money column, use `Grant::Money` for a bulk write or a direct column
+assignment. Grant writes its currency with its amount. Passing `nil` clears
+both. A column with a fixed currency accepts amounts in that currency.
+Check the currency code as well as the amount when reviewing older rows.

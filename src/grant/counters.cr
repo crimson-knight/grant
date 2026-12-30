@@ -103,6 +103,11 @@ module Grant::Counters
         # The signed minimum fits the bind, but its magnitude does not.
         set_clause << "#{column_name} = COALESCE(#{column_name}, 0) + #{placeholder}"
         set_values << __decimal_operand(field, delta)
+        if currency = __money_companion(field)
+          placeholder_index += 1
+          set_clause << "#{quote(currency)} = #{adapter.parameter_placeholder(placeholder_index)}"
+          set_values << Grant::MoneyWrite.code(field, delta)
+        end
       end
 
       __counter_touch_columns(touch).each do |column|

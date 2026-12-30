@@ -1,3 +1,5 @@
+require "./money_write"
+
 # Canonicalizes attribute values on assignment, in the style of Rails'
 # `normalizes`.
 #

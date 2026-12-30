@@ -309,6 +309,7 @@ module Grant::Transactions
     end
   end
 
+  # collar: none, save dispatches creation inside the callback block. decimal_roads_spec.cr checks defaults and explicit values.
   private def __create(skip_timestamps : Bool = false)
     {% begin %}
       {% primary_key = @type.instance_vars.find { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:primary] } %}
@@ -323,6 +324,15 @@ module Grant::Transactions
       Grant::Logs::Model.debug { "Creating record - #{self.class.name}" }
 
       set_timestamps unless skip_timestamps || !self.class.record_timestamps?
+      # A typed default initializes the instance variable without the setter
+      # that normally supplies the companion currency.
+      {% for column in @type.instance_vars %}
+        {% if column.has_default_value? && (definition = column.annotation(Grant::Column)) && definition[:money] && !definition[:money_currency] %}
+          if self.class.__decimal_declaration({{ column.name.stringify }}).integer_on_sqlite?
+            @{{ column.id }}_currency = @{{ column.id }}.try(&.currency.code)
+          end
+        {% end %}
+      {% end %}
       fields = self.class.content_fields.dup
       params = content_values
 
@@ -867,7 +877,14 @@ module Grant::Transactions
       {% primary_key = @type.instance_vars.find { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:primary] } %}
       {% raise raise "A primary key must be defined for #{@type.name}." unless primary_key %}
 
-      string_args = args.to_h.transform_keys(&.to_s)
+      {% if @type.instance_vars.any? { |var| (definition = var.annotation(Grant::Column)) && definition[:money] } %}
+        paired = Grant::ModelArgs.new
+        args.each { |key, value| paired[key.to_s] = value }
+        self.class.__pair_money!(paired)
+        string_args = paired.transform_keys(&.to_s)
+      {% else %}
+        string_args = args.to_h.transform_keys(&.to_s)
+      {% end %}
       readonly_field = string_args.keys.find { |column_name| self.class.readonly_attributes.includes?(column_name) }
       if readonly_field
         raise Grant::ReadOnlyRecordError.new("#{self.class.name}##{readonly_field} is read only")
