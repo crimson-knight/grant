@@ -140,7 +140,7 @@ describe Grant::Tasks::Database do
           db.exec "PRAGMA foreign_keys = ON"
           db.exec "CREATE TABLE authors(id INTEGER PRIMARY KEY)"
           db.exec "PRAGMA query_only = ON"
-          expect_raises(Grant::StatementInvalid, "readonly database") { tasks.purge }
+          expect_raises(Grant::Transaction::ReadOnlyError, "attempt to write a readonly database") { tasks.purge }
           db.scalar("PRAGMA foreign_keys").should eq 1_i64
           db.scalar("SELECT count(*) FROM authors").should eq 0_i64
         end

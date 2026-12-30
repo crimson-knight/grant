@@ -272,8 +272,9 @@ describe Grant::Schema::SchemaStatements do
             db.exec "PRAGMA foreign_keys = OFF"
             db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY)"
             db.exec "INSERT INTO posts VALUES (7)"
-            db.exec "CREATE TABLE comments(value INTEGER, post_id INTEGER GENERATED ALWAYS AS (abs(value)) VIRTUAL REFERENCES posts)"
-            db.exec "INSERT INTO comments(value) VALUES (-9223372036854775807 - 1)"
+            db.exec "CREATE TABLE comments(value INTEGER)"
+            db.exec "INSERT INTO comments VALUES (-9223372036854775807 - 1)"
+            db.exec "ALTER TABLE comments ADD COLUMN post_id INTEGER GENERATED ALWAYS AS (abs(value)) VIRTUAL REFERENCES posts"
             db.exec "PRAGMA foreign_keys = ON"
             error = expect_raises(Grant::StatementInvalid, "integer overflow") { statements.drop_table(:posts) }
             error.message.should eq "integer overflow"
