@@ -133,6 +133,32 @@ adapter unless a row says otherwise. Each `Spec` cite is the `it` that proves th
 | Ordinal finders `second` … `fifth`, `forty_two`, `second_to_last`, `third_to_last`, and their bang forms | position 2 in a table of 2 rows (3, 4, 5 and 42 rows for `third`, `fourth`, `fifth` and `forty_two`; `second_to_last` on 2 rows and `third_to_last` on 3 count back to the first) | position 42, inside the relation's own limit and offset window; the second row at offset `Int64::MAX - 1` (`nil`: no row is there) | one row fewer than the position; an empty table; a relation offset whose position passes `Int64::MAX`; a window too short | `nil`; the bang forms raise `Grant::Querying::NotFound`, `/\ANo record found\z/`. A position past `Int64::MAX` answers without running a statement (#325; it used to raise `OverflowError`) | `src/grant/query/builder.cr:1619-1645`, `src/grant/query/builder.cr:1647-1690` | `spec/grant/query/limit_offset_limits_spec.cr:260, :275, :281, :290, :296, :315, :321, :335`; existing: `spec/grant/query/ordinal_finders_spec.cr:143, :155, :166` |
 | `limit` / `offset` of a chunked `IN` read | 0 for each (`limit(0)`: no rows; `offset(0)`: nothing skipped); `nil` clears each | `Int64::MAX` for each (`limit`: every row; `offset`: no rows, with or without a limit) | -1, `Int64::MIN` and one past `Int64::MAX` for each | the refusals of `Builder#limit` and `Builder#offset`, before any statement | `src/grant/query/builder.cr:1258-1267` | `spec/grant/scale/chunked_read_spec.cr:508, :513, :521, :529, :536` |
 
+### Amounts added to a `BigDecimal` column
+
+For a `BigDecimal` column with a declared `scale:` of 0–15 on SQLite, 0–1000 on PostgreSQL or 0–30 on MySQL, Grant rounds the exact sum once, half away from zero. Null counts as zero.
+SQLite keeps whole sums in the signed 64-bit range. For fractions, keep the stored value and the result within 15 significant digits.
+On SQLite the amount, rounded to the scale for validation, must fit Int64 if whole or have at most 15 significant digits if fractional. Grant raises `ArgumentError` before writing otherwise.
+
+SQLite adds in floating point when the scale is missing or outside 0–15, so 10.1 + 0.2 stores 10.299999999999999. Declare a scale of 2 for an exact 10.30. A pending edit of a very large value can lose a cent the same way: 1000000000000000 set to null, plus 0.01, stores 0. At scale 2 it stores 0.01.
+
+`increment` and `decrement` change memory. Their `!` forms also write the counter, including a pending edit to that decimal. Other edits stay pending. A later save leaves the written counter alone, unless the model sets `partial_updates false` and so writes every column. Use the declared spelling. A case variant raises `ArgumentError`. On a composite key, use `increment!` or `decrement!` on the record. The three class calls reject a partial key with `ArgumentError`.
+
+| Call | Supported amounts for exact sums |
+|---|---|
+| `increment!`, `decrement!` | Int8, Int16, Int32, Int64, finite Float32 or Float64, BigDecimal |
+| `update_counters` | Same, plus decimal text |
+| `increment_counter`, `decrement_counter` | Int32 |
+| `increment` | As for `increment!`, plus Int128 and unsigned integers through UInt128 |
+| `decrement` | As for `decrement!`, plus Int128 |
+
+| Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
+|---|---|---|---|---|---|---|
+| Declared scale | 0 | SQLite 15, PostgreSQL 1000, MySQL 30 | Missing, −1, SQLite 16, PostgreSQL 1001, MySQL 31 | Ordinary addition, with the record still rounded to the declared scale. In a table definition PostgreSQL rejects 1001 and MySQL rejects −1 and 31 with `Grant::StatementInvalid` | `src/grant/big_decimal/decimal_column.cr:82-105` | `decimal_column_spec.cr`, “walks every sum”, “has no rule at scale -1”, “stores a pending edit past both scale limits”, “keeps the main statement”, “leaves scale -1”, “rejects MySQL scales” |
+| SQLite amount after rounding | −9223372036854775808 | 9223372036854775807 | One past either end or a 16-digit fraction | `ArgumentError` with the amount and limit | `src/grant/big_decimal/decimal_column.cr:33-44` | `decimal_column_spec.cr`, “keeps both signed endpoints”, “refuses both oversized endpoints” |
+| Amount type | Minimum of the type | Maximum within the database limits | NaN, infinity, nil, true, empty or invalid text in `update_counters` | `ArgumentError`, e.g. `Invalid decimal: "ten"` | `src/grant/big_decimal/decimal_column.cr:17-29` | `decimal_amounts_spec.cr`, “a decimal column” |
+| Signed integer for record subtraction | Minimum plus one | Maximum | Minimum has no opposite of the same type | `OverflowError`, `Arithmetic overflow` | `src/grant/transactions.cr:1042-1056` | `decimal_amounts_spec.cr`, “the smallest integer has no opposite” |
+| Field for a BigDecimal amount on a record | Declared decimal | Same | Integer or float field | `ArgumentError` naming the field | `src/grant/transactions.cr:922-943` | `decimal_amounts_spec.cr`, “a column of another type” |
+
 ### Batches and common table expressions
 
 | Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |
