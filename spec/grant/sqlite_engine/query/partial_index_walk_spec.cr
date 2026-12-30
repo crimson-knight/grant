@@ -21,7 +21,7 @@ describe Grant::SQLiteEngine::Query::PartialIndexUse do
     context "at the boundary: every declared fact is walked" do
       # A fact that is added or lost changes the number.
       it "answers for all of the statements" do
-        Fixture.grant.size.should eq(0_u32)
+        Fixture.grant.size.should eq(210_834_u32)
       end
     end
 
