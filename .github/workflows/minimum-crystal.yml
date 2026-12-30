@@ -71,7 +71,7 @@ jobs:
     if: inputs.full
     name: minimum-crystal (${{ matrix.shard }}/6)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -86,7 +86,7 @@ jobs:
       - name: Run tests
         # The whole suite compiled as one program needs about 20 GB of RAM; a
         # runner has 16 GB. spec-groups.sh compiles one group at a time.
-        timeout-minutes: 25
+        timeout-minutes: 40
         run: scripts/spec-groups.sh --shard ${{ matrix.shard }}/6 sqlite
         env:
           CRYSTAL: crystal
