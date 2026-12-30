@@ -227,6 +227,19 @@ describe Grant::Schema::SchemaStatements do
           end
         end
 
+        it "compares a child's number with the parent's text as SQLite does" do
+          with_drop_database do |_, db, statements|
+            db.exec "PRAGMA foreign_keys = OFF"
+            db.exec "CREATE TABLE posts(code TEXT UNIQUE)"
+            db.exec "INSERT INTO posts VALUES ('07')"
+            db.exec "CREATE TABLE comments(code INTEGER REFERENCES posts(code) ON DELETE CASCADE)"
+            db.exec "INSERT INTO comments VALUES (7)"
+            db.exec "PRAGMA foreign_keys = ON"
+            statements.drop_table(:posts)
+            db.scalar("SELECT code FROM comments").should eq 7_i64
+          end
+        end
+
         it "drops a self-referencing table" do
           with_drop_database do |_, db, statements|
             db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES posts ON DELETE CASCADE)"
@@ -250,7 +263,8 @@ describe Grant::Schema::SchemaStatements do
           with_drop_database do |_, db, statements|
             db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY, code INTEGER GENERATED ALWAYS AS (id + 1) STORED UNIQUE)"
             db.exec "INSERT INTO posts(id) VALUES (7)"
-            db.exec "CREATE TABLE comments(code INTEGER REFERENCES posts(code) ON DELETE CASCADE)"
+            # SQLite finds the parent's column in capitals too.
+            db.exec "CREATE TABLE comments(code INTEGER REFERENCES posts(CODE) ON DELETE CASCADE)"
             db.exec "INSERT INTO comments VALUES (8)"
             expect_drop_refusal { statements.drop_table(:posts) }
             db.scalar("SELECT code FROM comments").should eq 8_i64
