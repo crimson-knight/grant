@@ -31,6 +31,7 @@ DECIMAL_KEY_CASES = [[12, 0, "2 15 20 150"], [12, 4, "0.0020 1.5000 20.0000 1500
       table key_notes_{{ tag }}
       column id : Int64, primary: true, auto: false
       column owner_code : Grant::Decimal128?, precision: {{ precision }}, scale: {{ scale }}
+      belongs_to :key_owner, class_name: KeyOwner{{ tag }}, foreign_key: :owner_code, primary_key: :code, optional: true
       column key_end_id : Int64?
       belongs_to :key_end, class_name: KeyEnd{{ tag }}, foreign_key: :key_end_id
     end
@@ -269,6 +270,15 @@ describe "a decimal primary key on #{CURRENT_ADAPTER}" do
             {{ tagged }}.order(id: :asc).to_a.map(&.owner_code.to_s).should eq({{ codes.map { |item| item == code ? "" : item } }})
           end
 
+          it "filters notes by one owner or a list of owners" do
+            row = {{ owner }}.find_by!(label: {{ code }})
+            {{ note }}.where(key_owner: row).to_a.map(&.id).should eq([{{ index + 1 }}])
+            {{ note }}.where(key_owner: nil).to_a.should be_empty
+            {{ note }}.where(key_owner: [row, nil]).to_a.map(&.id).should eq([{{ index + 1 }}])
+            other = {{ owner }}.find_by!(label: {{ others.first }})
+            {{ note }}.where(key_owner: [row, other]).to_a.map(&.owner_code.to_s).sort!.should eq([{{ code }}, {{ others.first }}].sort!)
+          end
+
           it "reads its associations" do
             row = {{ owner }}.find_by!(label: {{ code }})
             row.key_notes.map(&.id).should eq([{{ index + 1 }}])
@@ -411,6 +421,12 @@ describe "a decimal primary key on #{CURRENT_ADAPTER}" do
       it "refuses the same pair twice" do
         KeyPair.new(price: Grant::Decimal128.parse("20.00"), place: 1_i64, label: "again").valid?.should be_false
       end
+    end
+
+    it "excludes only the named pair" do
+      pair = KeyPair.find_by!(label: "20.00")
+      KeyPair.all.excluding(pair).to_a.map(&.label).should eq(["0.20"])
+      KeyPair.all.without([pair]).to_a.map(&.label).should eq(["0.20"])
     end
 
     it "updates and destroys only the matching pair" do

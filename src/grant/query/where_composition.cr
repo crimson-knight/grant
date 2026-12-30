@@ -273,10 +273,12 @@ class Grant::Query::Builder(Model)
   # `where(author: user)`, `where(author: [a, b])`, `where(author: nil)`: the
   # foreign key (plus the type column of a polymorphic association) of the
   # given records. Only the key of each record is read; nothing is loaded.
+  # collar: none, the named association filters call it. decimal_primary_key_spec.cr checks one owner and a list.
   private def add_association_condition(join : Symbol, name : String, value) : Nil
     reflection = Grant::AssociationRegistry.reflection(Model.name, name) || raise Grant::AssociationNotFoundError.new(Model.name, name)
     entries = association_key_entries(value)
     foreign_key = reflection.foreign_key
+    entries.map! { |key, type| {Model.__stored_key(foreign_key, key), type} }
 
     if entries.empty?
       own_where_fields << {join: join, stmt: "1=0", value: nil.as(Grant::Columns::Type)}
@@ -765,6 +767,7 @@ class Grant::Query::Builder(Model)
   end
 
   @[TypeOnce]
+  # collar: none, excluding and without call it. decimal_primary_key_spec.cr checks both rows of a pair.
   private def exclude_composite_keys(columns : Array(String), records : Array(Model)) : Nil
     alternatives = [] of String
     values = [] of Grant::Columns::Type
@@ -775,7 +778,7 @@ class Grant::Query::Builder(Model)
       next unless columns.all? { |column| !key_values[column]?.nil? }
 
       alternatives << "(#{columns_sql.map { |sql| "#{sql} = ?" }.join(" AND ")})"
-      columns.each { |column| values << key_values[column] }
+      columns.each { |column| values << Model.__stored_key(column, key_values[column]) }
     end
     return if alternatives.empty?
 
