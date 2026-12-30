@@ -168,7 +168,7 @@ describe "INDEXED BY a partial index, next to C" do
   end
 
   ["k", "k = 1", "k = 9", "b = 1", "k IS 1", "k IS NULL", "k IS NOT NULL", "k = 1 OR b = 2",
-   "(k = 1 AND b = 1) OR k = 9", "k NOTNULL", "k + 1 > 5"].each do |condition|
+   "(k = 1 AND b = 1) OR k > 5", "k NOTNULL", "k + 1 > 5"].each do |condition|
     it "refuses an index WHERE k > 5 for #{condition}" do
       Fixture.differences(Fixture::ABOVE_FIVE, Fixture.three_statements("WHERE #{condition}"), Fixture::REFUSED).should be_empty
     end
