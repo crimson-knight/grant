@@ -64,6 +64,7 @@ module Grant::Sharding
     # pinned by an equality condition. Values are assembled in the declared
     # key order and handed to the resolver's value-based API, which works for
     # every resolver type (hash, range, geo, lookup) and any column name.
+    # collar: none, route and shards_for call it. decimal_shard_key_spec.cr checks a decimal key.
     private def resolve_single_shard(shard_keys : Hash(String, Grant::Columns::Type)) : Symbol?
       return if shard_keys.empty?
 
@@ -104,6 +105,7 @@ module Grant::Sharding
     # that hold matching rows. An OR, raw SQL it does not recognize, or bounds
     # the resolver cannot compare returns nil, and the query visits every
     # shard. The query is read once; nothing here runs per row.
+    # collar: none, shards_for calls it. decimal_shard_key_spec.cr checks a decimal range.
     private def resolve_range_shards(query : Query::Builder(Model)) : Array(Symbol)?
       resolver = @shard_config.resolver.as?(RangeResolver)
       return unless resolver
