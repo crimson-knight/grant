@@ -23,6 +23,7 @@ module Grant::NestedAttributes
 
     # Releases leave callbacks pending. Rollbacks discard their promotions.
     # The parent row and the owner's foreign key may use different databases.
+    # collar: none, generated autosave methods register this callback. See .saved in parent_choice_spec.cr.
     def self.saved(choice : self?, parent : T?, row : Grant::Transaction::TransactionState?, owner : Grant::Transaction::TransactionState?, &restore_link : -> Nil) : Nil
       if choice && (choice.staged.nil? || parent.same?(choice.staged))
         staged = !choice.staged.nil?
@@ -39,6 +40,7 @@ module Grant::NestedAttributes
     end
 
     # Promotes this write in commit order, even under a later staged form.
+    # collar: none, only the commit callback promotes a choice. See .saved in parent_choice_spec.cr.
     protected def commit(parent : T?, staged : Bool) : Nil
       # Saving again after [] can restore the old link. If both links refer
       # to the same row, keep the fields of the last actual parent write.
