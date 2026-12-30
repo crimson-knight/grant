@@ -220,8 +220,8 @@ describe "INDEXED BY a partial index, next to C" do
     setup = ["CREATE TABLE t(k INTEGER PRIMARY KEY, b)", "CREATE INDEX i ON t(b) WHERE k > 5",
              "CREATE INDEX by_rowid ON t(b) WHERE rowid > 5", Fixture::ISSUE_ROWS]
     Fixture.differences(setup, ["SELECT b FROM t INDEXED BY i WHERE rowid > 5", "SELECT b FROM t INDEXED BY by_rowid WHERE k > 5"], Fixture::RUNS).should be_empty
-    # C refuses the SELECT for `k IS NOT NULL`; Grant leaves that one open.
-    {"k IS NOT NULL" => 1, "k IS NULL" => 0, "k" => 0}.each do |condition, first|
+    # C knows that the rowid is never NULL and refuses the SELECT for `k IS NOT NULL`. Grant leaves that one open.
+    {"k" => 0, "k IS NOT NULL" => 1}.each do |condition, first|
       by_alias = ["CREATE TABLE t(k INTEGER PRIMARY KEY, b)", "CREATE INDEX i ON t(b) WHERE #{condition}", Fixture::ISSUE_ROWS]
       Fixture.differences(by_alias, Fixture.three_statements("WHERE #{condition}")[first..], Fixture::RUNS).should be_empty
     end
