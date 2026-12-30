@@ -430,12 +430,8 @@ module Grant::SQLiteEngine::Query
             raise SQLError.new("error in index #{entry.object_name} after drop column: no such column: #{missing}")
           end
         elsif entry.object_type == "view"
-          begin
-            @session.checking_drop = true
-            check_view(entry, "after drop column")
-          ensure
-            @session.checking_drop = false
-          end
+          # An unresolved double-quoted name in a view still reads as text.
+          check_view(entry, "after drop column")
         end
       end
     end
@@ -443,15 +439,21 @@ module Grant::SQLiteEngine::Query
     # The parser turns a single-quoted index key into a column reference.
     # Inside an expression a single-quoted value stays a literal.
     private def check_dropped_reference(expression : SQL::Expression, column_name : String, label : String) : Nil
-      expression.column_references.reverse_each do |reference|
+      # Schema reload accepts DQS and catches a bare missing name first.
+      # The second pass (renameTestSchema) rejects a quoted name too.
+      missing = nil
+      expression.column_references.each do |reference|
         next unless reference.column.same?(column_name)
-        message = if table = reference.table
-                    "no such column: #{table.value}.#{reference.column.value}"
-                  else
-                    SchemaAlteration.no_such_column(reference.column.text)
-                  end
-        raise SQLError.new("error in #{label} after drop column: #{message}")
+        missing = reference
+        break if reference.table || !reference.column.text.starts_with?('"')
       end
+      return unless missing
+      message = if table = missing.table
+                  "no such column: #{table.value}.#{missing.column.value}"
+                else
+                  SchemaAlteration.no_such_column(missing.column.text)
+                end
+      raise SQLError.new("error in #{label} after drop column: #{message}")
     end
 
     # The table re-parsed as sqlite3EndTable reads it: its CHECK and

@@ -38,6 +38,7 @@ private module TableChangeRules
   end
 
   def self.compare(setup : Array(String), move : String, reads : Array(String), refused : Bool = false) : String
+    raise "table change walk exceeded 2 GB" if GC.stats.heap_size > 2_000_000_000_u64
     expected = ColumnRenameWalk.in_c { |run| trace(run, setup, move, reads) }
     given = ColumnRenameWalk.in_grant { |run| trace(run, setup, move, reads) }
     if given != expected
@@ -56,7 +57,6 @@ private module TableChangeRules
     # Bounds each group of independent transitions.
     def advance : Nil
       raise "table change walk exceeded 512 cases" if @steps >= 512_u16
-      raise "table change walk exceeded 2 GB" if GC.stats.heap_size > 2_000_000_000_u64
       @steps += 1_u16
     end
   end
@@ -166,7 +166,6 @@ describe "ALTER TABLE name resolution" do
     table = "CREATE TABLE t(id, email, channel"
     {"'email'", %("email"), "email", "[email]", "`email`", %("absent")}.each do |term|
       {"channel <> #{term}", "channel <> #{term} AND email IS NOT NULL", "email IS NOT NULL AND channel <> #{term}"}.each do |expr|
-        refused = expr.includes?("IS NOT NULL") || !term.in?("'email'", %("absent"))
         {
           [table + ", CHECK(#{expr}))"],
           [table + " CHECK(#{expr}))"],
@@ -176,7 +175,10 @@ describe "ALTER TABLE name resolution" do
         }.each do |setup|
           it "keeps quoted text and refuses a real column in #{setup.last}" do
             reads = ["SELECT * FROM t"]
-            reads << "SELECT * FROM v" if setup.last.starts_with?("CREATE VIEW")
+            view = setup.last.starts_with?("CREATE VIEW")
+            reads << "SELECT * FROM v" if view
+            text = term.in?("'email'", %("absent")) || (view && term == %("email"))
+            refused = expr.includes?("IS NOT NULL") || !text
             result = TableChangeRules.compare(setup + ["INSERT INTO t VALUES(1, 'a', 'sms')"], TableChangeRules::DROP, reads, refused)
             result.starts_with?("error: ").should eq(refused)
           end

@@ -2,7 +2,6 @@ module Grant::SQLiteEngine::Query
   class Session
     # Collects bindings only while compiling a stored statement for ALTER TABLE.
     property schema_edit : SchemaEdit? = nil
-    property? checking_drop = false
   end
 
   # Edits token identities from one parse. Expanded views have their own tokens,
