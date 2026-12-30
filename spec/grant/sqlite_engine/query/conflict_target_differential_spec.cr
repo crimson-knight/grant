@@ -9,7 +9,7 @@ private module ConflictTargetWalk
   alias Engine = Grant::SQLiteEngine
   KEYS       = {"(a UNIQUE,b)", "(a INTEGER PRIMARY KEY,b)", "(a PRIMARY KEY,b) WITHOUT ROWID", "(a,b)"}
   QUALIFIERS = {"", "p.", "q.", "bogus.", "main.p.", "other.p."}
-  COLLATIONS = {"", " COLLATE BINARY", " COLLATE NOCASE COLLATE BINARY"}
+  COLLATIONS = {"", " COLLATE BINARY", " COLLATE NOCASE", " COLLATE BINARY COLLATE BINARY", " COLLATE NOCASE COLLATE BINARY"}
   PREDICATES = {"", " WHERE b>0", " WHERE bogus=1", " WHERE q.b>0"}
 
   def self.walk(key : String) : UInt16
@@ -30,7 +30,7 @@ private module ConflictTargetWalk
             COLLATIONS.each do |collation|
               PREDICATES.each do |predicate|
                 count += 1_u16
-                raise "target walk exceeded 1008 steps" if count > 1008_u16
+                raise "target walk exceeded 1680 steps" if count > 1680_u16
                 sql = "INSERT INTO p#{as_clause} VALUES(1,2) ON CONFLICT(#{target}#{collation})#{predicate} DO UPDATE SET b=b+1"
                 compare(reference, session, sql, sql)
                 compare(reference, session, "SELECT a,b FROM p ORDER BY a,b", sql)
@@ -145,7 +145,7 @@ describe "Conflict target resolution against C SQLite" do
 
   ConflictTargetWalk::KEYS.each do |key|
     it "resolves the list and predicate before choosing a key on p#{key}" do
-      ConflictTargetWalk.walk(key).should eq(1008_u16)
+      ConflictTargetWalk.walk(key).should eq(1680_u16)
     end
   end
 
