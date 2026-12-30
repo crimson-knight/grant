@@ -4,7 +4,10 @@ require "../../../src/grant/schema/sqlite_drop_policy"
 # A move appends one of 40 key facts. Repetition includes two keys with
 # the same action, and every ordering is visited at each depth.
 private module DropWalk
-  TABLES  = %w[a b]
+  # The second name needs its quotation mark doubled. The labels are written out,
+  # so the policy's own quoting is under test.
+  LABELS  = {"a" => %("a"), %(b"c) => %("b""c")}
+  TABLES  = LABELS.keys
   ACTIONS = ["CASCADE", "NO ACTION", "RESTRICT", "SET DEFAULT", "SET NULL"]
   alias Key = Grant::Schema::SqliteDropPolicy::Key
   STEPS = 262_564_u32
@@ -24,7 +27,7 @@ private module DropWalk
       TABLES.each do |table|
         ACTIONS.each do |action|
           if keys.any? { |key| key[:table] == table && key[:action] == action && key[:matches] && !key[:self_reference] }
-            labels << %("#{table}" (ON DELETE #{action}))
+            labels << "#{LABELS[table]} (ON DELETE #{action})"
           end
         end
       end

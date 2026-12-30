@@ -149,6 +149,16 @@ describe Grant::Schema::SchemaStatements do
       end
     end
 
+    it "reads table_xinfo from the named database even when main shadows it" do
+      with_drop_database do |_, db, _|
+        db.exec "ATTACH DATABASE ':memory:' AS attached"
+        db.exec "CREATE TABLE t(wrong TEXT)"
+        db.exec "CREATE TABLE attached.t(code INTEGER PRIMARY KEY, next INTEGER AS (code + 1))"
+        columns = db.query_all("PRAGMA attached.table_xinfo(t)", as: {Int64, String, String, Int64, String?, Int64, Int64})
+        columns.should eq [{0_i64, "code", "INTEGER", 0_i64, nil, 1_i64, 0_i64}, {1_i64, "next", "INTEGER", 0_i64, nil, 0_i64, 2_i64}]
+      end
+    end
+
     it "reads foreign_key_list from the named database even when main shadows it" do
       with_drop_database do |_, db, _|
         db.exec "ATTACH DATABASE ':memory:' AS attached"
@@ -193,6 +203,30 @@ describe Grant::Schema::SchemaStatements do
           end
         end
 
+        {
+          "a table without a primary key"      => {"posts(id INTEGER)", "posts"},
+          "one column of a primary key of two" => {"posts(id INTEGER, part INTEGER, PRIMARY KEY(id, part))", "posts"},
+          "a column that the parent lacks"     => {"posts(id INTEGER PRIMARY KEY)", "posts(code)"},
+        }.each do |title, (parent, target)|
+          it "drops the parent like SQLite when a key references #{title}, empty or with rows" do
+            with_drop_database do |_, db, statements|
+              [false, true].each do |filled|
+                db.exec "PRAGMA foreign_keys = OFF"
+                db.exec "DROP TABLE IF EXISTS comments"
+                db.exec "CREATE TABLE #{parent}"
+                db.exec "CREATE TABLE comments(post_id INTEGER REFERENCES #{target} ON DELETE CASCADE)"
+                db.exec "INSERT INTO posts(id) VALUES (7)" if filled && !parent.includes?("part")
+                db.exec "INSERT INTO posts VALUES (7, 1)" if filled && parent.includes?("part")
+                db.exec "INSERT INTO comments VALUES (7)" if filled
+                db.exec "PRAGMA foreign_keys = ON"
+                statements.drop_table(:posts)
+                db.scalar("SELECT count(*) FROM sqlite_master WHERE name = 'posts'").should eq 0_i64
+                db.query_all("SELECT post_id FROM comments", as: Int64).should eq(filled ? [7_i64] : [] of Int64)
+              end
+            end
+          end
+        end
+
         it "drops a self-referencing table" do
           with_drop_database do |_, db, statements|
             db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES posts ON DELETE CASCADE)"
@@ -210,6 +244,43 @@ describe Grant::Schema::SchemaStatements do
 
         it "refuses SET NULL before sending the drop" do
           check_refusal("SET NULL").should be_empty
+        end
+
+        it "refuses a reference to a generated column and to a column without a UNIQUE index" do
+          with_drop_database do |_, db, statements|
+            db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY, code INTEGER GENERATED ALWAYS AS (id + 1) STORED UNIQUE)"
+            db.exec "INSERT INTO posts(id) VALUES (7)"
+            db.exec "CREATE TABLE comments(code INTEGER REFERENCES posts(code) ON DELETE CASCADE)"
+            db.exec "INSERT INTO comments VALUES (8)"
+            expect_drop_refusal { statements.drop_table(:posts) }
+            db.scalar("SELECT code FROM comments").should eq 8_i64
+
+            db.exec "PRAGMA foreign_keys = OFF"
+            db.exec "CREATE TABLE tags(name TEXT)"
+            db.exec "INSERT INTO tags VALUES ('new')"
+            db.exec "CREATE TABLE links(name TEXT REFERENCES tags(name) ON DELETE SET NULL)"
+            db.exec "INSERT INTO links VALUES ('new')"
+            db.exec "PRAGMA foreign_keys = ON"
+            expect_drop_refusal("SET NULL", %("main"."tags"), %("links")) { statements.drop_table(:tags) }
+            db.scalar("SELECT name FROM links").should eq "new"
+          end
+        end
+
+        it "reports a driver error of the check as a Grant error" do
+          with_drop_database do |_, db, statements|
+            # The column is computed when the check reads it, and this value has no absolute one.
+            db.exec "PRAGMA foreign_keys = OFF"
+            db.exec "CREATE TABLE posts(id INTEGER PRIMARY KEY)"
+            db.exec "INSERT INTO posts VALUES (7)"
+            db.exec "CREATE TABLE comments(value INTEGER, post_id INTEGER GENERATED ALWAYS AS (abs(value)) VIRTUAL REFERENCES posts)"
+            db.exec "INSERT INTO comments(value) VALUES (-9223372036854775807 - 1)"
+            db.exec "PRAGMA foreign_keys = ON"
+            error = expect_raises(Grant::StatementInvalid, "integer overflow") { statements.drop_table(:posts) }
+            error.message.should eq "integer overflow"
+            db.scalar("SELECT id FROM posts").should eq 7_i64
+            db.exec "BEGIN"
+            db.exec "ROLLBACK"
+          end
         end
 
         it "names every live action and ignores the PostgreSQL cascade flag" do
@@ -244,17 +315,17 @@ describe Grant::Schema::SchemaStatements do
           with_drop_database do |_, db, statements|
             db.exec %(ATTACH DATABASE ':memory:' AS "Other DB")
             db.exec %(CREATE TABLE "P""osts"(wrong INTEGER PRIMARY KEY))
-            db.exec %(CREATE TABLE "child.one"(wrong INTEGER))
+            db.exec %(CREATE TABLE "chi""ld.one"(wrong INTEGER))
             db.exec %(CREATE TABLE "Other DB"."P""osts"("A" INTEGER PRIMARY KEY))
-            db.exec %(CREATE TABLE "Other DB"."child.one"("post""id" INTEGER REFERENCES "p""OSTS" ON DELETE CASCADE))
+            db.exec %(CREATE TABLE "Other DB"."chi""ld.one"("post""id" INTEGER REFERENCES "p""OSTS" ON DELETE CASCADE))
             db.exec %(INSERT INTO "Other DB"."P""osts" VALUES (7))
-            db.exec %(INSERT INTO "Other DB"."child.one" VALUES (7))
+            db.exec %(INSERT INTO "Other DB"."chi""ld.one" VALUES (7))
             parent = %("Other DB"."P""osts")
-            child = %("child.one")
+            child = %("chi""ld.one")
             expect_drop_refusal("CASCADE", parent, child) { statements.drop_table(%(OTHER db.p"OSTS)) }
             statements.drop_table(%(p"osts))
             expect_drop_refusal("CASCADE", parent, child) { statements.drop_table(%(p"osts)) }
-            db.scalar(%(SELECT * FROM "Other DB"."child.one")).should eq 7_i64
+            db.scalar(%(SELECT * FROM "Other DB"."chi""ld.one")).should eq 7_i64
           end
         end
 

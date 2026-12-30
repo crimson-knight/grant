@@ -300,11 +300,14 @@ module Grant::Schema
     # collar: none, #create_table and #drop_table in drop_table_spec.cr cover zero and one live reference per target.
     private def execute_drops(list_of_tables : Array(::String), statements : Array(::String), allow_actions : Bool) : Nil
       return execute_together(statements) unless dialect.sqlite?
-      @adapter.with_connection do |db|
-        check = SqliteDropCheck.new(db, allow_actions)
-        return execute_together(statements) unless check.policy.checks?
-        check.run(list_of_tables) do |_|
-          list_of_tables.size == 1 ? execute_together(statements) : execute(statements.shift)
+      @adapter.with_connection do |_|
+        # `open` reports a driver error of the check as a Grant error, like one of the drop.
+        @adapter.open do |db|
+          check = SqliteDropCheck.new(db, allow_actions)
+          return execute_together(statements) unless check.policy.checks?
+          check.run(list_of_tables) do |_|
+            list_of_tables.size == 1 ? execute_together(statements) : execute(statements.shift)
+          end
         end
       end
     end

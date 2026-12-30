@@ -69,17 +69,10 @@ module Grant::Schema
                                                target: ::String?, on_update: ::String, on_delete: ::String, match: ::String})
         list_of_keys.group_by(&.[:id]).each_value do |parts|
           next unless same_name?(parts.first[:parent], parent)
-          list_of_primary_keys = primary_key(catalog, parent) unless parts.first[:target]
-          condition = parts.join(" AND ") do |part|
-            target = part[:target] || (list_of_primary_keys && list_of_primary_keys[part[:sequence]]?) ||
-                     raise InvalidDefinition.new("Missing primary key column for #{SqliteStoredSql.quote_name(child)} referencing #{SqliteStoredSql.quote_name(parent)}")
-            # The parent supplies the collation and affinity. Unary + removes
-            # the child's affinity without converting the stored value.
-            "p.#{SqliteStoredSql.quote_name(target)} = +c.#{SqliteStoredSql.quote_name(part[:column])}"
-          end
-          probe = "SELECT 1 FROM #{catalog}.#{SqliteStoredSql.quote_name(child)} AS c JOIN #{catalog}.#{SqliteStoredSql.quote_name(parent)} AS p ON #{condition} LIMIT 1"
+          list_of_columns = parts.map(&.[:column])
+          list_of_targets = parent_columns(catalog, parent, parts.compact_map(&.[:target]), list_of_columns.size)
           facts << {table: child, action: parts.first[:on_delete], self_reference: child == parent,
-                    matches: @db.query_one?(probe, as: Int64) == 1_i64}
+                    matches: !list_of_targets.nil? && match?(catalog, child, list_of_columns, parent, list_of_targets)}
         end
       end
       list_of_actions = @policy.refusals(facts)
@@ -90,10 +83,34 @@ module Grant::Schema
                                      "or pass allow_foreign_key_actions: true to drop_table.")
     end
 
-    private def primary_key(catalog : ::String, parent : ::String) : Array(::String)
-      sql = "PRAGMA #{catalog}.table_info(#{Dialect::Sqlite.quote_literal(parent)})"
-      list_of_columns = @db.query_all(sql, as: {Int64, ::String, ::String?, Int64, ::String?, Int64})
-      list_of_columns.select { |column| column.last > 0 }.sort_by!(&.last).map(&.[1])
+    # The parent columns of a key: *named* ones, else the primary key. Nil when
+    # the parent lacks one of the *count* columns. SQLite finds no row by such a
+    # key, and drops the parent without a change to the child.
+    # collar: none, #drop_table in drop_table_spec.cr checks a key with all of its columns and keys that lack one.
+    private def parent_columns(catalog : ::String, parent : ::String, named : Array(::String), count : Int32) : Array(::String)?
+      # table_xinfo also lists generated columns, which a key may reference.
+      sql = "PRAGMA #{catalog}.table_xinfo(#{Dialect::Sqlite.quote_literal(parent)})"
+      list_of_columns = @db.query_all(sql, as: {id: Int64, name: ::String, type: ::String?, not_null: Int64,
+                                                default: ::String?, primary: Int64, hidden: Int64})
+      if named.empty?
+        named = list_of_columns.select { |column| column[:primary] > 0 }.sort_by!(&.[:primary]).map(&.[:name])
+      end
+      return unless named.size == count
+      named if named.all? { |name| list_of_columns.any? { |column| same_name?(column[:name], name) } }
+    end
+
+    # Asks for one child row whose key has a parent row.
+    # collar: none, #drop_table in drop_table_spec.cr checks keys with no match, a partial match and a match.
+    private def match?(catalog : ::String, child : ::String, list_of_columns : Array(::String),
+                       parent : ::String, list_of_targets : Array(::String)) : Bool
+      # The parent supplies the collation and affinity. Unary + removes
+      # the child's affinity without converting the stored value.
+      condition = list_of_columns.zip(list_of_targets).join(" AND ") do |column, target|
+        "p.#{SqliteStoredSql.quote_name(target)} = +c.#{SqliteStoredSql.quote_name(column)}"
+      end
+      probe = "SELECT 1 FROM #{catalog}.#{SqliteStoredSql.quote_name(child)} AS c " \
+              "JOIN #{catalog}.#{SqliteStoredSql.quote_name(parent)} AS p ON #{condition} LIMIT 1"
+      @db.query_one?(probe, as: Int64) == 1_i64
     end
 
     private def same_name?(left : ::String, right : ::String) : Bool
