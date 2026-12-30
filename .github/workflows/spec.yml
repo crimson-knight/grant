@@ -309,7 +309,7 @@ jobs:
   sqlite-engine-spec:
     name: sqlite-engine-spec (${{ matrix.crystal }}, ${{ matrix.shard }}/6)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -335,7 +335,7 @@ jobs:
           library_path=$(scripts/build_reference_sqlite.sh "$RUNNER_TEMP/sqlite")
           echo "CRYSTAL_LIBRARY_PATH=$library_path" >> "$GITHUB_ENV"
       - name: Run tests on Grant's engine
-        timeout-minutes: 40
+        timeout-minutes: 25
         run: scripts/spec-groups.sh --shard ${{ matrix.shard }}/6 sqlite
         env:
           CRYSTAL: crystal
@@ -346,8 +346,10 @@ jobs:
           SQLITE_REPLICA_URL: sqlite3:./grant_replica.db
           GRANT_SQLITE_ENGINE: grant
 
-  # Each database suite runs in six parallel slices. Each version gets
-  # 40 minutes per slice, with five more minutes per job for setup.
+  # The database suites run in six slices each (spec-groups.sh --shard), side
+  # by side, so no job comes near its timeout. Compiling each group is most of
+  # the cost; the slices are balanced on an estimate of it. A slice that runs
+  # past 25 minutes is a regression to look at, not a reason to raise the limit.
   link-checks:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -405,7 +407,7 @@ jobs:
     if: needs.selection.outputs.sqlite == 'true'
     name: sqlite-spec (${{ matrix.crystal }}, ${{ matrix.shard }}/6)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -428,7 +430,7 @@ jobs:
       - name: Run tests
         # The whole suite compiled as one program needs about 20 GB of RAM; a
         # runner has 16 GB. spec-groups.sh compiles one group at a time.
-        timeout-minutes: 40
+        timeout-minutes: 25
         run: scripts/spec-groups.sh --shard ${{ matrix.shard }}/6 sqlite
         env:
           CRYSTAL: crystal
@@ -446,8 +448,8 @@ jobs:
     needs: selection
     name: mysql-spec (MySQL 9.7.4${{ needs.selection.outputs.mysql == 'true' && ' + 8.4.13' || '' }}, ${{ matrix.shard }}/6)
     runs-on: ubuntu-24.04
-    # Allow 40 minutes per version and five minutes for setup.
-    timeout-minutes: ${{ needs.selection.outputs.mysql == 'true' && 85 || 45 }}
+    # Two 25-minute step budgets plus setup. One version keeps its old limit.
+    timeout-minutes: ${{ needs.selection.outputs.mysql == 'true' && 55 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -528,7 +530,7 @@ jobs:
       - name: Run the newest MySQL suite
         # The whole suite compiled as one program needs about 20 GB of RAM; a
         # runner has 16 GB. spec-groups.sh compiles one group at a time.
-        timeout-minutes: 40
+        timeout-minutes: 25
         run: scripts/spec-groups.sh --shard ${{ matrix.shard }}/6 mysql
         env:
           SPEC_GROUP_PROGRAM: ${{ needs.selection.outputs.mysql == 'true' && 'save' || '' }}
@@ -546,7 +548,7 @@ jobs:
         if: needs.selection.outputs.mysql == 'true'
         # The whole suite compiled as one program needs about 20 GB of RAM; a
         # runner has 16 GB. spec-groups.sh compiles one group at a time.
-        timeout-minutes: 40
+        timeout-minutes: 25
         run: scripts/spec-groups.sh --shard ${{ matrix.shard }}/6 mysql
         env:
           SPEC_GROUP_PROGRAM: reuse
@@ -572,7 +574,7 @@ jobs:
     needs: selection
     name: psql-spec (PostgreSQL 19.0${{ needs.selection.outputs.pg == 'true' && ' + 17.12' || '' }}, ${{ matrix.shard }}/6)
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ needs.selection.outputs.pg == 'true' && 85 || 45 }}
+    timeout-minutes: ${{ needs.selection.outputs.pg == 'true' && 55 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -613,7 +615,7 @@ jobs:
         # The whole suite compiled as one program needs about 20 GB of RAM; a
         # runner has 16 GB. spec-groups.sh compiles one group at a time.
         # spec/grant/sharding and spec/grant/composite are among the groups.
-        timeout-minutes: 40
+        timeout-minutes: 25
         run: scripts/spec-groups.sh --shard ${{ matrix.shard }}/6 pg
         env:
           SPEC_GROUP_PROGRAM: ${{ needs.selection.outputs.pg == 'true' && 'save' || '' }}
@@ -636,7 +638,7 @@ jobs:
         # The whole suite compiled as one program needs about 20 GB of RAM; a
         # runner has 16 GB. spec-groups.sh compiles one group at a time.
         # spec/grant/sharding and spec/grant/composite are among the groups.
-        timeout-minutes: 40
+        timeout-minutes: 25
         run: scripts/spec-groups.sh --shard ${{ matrix.shard }}/6 pg
         env:
           SPEC_GROUP_PROGRAM: reuse
