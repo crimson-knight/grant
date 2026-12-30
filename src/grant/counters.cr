@@ -13,17 +13,60 @@ require "./timestamps"
 module Grant::Counters
   MAX_IDS_PER_STATEMENT = 10_000
 
+  # The complete row predicate and the number of whole keys per UPDATE.
+  # :nodoc:
+  record KeySelection, columns : Array(String), values : Array(Array(Grant::Columns::Type)), batch_size : UInt16 do
+    # Checks every key before the first write. A named key follows declaration
+    # order too, even when the caller gave its fields in another order.
+    def self.decide(columns : Array(String), keys : Array(Tuple | NamedTuple), bind_limit : UInt16,
+                    reserved : UInt64, tuple_limit : UInt32) : self
+      values = keys.map do |key|
+        parts = [] of Grant::Columns::Type
+        if key.size == columns.size && columns.size > 1
+          if key.is_a?(NamedTuple)
+            columns.each { |column| parts << key[column]? }
+          else
+            key.each { |value| parts << value }
+          end
+        end
+        if parts.empty? || parts.any?(Nil)
+          raise incomplete_key(columns)
+        end
+        parts
+      end
+
+      if reserved + columns.size > bind_limit
+        raise ArgumentError.new("Counter update cannot fit one key (#{columns.join(", ")}) in #{bind_limit} binds")
+      end
+      capacity = ((bind_limit.to_u64 - reserved) // columns.size).to_u16
+      batch_size = {capacity, tuple_limit}.min.to_u16
+      # A repeated tuple must not receive the delta twice across a split.
+      values.uniq! if values.size > batch_size
+      new(columns, values, batch_size)
+    end
+
+    # Names every required column on every refusal.
+    def self.incomplete_key(columns : Array(String)) : ArgumentError
+      ArgumentError.new("Expected a complete counter key (#{columns.join(", ")}) with one non-nil value per column")
+    end
+  end
+
   module ClassMethods
     # Adjusts counter columns on the row with primary key *id*. See the array
-    # overload for *counters* and *touch*. Returns the number of rows changed.
-    def update_counters(id : Grant::Querying::IdValue, counters : Hash(K, T), touch : Bool | Symbol | Array(Symbol) = false) : Int64 forall K, T
+    # overload for *counters* and *touch*. A composite key is a tuple in
+    # declaration order or a named tuple. Returns the number of rows changed.
+    def update_counters(id : Grant::Querying::IdValue | Tuple | NamedTuple, counters : Hash(K, T), touch : Bool | Symbol | Array(Symbol) = false) : Int64 forall K, T
       guard_writes!
+      if id.is_a?(Tuple) || id.is_a?(NamedTuple)
+        return __update_counter_keys([id], counters, touch)
+      end
       __require_single_counter_key
-      __apply_counter_update(current_scope.where(primary_name, :eq, id.as(Grant::Columns::Type)), counters, touch)
+      __apply_counter_update(current_scope.where(primary_name, :eq, id), counters, touch)
     end
 
     # Adjusts counter columns on every row whose primary key is in *ids* with one
-    # `UPDATE ... WHERE pk IN (...)` statement.
+    # UPDATE per batch. For composite keys, pass an array of ordered tuples.
+    # Each batch fits the adapter bind budget and `in_clause_limit`.
     #
     # *counters* maps a column to a signed delta (positive adds, negative
     # subtracts; a NULL column counts as zero). A scaled `BigDecimal` column takes an
@@ -40,21 +83,44 @@ module Grant::Counters
     # ```
     def update_counters(ids : Array(I), counters : Hash(K, T), touch : Bool | Symbol | Array(Symbol) = false) : Int64 forall I, K, T
       guard_writes!
-      __require_single_counter_key
       return 0_i64 if ids.empty?
+      {% if I <= Tuple %}
+        __update_counter_keys(ids, counters, touch)
+      {% else %}
+        __require_single_counter_key
+        affected = 0_i64
+        ids.each_slice(MAX_IDS_PER_STATEMENT) do |slice|
+          affected += __apply_counter_update(current_scope.where(primary_name, :in, slice), counters, touch)
+        end
+        affected
+      {% end %}
+    end
 
-      # One statement per slice keeps very long lists under the bind-parameter
-      # limit of every adapter; ordinary lists are a single statement.
-      affected = 0_i64
-      ids.each_slice(MAX_IDS_PER_STATEMENT) do |slice|
-        affected += __apply_counter_update(current_scope.where(primary_name, :in, slice), counters, touch)
+    private def __counter_key_columns : Array(String)
+      if self.responds_to?(:composite_primary_key_columns) && self.composite_primary_key?
+        return self.composite_primary_key_columns.map(&.to_s)
       end
-      affected
+      [primary_name]
     end
 
     private def __require_single_counter_key : Nil
       return unless self.responds_to?(:composite_primary_key?) && self.composite_primary_key?
-      raise ArgumentError.new("#{name} has a composite key. One value does not name one row. Use increment! or decrement! on the record.")
+      raise KeySelection.incomplete_key(__counter_key_columns)
+    end
+
+    private def __update_counter_keys(keys : Array(Tuple | NamedTuple), counters : Hash(K, T),
+                                      touch : Bool | Symbol | Array(Symbol)) : Int64 forall K, T
+      scope = current_scope
+      assembler = scope.assembler
+      assembler.where
+      reserved = assembler.numbered_parameters.size.to_u64 + counters.size + __counter_touch_columns(touch).size
+      selection = KeySelection.decide(__counter_key_columns, keys, adapter.bulk_bind_limit.to_u16,
+        reserved, Grant.settings.positive_in_clause_limit.to_u32)
+      affected = 0_i64
+      selection.values.each_slice(selection.batch_size) do |batch|
+        affected += __apply_counter_update(scope.where_tuples(selection.columns, batch), counters, touch)
+      end
+      affected
     end
 
     # :nodoc:

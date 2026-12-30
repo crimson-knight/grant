@@ -309,7 +309,7 @@ describe "Adding to a decimal column" do
 
     it "refuses a partial key before any statement" do
       [1_i64, 2_i64].each { |id| DecimalCounterLine.create!(shop_id: 1_i64, line_id: id, price: dec("10.10")) }
-      message = "DecimalCounterLine has a composite key. One value does not name one row. Use increment! or decrement! on the record."
+      message = "Expected a complete counter key (shop_id, line_id) with one non-nil value per column"
       WriteSqlCapture.statements do
         expect_raises(ArgumentError, message) { DecimalCounterLine.update_counters(1_i64, {:price => 1}) }
         expect_raises(ArgumentError, message) { DecimalCounterLine.update_counters([1_i64], {:price => 1}) }
