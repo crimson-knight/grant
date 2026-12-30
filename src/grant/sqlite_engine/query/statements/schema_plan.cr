@@ -87,8 +87,13 @@ module Grant::SQLiteEngine::Query
       statement = @statement
       return unless statement.is_a?(SQL::Drop) && statement.kind.table?
       if table = @session.write_table(statement.name.value, statement.schema.try(&.value))
-        preparation.delete(table, dropping: true)
+        preparation.delete(table)
       end
+    end
+
+    # Only a DROP TABLE has foreign key work to prepare.
+    protected def row_writer(session : Session) : RowWriter
+      RowWriter::DropTable
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))

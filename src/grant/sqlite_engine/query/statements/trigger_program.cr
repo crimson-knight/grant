@@ -144,11 +144,22 @@ module Grant::SQLiteEngine::Query
   class TriggerProgramCache
     @programs = {} of {TriggerDefinition, ConflictAction} => TriggerProgram
     # Why programs did not compile, for a cache that asks after many of them
-    # (*remembers_failures*). Such a cache lives as long as one analysis, so a
-    # table created later is never missed.
+    # (*remembers_failures*). Such a cache lives as long as one analysis, or as
+    # the plan of one DROP, so a table created later is never missed.
     @failures = {} of {TriggerDefinition, ConflictAction} => Exception
 
-    def initialize(@remembers_failures : Bool = false)
+    # The foreign key actions whose programs are coded already, each once
+    # (getRowTrigger): *true* for ON UPDATE. Only the programs of a DROP TABLE
+    # have the list. It says that the triggers of an action's table compile
+    # with them, before the statement runs (`RowWriter`).
+    getter coded_actions : Set({ForeignKeyRule, Bool})?
+
+    def initialize(@remembers_failures : Bool = false, @coded_actions : Set({ForeignKeyRule, Bool})? = nil)
+    end
+
+    # The programs of one DROP TABLE.
+    def self.for_drop : TriggerProgramCache
+      new(remembers_failures: true, coded_actions: Set({ForeignKeyRule, Bool}).new)
     end
 
     # Compiles, or finds, the programs of the triggers in *list* that
@@ -369,7 +380,7 @@ module Grant::SQLiteEngine::Query
     def fire_table_triggers(table : WriteTable, event : SQL::TriggerEvent, before : Bool, old_rowid : Int64?,
                             old : Array(Value)?, new_rowid : Int64?, new : Array(Value)?, override : ConflictAction,
                             list_of_changed_names : Array(String)? = nil) : Nil
-      return if @silent || own_triggers_off?
+      return if @silent || !row_writer.fires_triggers?
       list = table.list_of_triggers(@session)
       return if list.empty?
       fire_triggers(list, table.trigger_target, event, before, old_rowid, old, new_rowid, new, override, list_of_changed_names)
@@ -395,21 +406,23 @@ module Grant::SQLiteEngine::Query
     # (sqlite3FkDropTable sets disableTriggers).
     property? triggers_disabled = false
 
-    # Whether the row under way is one DROP TABLE deletes itself. The rows a
-    # foreign key action changes for it fire their triggers: C codes the action
-    # with a parser of its own (fkActionTrigger), where disableTriggers is 0.
-    private def own_triggers_off? : Bool
-      @triggers_disabled && @nested == 0 && @trigger_depth == 0
+    # What changes the row under way. The switch of a DROP TABLE holds for the
+    # rows it deletes itself: C codes the action with a parser of its own
+    # (fkActionTrigger), where disableTriggers is 0.
+    private def row_writer : RowWriter
+      return RowWriter::ForeignKeyAction if @nested > 0
+      return RowWriter::TriggerStep if @trigger_depth > 0
+      @triggers_disabled ? RowWriter::DropTable : RowWriter::Statement
     end
 
     # Whether *table* has a trigger for *event*, in a run that fires them.
     def triggers_for?(table : WriteTable, event : SQL::TriggerEvent) : Bool
-      !@silent && !own_triggers_off? && table.has_triggers_for?(@session, event)
+      !@silent && row_writer.fires_triggers? && table.has_triggers_for?(@session, event)
     end
 
     # Whether a trigger fires for *event* at this time on *table*.
     def triggers_fire?(table : WriteTable, event : SQL::TriggerEvent, before : Bool) : Bool
-      return false if @silent || own_triggers_off?
+      return false if @silent || !row_writer.fires_triggers?
       table.list_of_triggers(@session).any? { |trigger| trigger.event == event && trigger.before? == before }
     end
 

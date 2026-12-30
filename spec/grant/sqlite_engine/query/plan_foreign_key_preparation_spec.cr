@@ -153,7 +153,7 @@ describe Grant::SQLiteEngine::Query::SchemaPlan do
       statement = Grant::SQLiteEngine::SQL::Parser.parse(sql)
       raise "expected DROP" unless statement.is_a?(Grant::SQLiteEngine::SQL::Drop)
       plan = Grant::SQLiteEngine::Query::SchemaPlan.new(session, statement, sql)
-      preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+      preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, :drop_table)
       plan.prepare_foreign_keys_with(preparation)
       preparation.list_of_messages.should eq([%(cannot UPDATE generated column "g")])
     end
@@ -167,7 +167,7 @@ describe Grant::SQLiteEngine::Query::SchemaPlan do
         statement = Grant::SQLiteEngine::SQL::Parser.parse(sql)
         raise "expected DROP" unless statement.is_a?(Grant::SQLiteEngine::SQL::Drop)
         plan = Grant::SQLiteEngine::Query::SchemaPlan.new(session, statement, sql)
-        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, :drop_table)
         plan.prepare_foreign_keys_with(preparation)
         preparation.list_of_messages.should be_empty
       end
@@ -522,7 +522,7 @@ describe Grant::SQLiteEngine::Query::InsertPlan do
     it "records nothing for a single-row INSERT into the parent" do
       session = PlanForeignKeyPreparationFixture.session
       plan = PlanForeignKeyPreparationFixture.insert(session, "INSERT INTO p VALUES (1, 2, 3)")
-      preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+      preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, :statement)
       plan.prepare_foreign_keys_with(preparation)
       preparation.list_of_messages.should eq([] of String)
     end
@@ -531,7 +531,7 @@ describe Grant::SQLiteEngine::Query::InsertPlan do
       it "records nothing" do
         session = PlanForeignKeyPreparationFixture.session
         plan = PlanForeignKeyPreparationFixture.insert(session, "INSERT INTO p VALUES (1, 2, 3) ON CONFLICT(a) DO UPDATE SET d = 5")
-        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, :statement)
         plan.prepare_foreign_keys_with(preparation)
         preparation.list_of_messages.should eq([] of String)
       end
@@ -541,7 +541,7 @@ describe Grant::SQLiteEngine::Query::InsertPlan do
       it "records the mismatch" do
         session = PlanForeignKeyPreparationFixture.session
         plan = PlanForeignKeyPreparationFixture.insert(session, "INSERT INTO p VALUES (1, 2, 3)")
-        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, true)
+        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, :trigger_step)
         plan.prepare_foreign_keys_with(preparation)
         preparation.list_of_messages.should_not eq([] of String)
         preparation.list_of_messages.should eq([PlanForeignKeyPreparationFixture::MISMATCH])
@@ -555,7 +555,7 @@ describe Grant::SQLiteEngine::Query::UpdatePlan do
     it "records nothing for an UPDATE of a column no key names" do
       session = PlanForeignKeyPreparationFixture.session
       plan = PlanForeignKeyPreparationFixture.update(session, "UPDATE p SET d = 1 WHERE 0")
-      preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+      preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, :statement)
       plan.prepare_foreign_keys_with(preparation)
       preparation.list_of_messages.should eq([] of String)
     end
@@ -564,7 +564,7 @@ describe Grant::SQLiteEngine::Query::UpdatePlan do
       it "records nothing" do
         session = PlanForeignKeyPreparationFixture.session
         plan = PlanForeignKeyPreparationFixture.update(session, "UPDATE k SET y = 1 WHERE 0")
-        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, :statement)
         plan.prepare_foreign_keys_with(preparation)
         preparation.list_of_messages.should eq([] of String)
       end
@@ -576,7 +576,7 @@ describe Grant::SQLiteEngine::Query::UpdatePlan do
         session.prepare("PRAGMA foreign_keys = OFF").step
         plan = PlanForeignKeyPreparationFixture.update(session, "UPDATE p SET b = 2 WHERE 0")
         session.prepare("PRAGMA foreign_keys = ON").step
-        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, :statement)
         plan.prepare_foreign_keys_with(preparation)
         preparation.list_of_messages.should_not be_empty
         preparation.list_of_messages.last.should eq(PlanForeignKeyPreparationFixture::MISMATCH)
@@ -590,7 +590,7 @@ describe Grant::SQLiteEngine::Query::DeletePlan do
     it "records nothing for a DELETE from a child whose key has a parent key" do
       session = PlanForeignKeyPreparationFixture.session
       plan = PlanForeignKeyPreparationFixture.delete(session, "DELETE FROM k WHERE 0")
-      preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+      preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, :statement)
       plan.prepare_foreign_keys_with(preparation)
       preparation.list_of_messages.should eq([] of String)
     end
@@ -600,7 +600,7 @@ describe Grant::SQLiteEngine::Query::DeletePlan do
         session = PlanForeignKeyPreparationFixture.session
         session.prepare("PRAGMA foreign_keys = OFF").step
         plan = PlanForeignKeyPreparationFixture.delete(session, "DELETE FROM c WHERE 0")
-        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, :statement)
         plan.prepare_foreign_keys_with(preparation)
         preparation.list_of_messages.should eq([PlanForeignKeyPreparationFixture::MISMATCH])
       end
@@ -611,7 +611,7 @@ describe Grant::SQLiteEngine::Query::DeletePlan do
         session = PlanForeignKeyPreparationFixture.session
         session.prepare("PRAGMA foreign_keys = OFF").step
         plan = PlanForeignKeyPreparationFixture.delete(session, "DELETE FROM p WHERE 0")
-        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+        preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, :statement)
         plan.prepare_foreign_keys_with(preparation)
         preparation.list_of_messages.should_not eq([PlanForeignKeyPreparationFixture::MISMATCH])
         preparation.list_of_messages.should eq([PlanForeignKeyPreparationFixture::MISMATCH, PlanForeignKeyPreparationFixture::MISMATCH])

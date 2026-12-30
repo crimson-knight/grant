@@ -263,6 +263,7 @@ Earlier statements in a migration without a transaction remain in effect.
 Some changes to a SQLite table need a rebuild: create a new table, copy the rows, `DROP` the old table,
 rename. If `foreign_keys` is on, the `DROP` also acts on the rows that refer to the table, without an
 error: `ON DELETE SET NULL` sets those references to NULL, and `ON DELETE CASCADE` deletes those rows.
+Those rows fire the triggers of their own tables, and one that names a missing table refuses the `DROP`.
 C SQLite does the same. So turn the keys off first:
 
 - **When Grant rebuilds a table itself**, as for `change_column` or `remove_column`, it does this for you.

@@ -200,7 +200,7 @@ module Grant::SQLiteEngine::Query
     end
 
     def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
-      preparation.update(@table, @assignments.list_of_positions, @codes_replace)
+      preparation.update(@table, @assignments.list_of_positions, @codes_replace, @override, @list_of_changed_names)
     end
 
     def run(list_of_parameters : Array(Value)) : Array(Array(Value))
