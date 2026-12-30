@@ -43,6 +43,7 @@ module Grant::CompositeAssociation
                       end
     ensure_same_size(foreign_columns, primary_columns)
     foreign_columns.map_with_index do |column, index|
+      Grant::Query::DecimalReading.check_key_pair(parent, primary_columns[index], belongs_to ? owner : target, column)
       if belongs_to
         "#{reference}.#{primary_columns[index]} = #{current_table}.#{column}"
       else
@@ -65,7 +66,7 @@ module Grant::CompositeAssociation
   # key with a NULL part references nothing).
   @[TypeOnce]
   def self.key_values(record : Grant::Base, columns : Array(String)) : Array(Grant::Columns::Type)?
-    values = columns.map { |column| record.read_attribute(column) }
+    values = columns.map { |column| record.__read_key(column) }
     values.any?(Nil) ? nil : values
   end
 
@@ -75,8 +76,7 @@ module Grant::CompositeAssociation
     key_values(owner, columns)
   end
 
-  # Text identity of a key tuple, so `Int32` and `Int64` spellings of one key
-  # match and the tuple can key a `Hash`.
+  # Identifies a list of foreign key columns.
   @[TypeOnce]
   def self.composite?(foreign_key : String) : Bool
     foreign_key.includes?(',')
@@ -116,7 +116,7 @@ module Grant::CompositeAssociation
       keys = primary_keys || raise ArgumentError.new("#{record.class.name}: the referenced key columns are unknown")
       ensure_same_size(foreign_keys, keys)
       foreign_keys.each_with_index do |column, index|
-        value = parent.read_attribute(keys[index])
+        value = parent.__read_key(keys[index])
         if value.nil?
           record.clear_nullable_attribute(column)
         else
@@ -133,7 +133,7 @@ module Grant::CompositeAssociation
   def self.assign_key(record : Grant::Base, columns : Array(String), values : Array(Grant::Columns::Type)) : Nil
     ensure_same_size(columns, values)
     columns.each_with_index do |column, index|
-      record.write_attribute(column, values[index]) unless record.read_attribute(column) == values[index]
+      record.write_attribute(column, values[index]) unless record.__read_key(column) == values[index]
     end
   end
 
@@ -152,7 +152,7 @@ module Grant::CompositeAssociation
     lookup = {} of Array(Grant::Columns::Type) => Grant::Base
     tuples.each_slice(Grant.settings.positive_in_clause_limit) do |chunk|
       loader.call(chunk).each do |target|
-        lookup[primary_keys.map { |column| target.read_attribute(column) }] = target
+        lookup[primary_keys.map { |column| target.__read_key(column) }] = target
       end
     end
 
@@ -174,7 +174,7 @@ module Grant::CompositeAssociation
     grouped = {} of Array(Grant::Columns::Type) => Array(Grant::Base)
     tuples.each_slice(Grant.settings.positive_in_clause_limit) do |chunk|
       loader.call(chunk).each do |target|
-        (grouped[foreign_keys.map { |column| target.read_attribute(column) }] ||= [] of Grant::Base) << target
+        (grouped[foreign_keys.map { |column| target.__read_key(column) }] ||= [] of Grant::Base) << target
       end
     end
 

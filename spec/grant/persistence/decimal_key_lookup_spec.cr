@@ -22,8 +22,8 @@ module DecimalKeyWalk
       Input.new("0.20", scale.zero? ? nil : unit // 5),
       Input.new("2000", 2000 * unit),
       Input.new(Int64::MAX, Int64::MAX.to_i128 * unit < limit ? Int64::MAX.to_i128 * unit : nil),
-      Input.new(last, limit - 1), Input.new(outside, nil),
-      Input.new("-#{last}", 1 - limit), Input.new("-#{outside}", nil),
+      Input.new(last, limit - 1_i128), Input.new(outside, nil),
+      Input.new("-#{last}", 1_i128 - limit), Input.new("-#{outside}", nil),
       Input.new(extra, nil), Input.new("abc", nil), Input.new("", nil), Input.new("21", 21 * unit),
     ]
   end
@@ -157,3 +157,185 @@ end
     end
   {% end %}
 {% end %}
+
+# Each owner has seven foreign columns. The unqualified one exercises
+# the implicit declaration. A second hop uses a plain integer equality.
+{% for precision in DecimalKeyWalk::PRECISIONS %}
+  {% for scale in DecimalKeyWalk::SCALES %}
+    {% tag = "#{precision}s#{scale}".id; owner = "WalkOwner#{tag}".id; note = "WalkNote#{tag}".id; endpoint = "WalkEnd#{tag}".id %}
+    class {{ owner }} < Grant::Base
+      connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+      table walk_owners_{{ tag }}
+      column code : Grant::Decimal128, primary: true, precision: {{ precision }}, scale: {{ scale }}, auto: false
+      column notes_count : Int32 = 0
+      column updated_at : Time?
+      has_many :notes, class_name: {{ note }}, foreign_key: :owner_code, primary_key: :code, dependent: :delete_all
+      has_one :single_note, class_name: {{ note }}, foreign_key: :owner_code, primary_key: :code
+      has_many :ends, class_name: {{ endpoint }}, through: :notes, source: :endpoint
+      has_many :back_notes, class_name: {{ note }}, through: :ends, source: :back
+      has_one :first_end, class_name: {{ endpoint }}, through: :walk_notes_{{ tag }}, source: :endpoint, foreign_key: :owner_code, primary_key: :code
+      {% for digits in DecimalKeyWalk::PRECISIONS %}
+        {% for places in DecimalKeyWalk::SCALES %}
+          has_many :links_{{ digits }}s{{ places }}, class_name: {{ note }}, foreign_key: :fk_{{ digits }}s{{ places }}, primary_key: :code
+        {% end %}
+      {% end %}
+    end
+
+    class {{ note }} < Grant::Base
+      connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+      table walk_notes_{{ tag }}
+      column id : Grant::Decimal128, precision: 19, scale: 2, primary: true, auto: false
+      column owner_code : Grant::Decimal128?
+      column endpoint_id : Int64?
+      belongs_to :owner, class_name: {{ owner }}, foreign_key: :owner_code, primary_key: :code, optional: true, counter_cache: :notes_count, touch: true
+      belongs_to :endpoint, class_name: {{ endpoint }}, foreign_key: :endpoint_id, optional: true
+      {% for digits in DecimalKeyWalk::PRECISIONS %}
+        {% for places in DecimalKeyWalk::SCALES %}
+          column fk_{{ digits }}s{{ places }} : Grant::Decimal128?, precision: {{ digits }}, scale: {{ places }}
+        {% end %}
+      {% end %}
+    end
+
+    class {{ endpoint }} < Grant::Base
+      connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+      table walk_ends_{{ tag }}
+      column id : Int64, primary: true, auto: false
+      has_many :back, class_name: {{ note }}, foreign_key: :endpoint_id
+    end
+
+    describe "destination keys at ({{ precision }}, {{ scale }})" do
+      before_all do
+        {{ owner }}.migrator.drop_and_create
+        {{ note }}.migrator.drop_and_create
+        {{ endpoint }}.migrator.drop_and_create
+        %w[0.20 20 2000].each_with_index do |text, index|
+          amount = Grant::Decimal128.parse(text)
+          {{ owner }}.create!(code: amount) unless index.zero? && {{ scale }} == 0
+          {{ endpoint }}.create!(id: index.to_i64 + 1)
+          row = {{ note }}.new(id: amount, owner_code: amount, endpoint_id: index.to_i64 + 1)
+          {% for digits in DecimalKeyWalk::PRECISIONS %}
+            {% for places in DecimalKeyWalk::SCALES %}
+              row.fk_{{ digits }}s{{ places }} = amount unless index.zero? && {{ places }} == 0
+            {% end %}
+          {% end %}
+          row.save!
+        end
+      end
+      after_all do
+        {{ note }}.migrator.drop
+        {{ endpoint }}.migrator.drop
+        {{ owner }}.migrator.drop
+      end
+
+      it "binds each spelling in the units of the child column" do
+        DecimalKeyWalk.inputs({{ precision }}_u8, {{ scale }}_u8).each do |input|
+          unit = 10_i128 ** {{ scale }}
+          expected = case input.units
+                     when 20 * unit   then 2_i64
+                     when 2000 * unit then 3_i64
+                     when unit // 5   then 1_i64
+                     end
+          parent = {{ owner }}.find(input.spelling)
+          parent.nil?.should eq(expected.nil?)
+          next unless parent && expected
+          parent.notes.count.should eq(1)
+          parent.notes.exists?.should be_true
+          parent.notes.where(endpoint_id: expected).count.should eq(1)
+          parent.notes.all("LIMIT 5").map(&.endpoint_id).should eq([expected])
+          parent.notes.to_a.map(&.endpoint_id).should eq([expected])
+          parent.notes.find(input.spelling).try(&.endpoint_id).should eq(expected)
+          parent.notes.find([input.spelling]).map(&.endpoint_id).should eq([expected])
+          parent.notes.exists?(input.spelling).should be_true
+          parent.notes.includes?(parent.notes.first!).should be_true
+          parent.single_note.try(&.endpoint_id).should eq(expected)
+          parent.ends.to_a.map(&.id).should eq([expected])
+          parent.ends.all("LIMIT 5").map(&.id).should eq([expected])
+          parent.back_notes.to_a.map(&.endpoint_id).should eq([expected])
+          parent.first_end.try(&.id).should eq(expected)
+          {{ note }}.where(owner: parent).to_a.map(&.endpoint_id).should eq([expected])
+          {{ note }}.find!(input.spelling).owner.try(&.code).should eq(parent.code)
+          {% for digits in DecimalKeyWalk::PRECISIONS %}
+            {% for places in DecimalKeyWalk::SCALES %}
+              {% field = "links_#{digits}s#{places}".id %}
+              matches = expected == 1 && {{ places }} == 0 ? [] of Int64 : [expected]
+              parent.{{ field }}.to_a.map(&.endpoint_id).should eq(matches)
+              parent.{{ field }}.all("LIMIT 5").map(&.endpoint_id).should eq(matches)
+              parent.{{ field }}.count.should eq(matches.size)
+            {% end %}
+          {% end %}
+        end
+      end
+
+      it "distributes preloaded children by amount and preserves the other owners on writes" do
+        {{ owner }}.preload(:notes, :ends, :back_notes).to_a.each do |parent|
+          parent.notes.map(&.id).should eq([parent.code])
+          parent.back_notes.map(&.id).should eq([parent.code])
+          parent.ends.map(&.id).should eq(parent.notes.map(&.endpoint_id))
+        end
+        {{ owner }}.includes(:notes).to_a.each { |parent| parent.notes.map(&.id).should eq([parent.code]) }
+        {{ note }}.preload(:owner).to_a.each do |row|
+          expected = row.endpoint_id == 1 && {{ scale }} == 0 ? nil : row.owner_code
+          row.owner.try(&.code).should eq(expected)
+        end
+        before = {{ note }}.order(:endpoint_id).to_a.map { |row| {row.id, row.owner_code} }
+        parent_keys = {{ owner }}.all.to_a.map(&.code)
+        {{ owner }}.transaction do
+          parent = {{ owner }}.find!("20")
+          parent.notes_count.should eq(1)
+          parent.notes.ids = ["20", "20.00"]
+          {{ note }}.order(:endpoint_id).to_a.map { |row| {row.id, row.owner_code} }.should eq(before)
+          parent.notes.delete(parent.notes.first!)
+          {{ note }}.order(:endpoint_id).to_a.map { |row| {row.id, row.owner_code} }.should eq([before.first, before.last])
+          parent.reload.notes_count.should eq(0)
+          raise Grant::Transaction::Rollback.new
+        end
+        {{ owner }}.transaction do
+          {{ owner }}.destroy(20)
+          {{ owner }}.all.to_a.map(&.code).should eq(parent_keys.reject { |code| code == Grant::Decimal128.new(20) })
+          {{ note }}.order(:endpoint_id).to_a.map { |row| {row.id, row.owner_code} }.should eq([before.first, before.last])
+          raise Grant::Transaction::Rollback.new
+        end
+        {{ note }}.order(:endpoint_id).to_a.map { |row| {row.id, row.owner_code} }.should eq(before)
+      end
+
+      it "refuses only SQLite comparisons of incompatible stored columns" do
+        if CURRENT_ADAPTER == "sqlite" && ({{ precision }} > 18 || {{ scale }} != 4)
+          message = "SQLite cannot compare {{ owner }}.code (precision {{ precision }}, scale {{ scale }}) with {{ note }}.owner_code (precision 18, scale 4). Give both columns the same declaration."
+          expect_raises(Grant::DecimalKeyMismatch, message) { {{ owner }}.joins(:notes).to_a }
+          expect_raises(Grant::DecimalKeyMismatch, message) { {{ owner }}.left_joins(:notes).to_a }
+          expect_raises(Grant::DecimalKeyMismatch, message) { {{ owner }}.where.associated(:notes).to_a }
+          expect_raises(Grant::DecimalKeyMismatch, message) { {{ owner }}.includes(:notes).where("walk_notes_{{ tag }}.endpoint_id": 2_i64).to_a }
+          expect_raises(Grant::DecimalKeyMismatch, message) { {{ owner }}.reset_counters(20, :notes) }
+        else
+          {{ owner }}.joins(:notes).to_a.size.should eq({{ owner }}.count)
+          {{ owner }}.left_joins(:notes).to_a.size.should eq({{ owner }}.count)
+          {{ owner }}.where.associated(:notes).to_a.size.should eq({{ owner }}.count)
+          {{ owner }}.includes(:notes).where("walk_notes_{{ tag }}.endpoint_id": 2_i64).to_a.map(&.code).should eq([Grant::Decimal128.new(20)])
+          {{ owner }}.reset_counters(20, :notes)
+          {{ owner }}.find!(20).notes_count.should eq(1)
+        end
+      end
+    end
+  {% end %}
+{% end %}
+
+class DefaultWideKey < Grant::Base
+  connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+  table default_wide_keys
+  column code : Grant::Decimal128 = Grant::Decimal128.parse("20"), primary: true, auto: false, precision: 38, scale: 2
+  column label : String?
+end
+
+describe "a wide decimal primary key with a default" do
+  it "stores the default at column scale and deletes the freshly read row" do
+    DefaultWideKey.migrator.drop_and_create
+    begin
+      DefaultWideKey.create!(label: "default")
+      DefaultWideKey.find!("20.00").label.should eq("default")
+      DefaultWideKey.first!.destroy.should be_true
+      DefaultWideKey.count.should eq(0)
+    ensure
+      DefaultWideKey.migrator.drop
+    end
+  end
+end

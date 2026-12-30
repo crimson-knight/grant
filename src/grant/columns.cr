@@ -128,7 +128,7 @@ module Grant::Columns
     #
     # :nodoc:
     # collar: none, DecimalReading.declaration alone asks it; decimal_reading_spec.cr reads the answer for a column of every kind
-    def __decimal_declaration(name : String) : Grant::Query::DecimalReading::Declaration
+    def __decimal_declaration(name : String, *, decimal_only : Bool = false) : Grant::Query::DecimalReading::Declaration
       {% begin %}
         case name
         {% for column in @type.instance_vars.select(&.annotation(Grant::Column)) %}
@@ -137,6 +137,9 @@ module Grant::Columns
           {% family = converter.is_a?(Generic) ? converter.name.stringify : converter.stringify %}
           {% if ["Grant::Converters::Decimal128Column", "Grant::Converters::MoneyColumn"].includes?(family) %}
             when {{column.name.stringify}}
+              {% if family == "Grant::Converters::MoneyColumn" %}
+                return Grant::Query::DecimalReading::Declaration.new if decimal_only
+              {% end %}
               Grant::Query::DecimalReading::Declaration.new(:fixed, {{ann[:precision]}}_u8, {{ann[:scale]}}_u8)
           {% elsif family == "Grant::Converters::Decimal" %}
             when {{column.name.stringify}}
@@ -1077,6 +1080,13 @@ module Grant::Columns
       end
     end
     {% end %}
+  end
+
+  # Reads an association key as an amount, independent of the source adapter.
+  # :nodoc:
+  def __read_key(column : String | Symbol) : Grant::Columns::Type
+    value = read_attribute(column)
+    value.is_a?(Grant::StoredDecimal) ? value.decimal : value
   end
 
   def read_attribute(attribute_name : Symbol | String) : Type

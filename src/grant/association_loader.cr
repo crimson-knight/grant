@@ -136,11 +136,11 @@ module Grant
       key_values = key_values(records, foreign_key)
       lookup = {} of Grant::Columns::Type => Grant::Base
       unless key_values.empty?
-        loader.call(key_values).each { |target| lookup[target.read_attribute(primary_key)] = target }
+        loader.call(key_values).each { |target| lookup[target.__read_key(primary_key)] = target }
       end
       inverse = singular_inverse(records, name)
       records.each do |record|
-        target = lookup[record.read_attribute(foreign_key)]?
+        target = lookup[record.__read_key(foreign_key)]?
         record.set_loaded_association(name, target)
         record._adopt_strict_loading(target, false)
         if target && inverse
@@ -156,12 +156,12 @@ module Grant
       grouped = {} of Grant::Columns::Type => Array(Grant::Base)
       unless owner_values.empty?
         loader.call(owner_values).each do |target|
-          (grouped[target.read_attribute(foreign_key)] ||= [] of Grant::Base) << target
+          (grouped[target.__read_key(foreign_key)] ||= [] of Grant::Base) << target
         end
       end
       inverse = records.first?.try(&._association_inverse(name))
       records.each do |record|
-        found = grouped[record.read_attribute(primary_key)]?
+        found = grouped[record.__read_key(primary_key)]?
         if collection
           targets = found || [] of Grant::Base
           record.set_loaded_association(name, targets)
@@ -191,18 +191,18 @@ module Grant
       join_rows = owner_values.empty? ? [] of Grant::Base : join_loader.call(owner_values)
       join_by_owner = {} of Grant::Columns::Type => Array(Grant::Base)
       join_rows.each do |join_row|
-        (join_by_owner[join_row.read_attribute(join_owner_key)] ||= [] of Grant::Base) << join_row
+        (join_by_owner[join_row.__read_key(join_owner_key)] ||= [] of Grant::Base) << join_row
       end
       target_values = key_values(join_rows, join_target_key)
       targets = target_values.empty? ? [] of Grant::Base : target_loader.call(target_values)
       targets_by_key = {} of Grant::Columns::Type => Array(Grant::Base)
       targets.each do |target|
-        (targets_by_key[target.read_attribute(target_key)] ||= [] of Grant::Base) << target
+        (targets_by_key[target.__read_key(target_key)] ||= [] of Grant::Base) << target
       end
       records.each do |record|
         associated = [] of Grant::Base
-        join_by_owner[record.read_attribute(owner_key)]?.try &.each do |join_row|
-          key = join_row.read_attribute(join_target_key)
+        join_by_owner[record.__read_key(owner_key)]?.try &.each do |join_row|
+          key = join_row.__read_key(join_target_key)
           next if key.nil?
           targets_by_key[key]?.try { |found| associated.concat(found) }
         end
@@ -223,7 +223,7 @@ module Grant
       ids_by_type = {} of String => Array(Grant::Columns::Type)
       records.each do |record|
         type_name = record.read_attribute(type_column)
-        target_id = record.read_attribute(foreign_key)
+        target_id = record.__read_key(foreign_key)
         if type_name.is_a?(String) && !target_id.nil?
           (ids_by_type[type_name] ||= [] of Grant::Columns::Type) << target_id
         end
@@ -233,13 +233,13 @@ module Grant
       lookup = {} of Tuple(String, String) => Grant::Base
       ids_by_type.each do |type_name, ids|
         Grant::Polymorphic.load_polymorphic_batch(type_name, primary_key, ids.uniq).each do |target|
-          key = primary_key ? target.read_attribute(primary_key) : Grant::Polymorphic.primary_key_of(target)
+          key = primary_key ? target.__read_key(primary_key) : Grant::Polymorphic.primary_key_of(target)
           lookup[{type_name, key.to_s}] = target
         end
       end
       records.each do |record|
         type_name = record.read_attribute(type_column)
-        target_id = record.read_attribute(foreign_key)
+        target_id = record.__read_key(foreign_key)
         target = if type_name.is_a?(String) && !target_id.nil?
                    lookup[{type_name, target_id.to_s}]?
                  end
@@ -254,7 +254,9 @@ module Grant
     # `Grant.settings.in_clause_limit` are chunked by the builder.
     def self.where_in(relation : Grant::Query::Builder(M), column : String,
                       values : Array(Grant::Columns::Type)) : Grant::Query::Builder(M) forall M
-      if narrowed = narrow_in_values(values)
+      if M.__decimal_lookup?(column)
+        relation.and_in(column, values)
+      elsif narrowed = narrow_in_values(values)
         relation.where(column, :in, narrowed)
       else
         relation.where("1 = 0")
@@ -294,7 +296,7 @@ module Grant
       seen = Set(Grant::Columns::Type).new
       values = [] of Grant::Columns::Type
       records.each do |record|
-        value = record.read_attribute(key)
+        value = record.__read_key(key)
         values << value if !value.nil? && seen.add?(value)
       end
       values
@@ -352,7 +354,7 @@ module Grant
 
     def initialize(records : Array(T), *associations, **nested_associations) forall T
       {% for model in T.union_types %}
-        Grant::AssociationLoader.enable(::{{model}})
+        Grant::AssociationLoader.enable(::{{ model }})
       {% end %}
       @records = [] of Grant::Base
       records.each { |record| @records << record }

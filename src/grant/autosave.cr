@@ -487,8 +487,8 @@ module Grant::AssociationOptions
         validating = validate.is_a?(NilLiteral) ? (autosave_on || association_type == :has_many) : (validate ? true : false)
         indexed = index_errors == true
         name = association_name.id.stringify
-        owner_key_read = primary_key ? "self.read_attribute(#{primary_key.id.stringify})".id : "self.read_attribute(self.class.primary_name)".id
-        record_key_read = primary_key ? "record.read_attribute(#{primary_key.id.stringify})".id : "record.read_attribute(record.class.primary_name)".id
+        owner_key_read = primary_key ? "self.__read_key(#{primary_key.id.stringify})".id : "self.__read_key(self.class.primary_name)".id
+        record_key_read = primary_key ? "record.__read_key(#{primary_key.id.stringify})".id : "record.__read_key(record.class.primary_name)".id
       %}
 
       # The association's options, as methods so `accepts_nested_attributes_for`
@@ -619,7 +619,7 @@ module Grant::AssociationOptions
             autosaving = _autosave_on_{{ association_name.id }}?
             if autosaving && record.marked_for_destruction?
               # A key that was given after an earlier save destroyed the parent stays.
-              unless record.destroyed? && self.read_attribute({{ foreign_key }}).to_s != {{ record_key_read }}.to_s
+              unless record.destroyed? && !self.class.__matches_key?({{ foreign_key }}, self.read_attribute({{ foreign_key }}), {{ record_key_read }})
                 clear_nullable_attribute({{ foreign_key }})
               end
               record.destroy if record.persisted?
@@ -636,7 +636,7 @@ module Grant::AssociationOptions
               # The save of the parent can still change the key it is known by.
               if active && !choice.keep?
                 operation.later << Proc(Nil).new do
-                  if operation.stored.includes?(record.object_id) && read_attribute({{ foreign_key }}) != {{ record_key_read }}
+                  if operation.stored.includes?(record.object_id) && __read_key({{ foreign_key }}) != {{ record_key_read }}
                     self.set_attributes({ {{ foreign_key }} => {{ record_key_read }} })
                     _autosave_save!(operation, self, {{ name }}, autosaving, false)
                   end
@@ -661,7 +661,7 @@ module Grant::AssociationOptions
                 record.destroy if record.persisted?
               else
                 owner_key = {{ owner_key_read }}
-                key_changed = record.read_attribute({{ foreign_key }}) != owner_key
+                key_changed = record.__read_key({{ foreign_key }}) != owner_key
                 record._autosave_link!(operation, {{ foreign_key }}, owner_key) if key_changed
                 policy = Grant::Autosave::Policy.new(autosaving, _autosave_validating_{{ association_name.id }}?)
                 if policy.saves?(record.new_record?, key_changed, autosaving && record.changed_for_autosave?)
@@ -688,7 +688,7 @@ module Grant::AssociationOptions
               record.destroy if record.persisted?
               destroyed_ids << record.object_id
             else
-              key_changed = record.read_attribute({{ foreign_key }}) != owner_key
+              key_changed = record.__read_key({{ foreign_key }}) != owner_key
               record._autosave_link!(operation, {{ foreign_key }}, owner_key) if key_changed
               policy = Grant::Autosave::Policy.new(autosaving, validated)
               if policy.saves?(record.new_record?, key_changed, autosaving && record.changed_for_autosave?)

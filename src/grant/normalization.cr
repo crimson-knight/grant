@@ -167,7 +167,18 @@ module Grant::Normalization
       column == model.primary_name || Grant::AssociationRegistry.key_column?(model.name, column)
     end
 
-    private def decimal_sqlite? : Bool
+    # Checks equality in a loaded association without equating a miss with NULL.
+    # :nodoc:
+    def __matches_key?(field : String, actual : Grant::Columns::Type, requested : Grant::Columns::Type) : Bool
+      return actual.nil? && requested.nil? if actual.nil? || requested.nil?
+      return actual == requested unless __decimal_declaration(field).kind.fixed?
+      bound = __stored_key(field, requested)
+      !bound.nil? && bound == __stored_key(field, actual)
+    end
+
+    # Identifies SQLite even while a scatter query only has a quoting adapter.
+    # :nodoc:
+    def decimal_sqlite? : Bool
       {% if @type.class.has_method?(:quoting_adapter) %}
         quoting_adapter.sqlite?
       {% else %}

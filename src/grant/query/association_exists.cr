@@ -77,6 +77,7 @@ module Grant::Query::AssociationHops
 
     name = ->(column : String) { quoted ? quote.quote(column) : column }
     parts = foreign_columns.map_with_index do |foreign, index|
+      Grant::Query::DecimalReading.check_key_pair(parent, primary_columns[index], belongs ? hop.owner_class : hop.target_class, foreign)
       if belongs
         "#{target_ref}.#{name.call(primary_columns[index])} = #{owner_ref}.#{name.call(foreign)}"
       else

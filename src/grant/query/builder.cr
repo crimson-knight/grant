@@ -962,6 +962,7 @@ class Grant::Query::Builder(Model)
   private def add_polymorphic_as_eager_load_join(reflection : Grant::Reflection, target : Builder(Model), eager : Bool) : Nil
     target_model = reflection.klass
     type_column = reflection.foreign_type || return
+    Grant::Query::DecimalReading.check_key_pair(Model, reflection.primary_key, target_model, reflection.foreign_key)
     type_name = Model.polymorphic_name.gsub("'", "''")
     on = "#{target_model.quote(target_model.table_name)}.#{target_model.quote(reflection.foreign_key)} = #{Model.quote(Model.table_name)}.#{Model.quote(reflection.primary_key)}" \
          " AND #{target_model.quote(target_model.table_name)}.#{target_model.quote(type_column)} = '#{type_name}'"

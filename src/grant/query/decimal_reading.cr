@@ -1,6 +1,10 @@
 require "../strict_annotations"
 
 module Grant
+  # Raised when SQLite would compare different representations of two amounts.
+  class DecimalKeyMismatch < ErrorBase
+  end
+
   # Raised by `pluck`, `pick`, `ids`, `min`, `max` and the keys of `group` for a
   # decimal in the database that its Crystal type cannot hold: `NaN`, more than
   # 38 digits in a `Grant::Decimal128`, digits past the `scale:` of the column,
@@ -83,6 +87,8 @@ module Grant::Query::DecimalReading
       return value unless kind.fixed?
       amount = if value.is_a?(Grant::Decimal128)
                  value
+               elsif value.is_a?(Grant::StoredDecimal)
+                 value.decimal
                elsif value.is_a?(Grant::Money)
                  value.amount
                elsif value.is_a?(String) || value.is_a?(Number)
@@ -119,6 +125,19 @@ module Grant::Query::DecimalReading
         amount.to_s
       end
     end
+  end
+
+  # Checks a column pair only when SQL compares the stored values directly.
+  def self.check_key_pair(left : Grant::Base.class, column : String?, right : Grant::Base.class, other : String?) : Nil
+    return unless column && other
+    first = left.__decimal_declaration(column, decimal_only: true)
+    return unless first.kind.fixed?
+    second = right.__decimal_declaration(other, decimal_only: true)
+    return unless second.kind.fixed?
+    return if first.scale == second.scale && first.integer_on_sqlite? == second.integer_on_sqlite?
+    return unless left.decimal_sqlite?
+
+    raise Grant::DecimalKeyMismatch.new("SQLite cannot compare #{left.name}.#{column} (precision #{first.precision}, scale #{first.scale}) with #{right.name}.#{other} (precision #{second.precision}, scale #{second.scale}). Give both columns the same declaration.")
   end
 
   # What the model behind *field* declares about it: a column of *model*, or

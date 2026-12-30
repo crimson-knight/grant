@@ -136,6 +136,7 @@ module Grant::CounterCache
                  raise ArgumentError.new("#{name}##{association} has no counter cache; declare `counter_cache:` on the child's belongs_to")
         child_class = Grant::AssociationRegistry.model_class(reflection.class_name) ||
                       raise Grant::AssociationNotFoundError.new(name, association.to_s)
+        Grant::Query::DecimalReading.check_key_pair(self, reflection.primary_key, child_class, reflection.foreign_key)
         child_table = child_class.table_name
         subquery = "(SELECT COUNT(*) FROM #{quote(child_table)} WHERE #{quote(child_table)}.#{adapter.quote(reflection.foreign_key)} = #{quoted_table_name}.#{quote(reflection.primary_key)})"
         relation = __counter_write_scope.where(primary_name, :eq, id.as(Grant::Columns::Type))
@@ -229,7 +230,7 @@ module Grant::AssociationOptions
             {column => delta})
           if association_loaded?({{association_name.id.stringify}})
             if parent = get_loaded_association({{association_name.id.stringify}}).as?({{model_class.id}})
-              parent.__counter_adjust_in_memory(column, delta) if parent.read_attribute({{model_class.id}}.primary_name) == parent_key
+              parent.__counter_adjust_in_memory(column, delta) if {{model_class.id}}.__matches_key?({{model_class.id}}.primary_name, parent.read_attribute({{model_class.id}}.primary_name), parent_key)
             end
           end
         end

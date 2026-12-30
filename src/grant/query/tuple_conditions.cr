@@ -285,7 +285,7 @@ class Grant::Query::Builder(Model)
     {ordered, missing}
   end
 
-  # Text identity of a key tuple, so Int32 and Int64 spellings of one key match.
+  # Converts the tuple as a unit. One missing component rules out the whole candidate.
   @[TypeOnce]
   private def stored_tuple(columns : Array(String), values : Array(Grant::Columns::Type)) : Array(Grant::Columns::Type)?
     values.map_with_index do |value, index|

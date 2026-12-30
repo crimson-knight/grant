@@ -84,7 +84,8 @@ class Grant::LoadedAssociationCollection(Owner, Target)
   end
 
   def find(value) : Target?
-    @records.find { |record| record.primary_key_value == value }
+    key = Target.__key_identity(value) || return
+    @records.find { |record| Target.__key_identity(record.primary_key_value) == key }
   end
 
   def find!(value) : Target
@@ -93,7 +94,7 @@ class Grant::LoadedAssociationCollection(Owner, Target)
 
   def find_by(**args) : Target?
     @records.find do |record|
-      args.to_h.all? { |key, value| record.read_attribute(key.to_s) == value }
+      args.to_h.all? { |key, value| Target.__matches_key?(key.to_s, record.read_attribute(key.to_s), value) }
     end
   end
 
@@ -103,7 +104,7 @@ class Grant::LoadedAssociationCollection(Owner, Target)
 
   def where(**args)
     filtered = @records.select do |record|
-      args.to_h.all? { |key, value| record.read_attribute(key.to_s) == value }
+      args.to_h.all? { |key, value| Target.__matches_key?(key.to_s, record.read_attribute(key.to_s), value) }
     end
     if association_owner = @association_owner
       if key = @foreign_key
@@ -138,8 +139,8 @@ class Grant::LoadedAssociationCollection(Owner, Target)
 
   def <<(record : Target) : self
     association_owner = owner
-    owner_value = association_owner.read_attribute(primary_key)
-    key_changed = record.read_attribute(foreign_key) != owner_value
+    owner_value = association_owner.__read_key(primary_key)
+    key_changed = record.__read_key(foreign_key) != owner_value
     type_changed = if column = type_column
                      record.read_attribute(column) != association_owner.class.name
                    else
@@ -232,7 +233,7 @@ class Grant::LoadedAssociationCollection(Owner, Target)
 
   private def assign_to_owner(record : Target) : Nil
     association_owner = owner
-    record.write_attribute(foreign_key, association_owner.read_attribute(primary_key))
+    record.write_attribute(foreign_key, association_owner.__read_key(primary_key))
     if column = type_column
       record.write_attribute(column, association_owner.class.name)
     end
