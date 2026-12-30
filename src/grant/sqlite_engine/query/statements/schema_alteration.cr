@@ -440,8 +440,12 @@ module Grant::SQLiteEngine::Query
       end
       check_views("")
       sql = entry.sql || raise SQLError.new("table #{entry.object_name} has no CREATE statement")
-      new_sql = SchemaAlteration.without_column(sql, position)
       table_name = entry.object_name
+      new_sql = begin
+        SchemaAlteration.without_column(sql, position)
+      rescue error : SQL::ParseError
+        raise SQLError.new("error in table #{table_name} after drop column: #{error.message}")
+      end
       rows = [] of {Int64?, Array(Value)}
       @run.cursor_rows(table) { |rowid, row| rows << {rowid, row} }
       database.rewrite_schema_rows do |record|
@@ -567,9 +571,13 @@ module Grant::SQLiteEngine::Query
     end
 
     # The CREATE TABLE text without column *position* (sqlite3AlterDropColumn).
+    # The last column goes with the comma token before it. C looks for that
+    # comma backward from the column's name and takes one inside a comment
+    # too; a table it refuses for that raises the same `SQL::ParseError` here.
     def self.without_column(sql : String, position : Int32) : String
       tokens = tokens(sql)
       starts = [] of Int32
+      separator = 0
       depth = 0
       column_start = false
       list_end = column_list_end(sql)
@@ -584,6 +592,7 @@ module Grant::SQLiteEngine::Query
           next
         when .comma?
           column_start = depth == 1
+          separator = token.start if column_start && token.start < list_end
           next
         end
         if depth == 1 && column_start
@@ -596,8 +605,10 @@ module Grant::SQLiteEngine::Query
         finish = starts[position + 1]
         return "#{sql.byte_slice(0, start)}#{sql.byte_slice(finish)}"
       end
-      comma = sql.byte_slice(0, start).rindex(',') || start
-      "#{sql.byte_slice(0, comma)}#{sql.byte_slice(list_end)}"
+      rest = sql.byte_slice(list_end)
+      comma_of_c = sql.to_slice[0, start].rindex(','.ord.to_u8)
+      SQL::Parser.parse_schema("#{sql.byte_slice(0, comma_of_c)}#{rest}") if comma_of_c && comma_of_c != separator
+      "#{sql.byte_slice(0, separator)}#{rest}"
     end
   end
 end

@@ -1245,7 +1245,7 @@
       "library/unchecked-cast": 2
     },
     "src/grant/sqlite_engine/query/statements/schema_alteration.cr": {
-      "library/public-method-has-spec": 5,
+      "library/public-method-has-spec": 4,
       "library/unchecked-cast": 1
     },
     "src/grant/sqlite_engine/query/statements/schema_plan.cr": {
