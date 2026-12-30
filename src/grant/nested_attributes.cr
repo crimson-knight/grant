@@ -2,6 +2,16 @@ require "./nested_attributes/entry"
 
 # Improved nested attributes implementation with explicit types
 module Grant::NestedAttributes
+  # Refuses an empty list only while the owner holds the live parent
+  # that took the submission and that parent still has work to save.
+  # :nodoc:
+  # collar: none, generated setters call this helper. associations/nested_attributes_spec.cr checks all 32 cases.
+  def self.unsaved_parent?(submitted : Grant::Base?, held : Grant::Base?) : Bool
+    return false unless submitted && submitted.same?(held)
+    return false if submitted.destroyed?
+    submitted.new_record? || submitted.changed? || submitted.marked_for_destruction?
+  end
+
   macro included
     # Storage for nested attributes data.
     # Declared nilable (with lazy initialization in `_nested_attributes_data`
@@ -149,8 +159,16 @@ module Grant::NestedAttributes
     end
 
     # Sets the submitted records. A second accepted belongs_to hash raises
-    # ArgumentError and preserves the previous submission.
+    # ArgumentError and preserves the previous submission. An explicit empty
+    # list raises ArgumentError while the submitted parent has unsaved work.
     def {{ assoc_name.id }}_attributes=(attributes)
+      {% if assoc_type == :belongs_to %}
+        if attributes.is_a?(Array) && attributes.empty?
+          if Grant::NestedAttributes.unsaved_parent?(@_{{ assoc_name.id }}_nested_parent, _autosave_record_{{ assoc_name.id }})
+            raise ArgumentError.new("An empty list does not take back a submitted {{ assoc_name.id }}. Assign {{ @type.name.underscore.stringify.split("::").last.id }}.{{ assoc_name.id }}, or call reload to read the record again.")
+          end
+        end
+      {% end %}
       @_has_nested_attributes = true
 
       # Configuration for this specific association

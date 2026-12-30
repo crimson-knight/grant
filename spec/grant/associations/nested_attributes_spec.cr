@@ -281,6 +281,21 @@ private def nat_marked_publisher : NatPublisher
   publisher
 end
 
+private def nat_refuses_empty_parent(owner : NatMagazine) : Nil
+  held = owner.nat_publisher.should_not be_nil
+  key = owner.nat_publisher_id
+  pending = owner.nested_attributes_data
+  pending.has_key?("nat_publisher").should be_true
+  error = expect_raises(ArgumentError, "An empty list does not take back a submitted nat_publisher.") do
+    owner.nat_publisher_attributes = [] of Hash(String, String)
+  end
+  error.message.should eq("An empty list does not take back a submitted nat_publisher. Assign nat_magazine.nat_publisher, or call reload to read the record again.")
+  owner.nat_publisher.should be(held)
+  owner.nat_publisher_id.should eq(key)
+  owner.nat_publisher_nested_attributes.should eq(pending["nat_publisher"])
+  owner.nested_attributes_data.should eq(pending)
+end
+
 describe "nested attributes" do
   before_all do
     NatAuthor.migrator.drop_and_create
@@ -1327,6 +1342,166 @@ describe "nested attributes" do
 
       author.nested_attributes_data.should be_empty
       NatNote.count.should eq(0)
+    end
+  end
+
+  describe Grant::NestedAttributes do
+    describe ".unsaved_parent?" do
+      context "at the boundary of a stored parent" do
+        it "accepts a clean parent and a missing submission" do
+          parent = NatPublisher.create!(name: "Stored")
+          Grant::NestedAttributes.unsaved_parent?(parent, parent).should be_false
+          Grant::NestedAttributes.unsaved_parent?(nil, nil).should be_false
+          Grant::NestedAttributes.unsaved_parent?(parent, nil).should be_false
+        end
+      end
+
+      context "just past the boundary of a stored parent" do
+        it "refuses a new parent even with no changed fields" do
+          parent = NatPublisher.new
+          parent.changed?.should be_false
+          Grant::NestedAttributes.unsaved_parent?(parent, parent).should be_true
+          Grant::NestedAttributes.unsaved_parent?(parent, parent.clone).should be_false
+          owner = NatMagazine.new(title: "Weekly")
+          owner.nat_publisher_attributes = {name: "New"}
+          expect_raises(ArgumentError, "An empty list does not take back a submitted nat_publisher.") do
+            owner.nat_publisher_attributes = [] of Hash(String, String)
+          end
+        end
+      end
+
+      it "refuses only the same live submission with an edit or a destruction mark in all 32 cases" do
+        checked = 0_u8
+        answers = {false, true}
+        answers.each do |submitted|
+          answers.each do |same|
+            answers.each do |destroyed|
+              answers.each do |edited|
+                answers.each do |marked|
+                  parent = NatPublisher.create!(name: "Stored")
+                  parent.destroy if destroyed
+                  parent.name = "Changed" if edited
+                  parent.mark_for_destruction if marked
+                  {parent.destroyed?, parent.changed?, parent.marked_for_destruction?}.should eq({destroyed, edited, marked})
+                  held = same ? parent : parent.clone
+                  expected = submitted && same && !destroyed && (edited || marked)
+                  actual = Grant::NestedAttributes.unsaved_parent?(submitted ? parent : nil, held)
+                  facts = {submitted, same, destroyed, edited, marked}
+                  actual.should eq(expected), "Only a held live submission with unsaved work refuses [] for #{facts}"
+                  checked += 1
+                end
+              end
+            end
+          end
+        end
+        checked.should eq(32_u8)
+      end
+    end
+  end
+
+  describe "an empty list for a submitted parent" do
+    {false, true}.each do |committed|
+      {:nested, :caller}.each do |source|
+        it "keeps the second key after #{source} destruction, committed=#{committed}" do
+          original = NatPublisher.create!(name: "Original")
+          other = NatPublisher.create!(name: "Other")
+          owner = NatMagazine.create!(title: "Weekly", nat_publisher_id: original.id)
+          if source == :nested
+            owner.nat_publisher_attributes = {id: original.id, _destroy: true}
+          else
+            owner.nat_publisher = original
+            original.mark_for_destruction
+          end
+          owner.save.should be_true
+          owner.nat_publisher.should_not(be_nil).destroyed?.should be_true
+          NatMagazine.find!(owner.id).nat_publisher_id.should be_nil
+          owner.nat_publisher_id = other.id
+          owner.nat_publisher_attributes = {id: other.id, name: "EditedP2"}
+          held = owner.nat_publisher.should_not be_nil
+          held.id.should eq(other.id)
+          if committed
+            owner.save.should be_true
+            owner.nat_publisher_attributes = [] of Hash(String, String)
+          else
+            nat_refuses_empty_parent(owner)
+            NatMagazine.find!(owner.id).nat_publisher_id.should be_nil
+            nat_publishers.should eq([{other.id, "Other"}])
+          end
+          owner.nat_publisher.should be(held)
+          owner.nat_publisher_id.should eq(other.id)
+          held.name.should eq("EditedP2")
+          owner.save.should be_true
+          NatMagazine.find!(owner.id).nat_publisher_id.should eq(other.id)
+          nat_publishers.should eq([{other.id, "EditedP2"}])
+        end
+      end
+    end
+
+    it "refuses before replacing either reader or clearing a missing parent error" do
+      owner = NatMagazine.create!(title: "Weekly")
+      owner.nat_publisher_attributes = {name: "New"}
+      owner.nat_publisher_attributes = {id: "", _destroy: true}
+      nat_refuses_empty_parent(owner)
+      owner.save.should be_true
+      nat_errors(owner).should eq([{"nat_publisher", NAT_NOT_ASSOCIATED}])
+      owner.nat_publisher_attributes = [] of Hash(String, String)
+      owner.save.should be_true
+      owner.errors.should be_empty
+    end
+
+    it "keeps the caller's unsaved replacement and ignores a missing submission" do
+      owner = NatMagazine.new(title: "Weekly")
+      owner.nat_publisher_attributes = [] of Hash(String, String)
+      owner.nat_publisher.should be_nil
+      owner.nat_publisher_attributes = {name: "First"}
+      caller = NatPublisher.new(name: "Caller")
+      owner.nat_publisher = caller
+      owner.nat_publisher_attributes = [] of Hash(String, String)
+      owner.nat_publisher.should be(caller)
+      owner.save.should be_true
+      nat_publishers.should eq([{owner.nat_publisher_id, "Caller"}])
+    end
+
+    it "leaves a destroyed built parent absent with update_only" do
+      owner = NatLeaflet.new(title: "Weekly")
+      owner.nat_publisher = NatPublisher.new(name: "Built")
+      owner.nat_publisher_attributes = {_destroy: true}
+      owner.nat_publisher.should be_nil
+      owner.nat_publisher_attributes = [] of Hash(String, String)
+      owner.save.should be_true
+      NatLeaflet.find!(owner.id).nat_publisher_id.should be_nil
+      NatPublisher.count.should eq(0)
+    end
+
+    it "distinguishes an empty list from filtered fields, a missing value and malformed input" do
+      owner = NatBook.new(title: "Weekly")
+      owner.nat_publisher_attributes = {name: "First"}
+      held = owner.nat_publisher.should_not be_nil
+      owner.nat_publisher_attributes = [{name: ""}]
+      owner.nat_publisher.should be(held)
+      {nil, "bad"}.each do |bad|
+        expect_raises(ArgumentError, "Nested attributes must be an Array, Hash, or NamedTuple") do
+          owner.nat_publisher_attributes = bad
+        end
+      end
+      expect_raises(ArgumentError, "An empty list does not take back a submitted nat_publisher. Assign nat_book.nat_publisher, or call reload to read the record again.") do
+        owner.nat_publisher_attributes = [] of Hash(String, String)
+      end
+      owner.nat_publisher.should be(held)
+      owner.save.should be_true
+      nat_publishers.should eq([{owner.nat_publisher_id, "First"}])
+    end
+
+    it "keeps the pending destruction until the caller reloads the owner" do
+      parent = NatPublisher.create!(name: "House")
+      owner = NatMagazine.create!(title: "Weekly", nat_publisher_id: parent.id)
+      owner.nat_publisher_attributes = {id: parent.id, _destroy: true}
+      nat_refuses_empty_parent(owner)
+      owner.nat_publisher.should_not(be_nil).marked_for_destruction?.should be_true
+      owner.reload
+      owner.nat_publisher_attributes = [] of Hash(String, String)
+      owner.save.should be_true
+      nat_publishers.should eq([{parent.id, "House"}])
     end
   end
 

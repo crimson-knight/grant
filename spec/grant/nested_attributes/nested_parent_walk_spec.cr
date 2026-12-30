@@ -3,7 +3,7 @@ require "../../spec_helper"
 # Issue #649: a `belongs_to` parent given as nested attributes is stored once.
 #
 # Every combination of the options runs on an in-memory SQLite database. From
-# each way to start, the walk tries every move: a submission, a parent given,
+# each way to start, the walk tries a submission, an empty list, a parent given,
 # taken away, marked, or read again, a new foreign key, `reload` and a save. It
 # goes on from each state it has not seen, until there is no new one. `Expected`
 # says what must be there; it knows the rules and nothing of Grant.
@@ -131,6 +131,7 @@ end
 
     # The moves without a choice.
     enum Step : UInt8
+      EmptyList
       Save
       # `publisher = nil`
       TakeAway
@@ -162,6 +163,7 @@ end
     ANOTHER_ID = 1_i64
     STORED_ID  = 2_i64
 
+    RULE_EMPTY = "only an unsaved submission still held by the record refuses an empty list"
     RULE_ONE_ROW   = "one submitted new parent is one row, however often the record is saved"
     RULE_LAST      = "the record points at the parent that was given last"
     RULE_HOLDS     = "the record in memory holds the parent that was given last, as it was given"
@@ -205,9 +207,9 @@ end
         def initialize(@name : String, @row : Row? = nil, *, @leaves : Bool = false, @submitted : Bool = false)
         end
 
-        def state(tells_submitted : Bool) : ParentState
+        def state : ParentState
           ParentState.new(valid: !name.empty?, stored: !row.nil?, changed: row.try { |row| row.name != name } || false,
-            leaves: leaves?, submitted: tells_submitted && submitted?)
+            leaves: leaves?, submitted: submitted?)
         end
       end
 
@@ -282,7 +284,7 @@ end
           @holds_a_destroyed_parent || !parent.try(&.row).nil?
         elsif move.is_a?(Step)
           case move
-          in .save?, .take_away?, .replace_key?, .reload_parent?, .reset_parent? then true
+          in .empty_list?, .save?, .take_away?, .replace_key?, .reload_parent?, .reset_parent? then true
           in .reload?                                                            then stored?
           in .reload_and_give_back?                                              then stored? && !parent.nil?
           in .mark_parent?                                                       then !held.try(&.row).nil?
@@ -374,6 +376,19 @@ end
         parent.name = name unless destroys
       end
 
+      # Only the submitted moves can give this parent unsaved work. Compare
+      # their values to the expected row independently of Grant's dirty flags.
+      def accepts_empty_list? : Bool
+        if current = @held
+          if current.submitted?
+            row = current.row
+            return false if current.leaves? || !row || row.name != current.name
+          end
+        end
+        @to_report = nil
+        true
+      end
+
       # Says what the save answers.
       def save : Bool
         @errors.clear
@@ -429,7 +444,7 @@ end
 
       # What decides about every later move.
       def state : State
-        State.new(stored: stored?, in_memory: @in_memory, parent: @held.try(&.state(@options.autosave_off)),
+        State.new(stored: stored?, in_memory: @in_memory, parent: @held.try(&.state),
           holds_a_destroyed_parent: @holds_a_destroyed_parent, has_a_key: !@key.nil?, linked: !linked.nil?,
           key_is_stored: @key.same?(linked), key_is_the_parents: @key.same?(@held.try(&.row)), to_report: @to_report,
           skipped: skipped?)
@@ -452,12 +467,12 @@ end
       # `holds` says that every rule holds after the move.
       record Outcome, answer : Bool?, state : State, holds : Bool
 
-      # Below 8,000 for the 24 combinations.
+      # Below 16,000 for the 24 combinations.
       getter states : UInt16 = 0_u16
-      # Two for each of the 30 moves from a state at most: up to 480,000.
+      # Two for each of the 31 moves from a state at most, up to 992,000.
       getter cases : UInt32 = 0_u32
       # A state rules out seven moves at most (four submissions, the mark and
-      # both reloads), for two models: up to 112,000.
+      # both reloads), for two models: up to 224,000.
       getter skipped : UInt32 = 0_u32
       getter failures : Array(String) = [] of String
 
@@ -623,6 +638,16 @@ end
         case step
         in .save?
           nil
+        in .empty_list?
+          accepted = expected.accepts_empty_list?
+          begin
+            @book.publisher_attributes = [] of Hash(String, String)
+            differ(RULE_EMPTY, "[]", "accepted", "refused") unless accepted
+          rescue error : ArgumentError
+            if accepted || !error.message.to_s.starts_with?("An empty list does not take back a submitted publisher.")
+              differ(RULE_EMPTY, "[]", error.message.to_s, accepted ? "accepted" : "name the publisher")
+            end
+          end
         in .take_away?
           expected.take_away
           @book.publisher = nil
@@ -708,15 +733,122 @@ end
         wrong << {rule, "#{what}: #{actual}, not #{expected}"}
       end
     end
+
+    # A save can succeed before its transaction has a final outcome. Read
+    # both tables at every boundary, including immediately after a savepoint.
+    class History
+      MESSAGE = "An empty list does not take back a submitted publisher. Assign book16_with_nested_saves.publisher, or call reload to read the record again."
+
+      def initialize(@connection : DB::Connection)
+        @connection.exec "CREATE TABLE walk_publishers(id INTEGER PRIMARY KEY, name TEXT)"
+        @connection.exec "CREATE TABLE walk_books(id INTEGER PRIMARY KEY, publisher_id INTEGER)"
+      end
+
+      def check(form : Symbol, ending : Symbol, stored : Bool) : Nil
+        @connection.exec "DELETE FROM walk_books"
+        @connection.exec "DELETE FROM walk_publishers"
+        @connection.exec "INSERT INTO walk_publishers VALUES (1, 'Original')"
+        book = Book16WithNestedSaves.new
+        book.publisher = Publisher.find!(1_i64)
+        book.save.should be_true if stored
+        original = [{1_i64, "Original"}]
+        links = stored ? [1_i64] of Int64? : [] of Int64?
+        case form
+        when :create
+          book.publisher_attributes = {name: "New"}
+          saved = original + [{2_i64, "New"}]
+          key = 2_i64
+        when :edit
+          book.publisher_attributes = {id: 1_i64, name: "Edited"}
+          saved = [{1_i64, "Edited"}]
+          key = 1_i64
+        when :destroy
+          book.publisher_attributes = {id: 1_i64, _destroy: true}
+          saved = [] of {Int64, String}
+          key = nil
+        else
+          raise ArgumentError.new("Unknown parent form")
+        end
+        held = book.publisher.should_not be_nil
+        refuses_empty(book)
+        rows(original, links)
+        attempt = -> {
+          book.save.should be_true
+          rows(saved, [key] of Int64?)
+          book.publisher_attributes = [] of Hash(String, String)
+          rows(saved, [key] of Int64?)
+          raise Grant::Transaction::Rollback.new if ending == :inner
+        }
+        Book16WithNestedSaves.transaction do
+          if ending == :release || ending == :inner
+            Book16WithNestedSaves.transaction(requires_new: true) { attempt.call }
+            if ending == :inner
+              rows(original, links)
+              refuses_empty(book)
+            else
+              rows(saved, [key] of Int64?)
+              book.publisher_attributes = [] of Hash(String, String)
+            end
+          else
+            attempt.call
+          end
+          raise Grant::Transaction::Rollback.new if ending == :rollback || ending == :release
+        end
+        book.publisher.should be(held)
+        if ending == :commit
+          book.publisher_attributes = [] of Hash(String, String)
+        else
+          rows(original, links)
+          refuses_empty(book)
+        end
+        book.save.should be_true
+        rows(saved, [key] of Int64?)
+      end
+
+      private def refuses_empty(book : Book16WithNestedSaves) : Nil
+        before = book.nested_attributes_data
+        held = book.publisher
+        key = book.publisher_id
+        error = expect_raises(ArgumentError, "An empty list does not take back a submitted publisher.") do
+          book.publisher_attributes = [] of Hash(String, String)
+        end
+        error.message.should eq(MESSAGE)
+        book.nested_attributes_data.should eq(before)
+        book.publisher.should be(held)
+        book.publisher_id.should eq(key)
+      end
+
+      private def rows(publishers : Array({Int64, String}), links : Array(Int64?)) : Nil
+        @connection.query_all("SELECT id, name FROM walk_publishers ORDER BY id", as: {Int64, String}).should eq(publishers)
+        @connection.query_all("SELECT publisher_id FROM walk_books ORDER BY id", as: Int64?).should eq(links)
+      end
+    end
   end
 
   describe Grant::NestedAttributes do
     describe "a belongs_to parent, in every state" do
+      {:create, :edit, :destroy}.each do |form|
+        {:commit, :rollback, :release, :inner}.each do |ending|
+          {false, true}.each do |stored|
+            it "checks [] around #{form}, #{ending}, stored owner=#{stored}", tags: "history700" do
+              database = NestedParentWalk::DATABASE
+              Grant::ConnectionRegistry.establish_connection(database: database, adapter: Grant::Adapter::Sqlite,
+                url: "sqlite3::memory:", pool_size: 1, initial_pool_size: 1, max_idle_pool_size: 1)
+              NestedParentWalk::Publisher.adapter.with_connection do |connection|
+                NestedParentWalk::History.new(connection).check(form, ending, stored)
+              end
+            ensure
+              Grant::ConnectionRegistry.remove_connection(NestedParentWalk::DATABASE, :primary).should be_true
+            end
+          end
+        end
+      end
+
       it "keeps every rule after every move" do
         walk = NestedParentWalk::Walk.run
 
         walk.failures.should be_empty
-        {walk.states, walk.cases, walk.skipped}.should eq({6938_u16, 293_704_u32, 23_336_u32})
+        {walk.states, walk.cases, walk.skipped}.should eq({7842_u16, 345_504_u32, 25_752_u32})
       end
     end
   end

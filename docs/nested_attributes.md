@@ -244,7 +244,7 @@ end
 
 8. An empty list cancels pending child entries for a `has_many` or `has_one` association. If an ID check raises `Grant::RecordNotFound`, the previous child submission stays pending. A child callback that refuses an update adds its error to the owner. Check the owner's errors after saving, then correct the problem and save again.
 
-9. An empty list leaves a submitted `belongs_to` parent in place. The next save applies its changes, including a request to destroy it.
+9. For a `belongs_to` parent, `[]` raises `ArgumentError` if the record still holds the submitted parent and that parent is new, changed or marked for destruction. The submission stays intact. Saving after rescuing the error still writes the edit or destroys the parent. Assign the intended parent, or call `reload` on a stored owner to discard local edits and read it again. An empty list can clear a missing-parent error. It leaves a stored, unchanged parent or a caller's replacement in place.
 
 10. A `belongs_to` submission accepts at most one parent hash after filtering, and a second accepted hash raises `ArgumentError` before either changes the current submission (`Maximum 1 record is allowed. Got 2 records instead.`).
 
