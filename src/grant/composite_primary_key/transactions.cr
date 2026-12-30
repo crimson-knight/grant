@@ -218,7 +218,7 @@ module Grant::CompositePrimaryKey::Transactions
 
     enlist_transaction_record
 
-    string_args = args.to_h.transform_keys(&.to_s)
+    string_args = self.class.__direct_assignments(args)
     readonly_field = string_args.keys.find { |column_name| self.class.readonly_attributes.includes?(column_name) }
     if readonly_field
       raise Grant::ReadOnlyRecordError.new("#{self.class.name}##{readonly_field} is read only")

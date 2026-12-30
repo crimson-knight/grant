@@ -61,7 +61,7 @@ end
 
 private AMOUNTS = %w[-3.75 0.00 0.05 1.50 2.25 9.99 10.00 100.50 19.99 150.00]
 
-private def with_decimal_shards(precision : Int32, scale : Int32, & : Nil -> Nil) : Nil
+private def with_decimal_shards(precision : UInt8, scale : UInt8, & : Nil -> Nil) : Nil
   M03Fixture.with_second_adapter do |first|
     M03Fixture.with_second_adapter do |second|
       Grant::ConnectionRegistry.establish_connection("decimal_key_shards", first.url, :primary, :one)
@@ -71,7 +71,7 @@ private def with_decimal_shards(precision : Int32, scale : Int32, & : Nil -> Nil
         {:sharded_prices, :sharded_whole_prices, :sharded_wide_prices, :sharded_fees, :sharded_list_prices}.each do |name|
           schema.create_table(name) do |table|
             table.string(:label)
-            table.decimal128(:price, precision: precision, scale: scale)
+            table.decimal128(:price, precision: precision.to_i32, scale: scale.to_i32)
           end
         end
       end
@@ -85,7 +85,12 @@ end
 
 # The shards a query on *condition* visits.
 private macro shards_visited(model, condition)
-  Grant::Sharding::QueryRouter({{ model }}).new({{ model }}, {{ model }}.sharding_config.not_nil!).shards_for({{ model }}.where(price: {{ condition }})).sort
+  shards_for({{ model }}, {{ model }}.where(price: {{ condition }})).sort
+end
+
+# The shards that the router of *model* names for *relation*.
+private macro shards_for(model, relation)
+  Grant::Sharding::QueryRouter({{ model }}).new({{ model }}, {{ model }}.sharding_config || fail("{{ model }} has no sharding config")).shards_for({{ relation }})
 end
 
 # Asks both shards, and finds the one record.
@@ -97,7 +102,7 @@ end
 
 describe "a decimal shard key on #{CURRENT_ADAPTER}" do
   it "finds each record by its amount, however the amount is written" do
-    with_decimal_shards(12, 2) do
+    with_decimal_shards(12_u8, 2_u8) do
       records = AMOUNTS.map { |amount| ShardedPrice.new(price: Grant::Decimal128.parse(amount)).tap(&.save!) }
       records.map(&.determine_shard).uniq!.size.should eq(2)
       records.zip(AMOUNTS) do |record, amount|
@@ -114,7 +119,7 @@ describe "a decimal shard key on #{CURRENT_ADAPTER}" do
   end
 
   it "changes and deletes each record exactly once" do
-    with_decimal_shards(12, 2) do
+    with_decimal_shards(12_u8, 2_u8) do
       AMOUNTS.each { |amount| ShardedPrice.new(price: Grant::Decimal128.parse(amount.to_f64.to_s)).save! }
       AMOUNTS.each_with_index do |amount, index|
         found = ShardedPrice.where(price: amount).to_a
@@ -131,7 +136,7 @@ describe "a decimal shard key on #{CURRENT_ADAPTER}" do
   end
 
   it "finds each record whose amount was given with fewer digits" do
-    with_decimal_shards(12, 2) do
+    with_decimal_shards(12_u8, 2_u8) do
       %w[1.5 7 10 100.5 0.1].each do |amount|
         ShardedPrice.new(price: Grant::Decimal128.parse(amount)).save!
         {Grant::Decimal128.parse(amount), amount, amount.to_f64}.each do |condition|
@@ -142,7 +147,7 @@ describe "a decimal shard key on #{CURRENT_ADAPTER}" do
   end
 
   it "finds each record of a whole-number column" do
-    with_decimal_shards(12, 0) do
+    with_decimal_shards(12_u8, 0_u8) do
       {0_i64, 1_i64, 7_i64, 42_i64, 150_i64}.each do |amount|
         record = ShardedWholePrice.new(price: Grant::Decimal128.new(amount.to_i128, 0)).tap(&.save!)
         expect_found(ShardedWholePrice, record, Grant::Decimal128.new(amount.to_i128, 0))
@@ -153,7 +158,7 @@ describe "a decimal shard key on #{CURRENT_ADAPTER}" do
   end
 
   it "finds each record of a 30-digit column by its text" do
-    with_decimal_shards(30, 2) do
+    with_decimal_shards(30_u8, 2_u8) do
       AMOUNTS.each do |amount|
         record = ShardedWidePrice.new(price: Grant::Decimal128.parse(amount)).tap(&.save!)
         expect_found(ShardedWidePrice, record, amount)
@@ -162,7 +167,7 @@ describe "a decimal shard key on #{CURRENT_ADAPTER}" do
   end
 
   it "finds each record of a Money column" do
-    with_decimal_shards(12, 2) do
+    with_decimal_shards(12_u8, 2_u8) do
       AMOUNTS.each do |amount|
         money = Grant::Money.new(Grant::Decimal128.parse(amount), "USD")
         record = ShardedFee.new(price: money).tap(&.save!)
@@ -173,7 +178,7 @@ describe "a decimal shard key on #{CURRENT_ADAPTER}" do
   end
 
   it "finds each record that a lookup table places" do
-    with_decimal_shards(12, 2) do
+    with_decimal_shards(12_u8, 2_u8) do
       records = AMOUNTS.map { |amount| ShardedListPrice.new(price: Grant::Decimal128.parse(amount)).tap(&.save!) }
       records.select(&.determine_shard.==(:two)).map(&.price.to_s).should eq(["1.50", "2.25"])
       records.zip(AMOUNTS) do |record, amount|
@@ -184,10 +189,9 @@ describe "a decimal shard key on #{CURRENT_ADAPTER}" do
   end
 
   it "asks every shard of a range over a decimal" do
-    with_decimal_shards(12, 2) do
+    with_decimal_shards(12_u8, 2_u8) do
       shards_visited(ShardedRangePrice, "1.50").should eq([:one, :two])
-      Grant::Sharding::QueryRouter(ShardedRangePrice).new(ShardedRangePrice, ShardedRangePrice.sharding_config.not_nil!)
-        .shards_for(ShardedRangePrice.where(:price, :gt, "1.50")).should eq([:one, :two])
+      shards_for(ShardedRangePrice, ShardedRangePrice.where(:price, :gt, "1.50")).should eq([:one, :two])
     end
   end
 end

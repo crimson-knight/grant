@@ -8,7 +8,9 @@ module Grant::MoneyWrite
     # collar: none, update_counters runs this inside its transaction. decimal_roads_spec.cr checks mixed currencies.
     def verify(adapter : Grant::Adapter::Base, table : String, predicate : String, binds : Array(Grant::Columns::Type)) : Nil
       lock = adapter.sqlite? ? "" : " FOR UPDATE"
-      sql = "SELECT #{adapter.quote(companion)} FROM #{table} #{predicate} AND #{adapter.quote(field)} IS NOT NULL#{lock}"
+      # The conditions stay one group, so that an OR among them leaves the check for NULL on every row.
+      conditions = predicate.lchop("WHERE ")
+      sql = "SELECT #{adapter.quote(companion)} FROM #{table} WHERE (#{conditions}) AND #{adapter.quote(field)} IS NOT NULL#{lock}"
       adapter.open(sql, binds) do |database|
         database.query(sql, args: adapter.normalize_bind_values(binds)) do |result|
           result.each do
@@ -101,14 +103,22 @@ module Grant::Normalization::ClassMethods
     {% end %}
   end
 
+  # Copies the assignments of a direct write, by column name, with the currency
+  # of every Money value. It refuses conflicting input before the record changes.
+  # :nodoc:
+  # collar: none, both forms of update_columns call this. update_columns_money_spec.cr checks a refused write.
+  def __direct_assignments(args : Grant::ModelArgs) : Hash(String, Grant::Columns::Type)
+    paired = Grant::ModelArgs.new
+    args.each { |key, value| paired[key.to_s] = value }
+    __pair_money!(paired)
+    paired.transform_keys(&.to_s)
+  end
+
   # Includes the companion in the update side of an upsert, even with update_only.
   # :nodoc:
   # collar: none, the bulk conflict builder calls this. decimal_roads_spec.cr covers replacements.
   def __pair_money_update!(columns : Array(String)) : Nil
-    columns.each do |field|
-      if companion = __money_companion(field)
-        columns << companion unless columns.includes?(companion)
-      end
-    end
+    companions = columns.compact_map { |field| __money_companion(field) }
+    companions.each { |companion| columns << companion unless columns.includes?(companion) }
   end
 end

@@ -932,14 +932,7 @@ module Grant::Transactions
       {% primary_key = @type.instance_vars.find { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:primary] } %}
       {% raise raise "A primary key must be defined for #{@type.name}." unless primary_key %}
 
-      {% if @type.instance_vars.any? { |var| (definition = var.annotation(Grant::Column)) && definition[:money] } %}
-        paired = Grant::ModelArgs.new
-        args.each { |key, value| paired[key.to_s] = value }
-        self.class.__pair_money!(paired)
-        string_args = paired.transform_keys(&.to_s)
-      {% else %}
-        string_args = args.to_h.transform_keys(&.to_s)
-      {% end %}
+      string_args = self.class.__direct_assignments(args)
       readonly_field = string_args.keys.find { |column_name| self.class.readonly_attributes.includes?(column_name) }
       if readonly_field
         raise Grant::ReadOnlyRecordError.new("#{self.class.name}##{readonly_field} is read only")
