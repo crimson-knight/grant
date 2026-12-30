@@ -292,8 +292,8 @@ assert(spec.fetch("sqlite-spec").fetch("if").include?("outputs.sqlite"), "C SQLi
 %w[mysql pg].each do |db|
   job = spec.fetch(db=="mysql" ? "mysql-spec" : "psql-spec")
   list = job.fetch("steps")
-  assert(job.fetch("timeout-minutes").include?("needs.selection.outputs.#{db} == 'true' && 55 || 30"), "job budget #{db}")
-  assert(list.map { |s| s["timeout-minutes"] }.compact == [25,25], "two suite budgets #{db}")
+  assert(job.fetch("timeout-minutes").include?("needs.selection.outputs.#{db} == 'true' && 70 || 45"), "job budget #{db}")
+  assert(list.map { |s| s["timeout-minutes"] }.compact == [40,25], "two suite budgets #{db}")
   assert(list.any? { |s| s.dig("env","SPEC_GROUP_PROGRAM") == "reuse" && s["if"].to_s.include?("outputs.#{db}") }, "reuse #{db}")
 end
 assert(spec.fetch("minimum-crystal").dig("with","full").include?("outputs.minimum"), "floor selection")
