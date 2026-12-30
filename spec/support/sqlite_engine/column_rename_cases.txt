@@ -462,3 +462,49 @@ ALTER TABLE c RENAME COLUMN email TO mail
 CREATE UNIQUE INDEX i ON t(kind) WHERE kind <> 'email'
 # index-column-in-single-quotes
 CREATE INDEX i ON t('email')
+# join-both-kinds-in-one-from
+CREATE VIEW v AS SELECT 1 FROM t AS a NATURAL JOIN o JOIN t AS b USING(email)
+# join-both-kinds-in-one-from-turned
+CREATE VIEW v AS SELECT 1 FROM t AS a JOIN o USING(email) NATURAL JOIN t AS b
+# join-both-kinds-in-a-compound
+CREATE VIEW v AS SELECT 1 FROM t JOIN o USING(email) UNION SELECT 2 FROM t NATURAL JOIN o
+# join-both-kinds-in-a-compound-turned
+CREATE VIEW v AS SELECT 1 FROM t NATURAL JOIN o UNION SELECT 2 FROM t JOIN o USING(email)
+# join-with-and-select
+CREATE VIEW v AS WITH w AS (SELECT 1 AS n FROM t JOIN o USING(email)) SELECT n FROM w JOIN (SELECT kind FROM t NATURAL JOIN o)
+# join-with-and-own-from
+CREATE VIEW v AS WITH w AS (SELECT 1 AS n FROM t JOIN o USING(email)) SELECT n FROM w JOIN t NATURAL JOIN o
+# join-with-and-first-select
+CREATE VIEW v AS WITH w AS (SELECT 1 AS n FROM t JOIN o USING(email)) SELECT 2 FROM t NATURAL JOIN o UNION SELECT n FROM w
+# join-column-and-from
+CREATE VIEW v AS SELECT (SELECT count(*) FROM t JOIN o USING(email)) FROM (SELECT kind FROM t NATURAL JOIN o)
+# join-where-and-on
+CREATE VIEW v AS SELECT 1 FROM t JOIN o ON (SELECT count(*) FROM t NATURAL JOIN o) WHERE (SELECT count(*) FROM t JOIN o USING(email))
+# join-where-and-order
+CREATE VIEW v AS SELECT 1 FROM t WHERE (SELECT count(*) FROM t JOIN o USING(email)) ORDER BY (SELECT count(*) FROM t NATURAL JOIN o)
+# join-limit-and-from
+CREATE VIEW v AS SELECT 1 FROM (SELECT kind FROM t JOIN o USING(email)) LIMIT (SELECT count(*) FROM t NATURAL JOIN o)
+# join-when-and-step
+CREATE TRIGGER x AFTER INSERT ON log WHEN (SELECT count(*) FROM t JOIN o USING(email)) BEGIN SELECT 1 FROM t NATURAL JOIN o; END
+# join-two-steps
+CREATE TRIGGER x AFTER INSERT ON log BEGIN SELECT 1 FROM t NATURAL JOIN o; SELECT 1 FROM t JOIN o USING(email); END
+# join-update-where-and-set
+CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE o SET v = (SELECT count(*) FROM t JOIN o USING(email)) WHERE (SELECT count(*) FROM t NATURAL JOIN o); END
+# join-update-from-subquery
+CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE log SET v = s.n FROM (SELECT 1 AS n FROM t NATURAL JOIN o) AS s WHERE (SELECT count(*) FROM t JOIN o USING(email)); END
+# join-upsert-where-and-set
+CREATE TRIGGER x AFTER INSERT ON log BEGIN INSERT INTO t(id) VALUES (1) ON CONFLICT(id) DO UPDATE SET kind = (SELECT count(*) FROM t JOIN o USING(email)) WHERE (SELECT count(*) FROM t NATURAL JOIN o); END
+# join-update-from-natural
+CREATE TRIGGER x AFTER INSERT ON log BEGIN UPDATE log SET v = o.v FROM o NATURAL JOIN t WHERE log.v = o.v; END
+# join-inside-another-view
+CREATE VIEW w AS SELECT kind FROM t NATURAL JOIN o
+CREATE VIEW v AS SELECT * FROM w
+# join-in-an-unread-with
+CREATE VIEW v AS WITH w AS (SELECT kind FROM t NATURAL JOIN o) SELECT 1
+# join-of-the-other-table
+CREATE VIEW v AS SELECT count(*) FROM o AS a JOIN o AS b USING(email)
+# join-new-name-only
+CREATE TABLE p(mail TEXT, z TEXT)
+CREATE VIEW v AS SELECT count(*) FROM t JOIN o USING(email) JOIN p ON 1
+# join-other-spelling
+CREATE VIEW v AS SELECT count(*) FROM t JOIN o USING(EMAIL)

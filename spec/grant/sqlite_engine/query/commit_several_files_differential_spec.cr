@@ -2,7 +2,7 @@ require "spec"
 require "../../../support/sqlite_engine/two_file_scenarios"
 
 # A COMMIT over a main and an attached file keeps the changes of both or of
-# none (#513). C SQLite 3.51.0 (vdbeCommit) locks every changed file, then
+# none (#513). C SQLite 3.55.0 (vdbeCommit) locks every changed file, then
 # writes every one, and only then makes the first one permanent.
 private module CommitSeveralFiles
   alias Modes = TwoFileScenarios::JournalModes

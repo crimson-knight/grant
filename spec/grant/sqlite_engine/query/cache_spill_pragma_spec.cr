@@ -100,14 +100,14 @@ private module CacheSpillPragma
 end
 
 describe "Grant::SQLiteEngine PRAGMA cache_spill" do
-  it "starts with upstream C 3.51.0's page cache defaults on every platform" do
+  it "starts with upstream C 3.55.0's page cache defaults on every platform" do
     statements = ["PRAGMA cache_size", "PRAGMA cache_spill"]
     engine_lines, c_lines = CacheSpillPragma.both(statements)
     engine_lines.should eq(["PRAGMA cache_size => 101 [cache_size] [\"-2000\"]", "PRAGMA cache_spill => 101 [cache_spill] [\"483\"]"])
     engine_lines.should eq(c_lines) if SQLiteEngineReferenceLibrary.linked?
   end
 
-  it "reads the cache size in pages of each page size, as C 3.51.0 does" do
+  it "reads the cache size in pages of each page size, as C 3.55.0 does" do
     {512 => "3160", 1024 => "1765", 4096 => "483", 65536 => "31"}.each do |page_size, pages|
       statements = ["PRAGMA page_size=#{page_size}", "CREATE TABLE t (x)", "PRAGMA cache_spill", "PRAGMA cache_size"]
       engine_lines, c_lines = CacheSpillPragma.both(statements)
@@ -123,7 +123,7 @@ describe "Grant::SQLiteEngine PRAGMA cache_spill" do
     end
   end
 
-  it "reads and sets as upstream's pragma.c does where Apple's build differs" do
+  it_with_the_reference_library "reads and sets as upstream's pragma.c does where Apple's build differs" do
     pending!("Apple's build answers these otherwise") if CacheSpillPragma.linked_to_apple_build?
     CacheSpillPragma::LIST_OF_UPSTREAM_SEQUENCES.each do |sequence|
       engine_lines, c_lines = CacheSpillPragma.both(CacheSpillPragma::START + sequence)

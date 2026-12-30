@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds C SQLite 3.51.0, the library Grant's engine is checked against
+# Builds C SQLite 3.55.0, the library Grant's engine is checked against
 # (spec/support/sqlite_engine/reference_library.cr), on macOS and Linux from
 # the amalgamation pinned by hash: the same zip scripts/windows/build_sqlite.ps1
 # builds on Windows, compiled with the amalgamation's own defaults. Writes
@@ -8,14 +8,14 @@
 # CRYSTAL names the compiler whose library path follows it (crystal-alpha
 # unless set):
 #
-#   export CRYSTAL_LIBRARY_PATH=$(scripts/build_reference_sqlite.sh /tmp/sqlite-3510000)
+#   export CRYSTAL_LIBRARY_PATH=$(scripts/build_reference_sqlite.sh /tmp/sqlite-3550000)
 #   crystal-alpha spec spec/grant/sqlite_engine/query/select_spec.cr
 set -euo pipefail
 
 destination=${1:?usage: scripts/build_reference_sqlite.sh DESTINATION}
-name=sqlite-amalgamation-3510000
-url=https://www.sqlite.org/2025/$name.zip
-sha256=1caf7116f2910600d04473ad69d37ec538fa62fa36adccd37b5e0e43647c98be
+name=sqlite-amalgamation-3550000
+url=https://www.sqlite.org/2026/$name.zip
+sha256=c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782
 
 mkdir -p "$destination"
 zip=$destination/$name.zip

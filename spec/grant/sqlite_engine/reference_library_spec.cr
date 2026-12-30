@@ -3,12 +3,12 @@ require "file_utils"
 require "../../support/sqlite_engine/reference_library"
 
 # SQLiteEngineReferenceLibrary.shell_in, which finds the pinned C SQLite
-# 3.51.0 shell scripts/build_reference_sqlite.sh builds (#280), over stub
+# 3.55.0 shell scripts/build_reference_sqlite.sh builds (#280), over stub
 # shells that print a release and source id.
 module ReferenceShellFixture
-  PINNED = "3.51.0 #{SQLiteEngineReferenceLibrary::SOURCE_ID} (64-bit)"
-  # The 3.51.0 macOS ships: the same release, Apple's own source id.
-  APPLE = "3.51.0 2025-06-12 13:14:41 f0ca7bba1c5e232e5d279fad6338121ab55af0c8c68c84cdfb18ba5114dcaapl (64-bit)"
+  PINNED = "3.55.0 #{SQLiteEngineReferenceLibrary::SOURCE_ID} (64-bit)"
+  # The same release with another source id, as a vendor's own build prints.
+  APPLE = "3.55.0 2025-06-12 13:14:41 f0ca7bba1c5e232e5d279fad6338121ab55af0c8c68c84cdfb18ba5114dcaapl (64-bit)"
 
   # Yields a new directory, removed afterwards. The stubs are POSIX shell
   # scripts, so the example is pending on Windows.
@@ -37,6 +37,44 @@ module ReferenceShellFixture
 
   def self.path(*list : String) : String
     list.join(Process::PATH_DELIMITER)
+  end
+end
+
+# The source files a program loads by relative path, itself included.
+module RequiredFiles
+  def self.of(path : String, list_of_paths = Set(String).new) : Set(String)
+    return list_of_paths unless list_of_paths.add?(path)
+    File.read(path).scan(/^\s*require "(\.{1,2}\/[^"]+)"/m) do |match|
+      required = File.expand_path(match[1], File.dirname(path))
+      [required.rchop(".cr") + ".cr", File.join(required, "#{File.basename(required)}.cr")].each do |file|
+        of(file, list_of_paths) if File.file?(file)
+      end
+    end
+    list_of_paths
+  end
+
+  def self.loads_the_test_runner?(path : String) : Bool
+    File.read(path).matches?(/^\s*require "spec"/m)
+  end
+end
+
+# A script that loads the test runner hands it the script's own arguments and
+# ends with "unknown argument" before it compares anything.
+describe "the programs in scripts/" do
+  it "load no test runner, neither directly nor through a support file" do
+    scripts = Dir.children(File.expand_path("../../../scripts", __DIR__)).select(&.ends_with?(".cr"))
+    scripts.should contain("sqlite_engine_upsert_differential.cr")
+    found = scripts.flat_map do |script|
+      files = RequiredFiles.of(File.expand_path("../../../scripts/#{script}", __DIR__))
+      files.select { |file| RequiredFiles.loads_the_test_runner?(file) }.map { |file| "#{script}: #{File.basename(file)}" }
+    end
+    found.should be_empty
+  end
+
+  it "are followed through their support files, and a file with the runner is found" do
+    files = RequiredFiles.of(File.expand_path("../../../scripts/sqlite_engine_replace_differential.cr", __DIR__))
+    files.map { |file| File.basename(file) }.should contain("reference_library.cr")
+    RequiredFiles.loads_the_test_runner?(__FILE__).should be_true
   end
 end
 

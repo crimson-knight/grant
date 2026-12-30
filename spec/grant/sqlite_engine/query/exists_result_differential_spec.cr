@@ -2,9 +2,10 @@ require "spec"
 require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/trigger_differential"
 
-# C SQLite 3.51.0 resolves the result columns, DISTINCT and ORDER BY of an
-# EXISTS but generates no code for them (SRT_Exists): a wrong name there is
-# refused, and an aggregate that belongs to an outer row, an overflow or an
+# C SQLite 3.55.0 resolves the result columns, DISTINCT and ORDER BY of an
+# EXISTS, but computes the columns only for a DISTINCT with an OFFSET, which
+# needs them to tell the rows apart (SRT_Exists). Otherwise a wrong name there
+# is refused, and an aggregate that belongs to an outer row, an overflow or an
 # unknown collation is not (#390, #425). Results, errors, change counts and
 # stored rows are compared.
 private TABLES = [

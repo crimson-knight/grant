@@ -1,6 +1,6 @@
 module Grant::SQLiteEngine::Query
   # Which PRAGMAs read the database file, and when, as pragma.c decides it
-  # for C SQLite 3.51.0. A PRAGMA that reads nothing takes no lock, so it
+  # for C SQLite 3.55.0. A PRAGMA that reads nothing takes no lock, so it
   # runs while another connection holds one: `PRAGMA busy_timeout = 5000`
   # must succeed before any lock can be waited for.
   module PragmaFileAccess

@@ -128,9 +128,10 @@ reads and writes ordinary SQLite database files (rollback journal and WAL,
 with the C library's file format and locks), so a database it writes opens in
 the `sqlite3` tool and passes `PRAGMA integrity_check`, and a database the C
 library wrote opens in Grant. It runs the SQL Grant, micrate and the Amber CLI
-emit, with SQLite 3.51.0's results, messages and result codes; a construct it
-leaves out (window functions, RIGHT and FULL joins, `CREATE TABLE ... AS SELECT`, triggers, virtual tables, `load_extension`) raises
-`Grant::SQLiteEngine::UnsupportedSQL` naming it.
+emit, triggers included, with SQLite 3.55.0's results, messages and result
+codes. A construct it leaves out, such as a window function, a RIGHT or FULL
+join or a virtual table, raises `Grant::SQLiteEngine::UnsupportedSQL` naming it.
+`load_extension` always answers `not authorized`.
 
 To run an app on the engine and link no C SQLite library, require the adapter
 this way:
@@ -707,12 +708,12 @@ Use the project `crystal-alpha` toolchain. When `CURRENT_ADAPTER` is unset, the 
 CRYSTAL_CACHE_DIR=$PWD/.crystal-cache crystal-alpha spec
 ```
 
-Grant's SQLite engine specs compare the engine with C SQLite 3.51.0, the
-reference build from `sqlite-amalgamation-3510000.zip` (pinned by sha256 in
+Grant's SQLite engine specs compare the engine with C SQLite 3.55.0, the
+reference build from `sqlite-amalgamation-3550000.zip` (pinned by sha256 in
 the script). Link that build ahead of the system's library:
 
 ```sh
-export CRYSTAL_LIBRARY_PATH=$(scripts/build_reference_sqlite.sh /tmp/sqlite-3510000)
+export CRYSTAL_LIBRARY_PATH=$(scripts/build_reference_sqlite.sh /tmp/sqlite-3550000)
 crystal-alpha spec spec/grant/sqlite_engine/query/select_spec.cr
 ```
 

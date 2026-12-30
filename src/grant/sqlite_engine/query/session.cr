@@ -27,7 +27,7 @@ module Grant::SQLiteEngine::Query
   # ```
   class Session
     # The SQLite release whose behavior the engine reproduces.
-    SQLITE_VERSION = "3.51.0"
+    SQLITE_VERSION = "3.55.0"
 
     MASTER_SQL        = "CREATE TABLE sqlite_master(type text,name text,tbl_name text,rootpage int,sql text)"
     MASTER_NAMES      = %w[sqlite_master sqlite_schema]

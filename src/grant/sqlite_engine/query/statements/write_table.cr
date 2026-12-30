@@ -261,7 +261,7 @@ module Grant::SQLiteEngine::Query
           when SQL::NotNullConstraint
             rule.not_null = ConflictAction.from(constraint.conflict)
           when SQL::DefaultConstraint
-            rule.default_expression = constraint.value
+            rule.default_expression = constraint.expression
           when SQL::GeneratedConstraint
             rule.generated_expression = constraint.expression
             rule.generated_stored = constraint.storage.try(&.same?("STORED")) || false

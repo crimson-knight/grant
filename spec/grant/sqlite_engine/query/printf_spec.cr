@@ -3,7 +3,7 @@ require "file_utils"
 require "digest/sha256"
 require "../../../support/sqlite_engine/query_oracle"
 
-# printf() and format() compared with C SQLite 3.51.0 byte for byte: every
+# printf() and format() compared with C SQLite 3.55.0 byte for byte: every
 # conversion with its flags, widths and precisions (fixed and from an
 # argument), the quoting conversions, the argument rules (missing, NULL,
 # blob, text read as a number, real read as an integer) and C's limits.
@@ -12,10 +12,9 @@ module PrintfSpecFixture
   alias V = Grant::SQLiteEngine::Value
   alias SumResult = Grant::SQLiteEngine::Query::AggregateFunctions::SumAccumulator::Result
 
-  # The pinned reference (#232): 3.51.0 as scripts/build_reference_sqlite.sh
-  # builds it from the amalgamation with sha256
-  # 1caf7116f2910600d04473ad69d37ec538fa62fa36adccd37b5e0e43647c98be.
-  REFERENCE = "3.51.0 2025-11-04 19:38:17 fb2c931ae597f8d00a37574ff67aeed3eced4e5547f9120744ae4bfa8e74527b"
+  # The pinned reference: 3.55.0 built from the amalgamation with sha256
+  # c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782.
+  REFERENCE = "3.55.0 2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985"
 
   # Every database file the spec creates lives here and is deleted after
   # the run.
@@ -66,8 +65,10 @@ module PrintfSpecFixture
     modeled = ->(arguments : Array(V), outcome : String) { LimitCall.new(arguments, true, outcome) }
     # A text of exactly *limit* bytes whose last allocation was asked for
     # near the limit: the 8-byte rounding leaves room for it unless the
-    # limit is itself a multiple of 8.
-    at_limit = edge % 8 == 0 ? "NULL" : "text #{edge}"
+    # limit is itself a multiple of 8 (in which case sqlite3_result_str
+    # raises SQLITE_TOOBIG).
+    too_big = "error: string or blob too big"
+    at_limit = edge % 8 == 0 ? too_big : "text #{edge}"
     # The largest precision whose separated scratch (p + 10 + p / 3) fits.
     separated = (edge - 10) * 3 // 4
     while separated + 1 + 10 + (separated + 1) // 3 <= edge
@@ -81,36 +82,38 @@ module PrintfSpecFixture
       exact.call(call_of("%#{edge - 1}d", 1_i64)),
       modeled.call(call_of("%#{edge}d", 1_i64), at_limit),
       exact.call(call_of("%#{edge + 1}d", 1_i64)),
+      # JSON text, then the spaces that pad it, moved before it or not.
+      exact.call(call_of("%#{edge - 1}j", "x")), exact.call(call_of("%#{edge + 1}j", "x")),
+      exact.call(call_of("%-#{edge - 1}J", "x")), exact.call(call_of("%-#{edge + 1}J", "x")),
       # A third append after the padding and the digit.
       exact.call(call_of("%#{edge - 4}d%s", 1_i64, "abc")),
-      modeled.call(call_of("%#{edge - 3}d%s", 1_i64, "abc"), edge % 8 == 0 ? "NULL" : "text #{edge}"),
-      modeled.call(call_of("%#{edge - 2}d%s", 1_i64, "abc"), edge % 8 == 0 ? "NULL" : "error: string or blob too big"),
+      modeled.call(call_of("%#{edge - 3}d%s", 1_i64, "abc"), edge % 8 == 0 ? too_big : "text #{edge}"),
+      modeled.call(call_of("%#{edge - 2}d%s", 1_i64, "abc"), too_big),
       # Two halves: the second append reallocates near the limit.
       exact.call(call_of("%s%s", text.call(edge // 2, 'a'), text.call(edge // 2 - 1, 'b'))),
-      modeled.call(call_of("%s%s", text.call(edge // 2, 'a'), text.call(edge // 2, 'b')), "NULL"),
-      modeled.call(call_of("%s%s", text.call(edge // 2, 'a'), text.call(edge // 2 + 1, 'b')), "NULL"),
+      modeled.call(call_of("%s%s", text.call(edge // 2, 'a'), text.call(edge // 2, 'b')), too_big),
+      modeled.call(call_of("%s%s", text.call(edge // 2, 'a'), text.call(edge // 2 + 1, 'b')), too_big),
       # Many small appends that double the buffer up to the limit.
       exact.call((["%s" * 64] of V) + Array(V).new(64) { text.call(edge // 64 - 1, 'c') }),
-      modeled.call((["%s" * 64] of V) + Array(V).new(63) { text.call(edge // 64, 'c') } + [text.call(edge - 63 * (edge // 64), 'c')] of V, "NULL"),
+      modeled.call((["%s" * 64] of V) + Array(V).new(63) { text.call(edge // 64, 'c') } + [text.call(edge - 63 * (edge // 64), 'c')] of V, too_big),
       # %c's doubling tail copy, one- and two-byte characters.
       exact.call(call_of("%.*c", edge - 1, "x")),
       modeled.call(call_of("%.*c", edge, "x"), at_limit),
-      modeled.call(call_of("%.*c", edge + 1, "x"), "NULL"),
+      modeled.call(call_of("%.*c", edge + 1, "x"), too_big),
       exact.call(call_of("%.*c", edge // 2 - 1, "é")),
       modeled.call(call_of("%.*c", edge // 2, "é"), at_limit),
-      modeled.call(call_of("%.*c", edge // 2 + 1, "é"), "NULL"),
+      modeled.call(call_of("%.*c", edge // 2 + 1, "é"), too_big),
       # Integer scratch: precision + 10, and a third more with separators.
       exact.call(call_of("%.*d", edge - 11, 7_i64)), exact.call(call_of("%.*d", edge - 10, 7_i64)),
       exact.call(call_of("%.*d", edge - 9, 7_i64)),
       exact.call(call_of("%,.*d", separated, 7_i64)), exact.call(call_of("%,.*d", separated + 1, 7_i64)),
-      # Float scratch: width + precision + 15.
-      exact.call(call_of("%*f", edge - 22, 1.5)), exact.call(call_of("%*f", edge - 21, 1.5)),
-      exact.call(call_of("%*f", edge - 20, 1.5)),
+      # Float direct reservation: width + precision + 10 (+ 1 for NUL).
+      exact.call(call_of("%*f", edge - 17, 1.5)), exact.call(call_of("%*f", edge - 16, 1.5)),
       # Quoting scratch: the text, its doubled quotes and 3.
       exact.call(call_of("%q", text.call(edge - 4, 'q'))), exact.call(call_of("%q", text.call(edge - 3, 'q'))),
       exact.call(call_of("%q", text.call(edge - 2, 'q'))),
       exact.call(call_of("%Q", text.call(edge - 5, 'q') + "'")), exact.call(call_of("%Q", text.call(edge - 4, 'q') + "'")),
-      # A refused form after the text is gone: C gives NULL.
+      # A refused form after the text overflowed: C raises SQLITE_TOOBIG.
       exact.call(call_of("%*d%n", edge + 1, 1_i64)),
     ]
   end
@@ -143,8 +146,9 @@ module PrintfSpecFixture
 
   INTEGER_FORMATS = ["%d", "%i", "%u", "%x", "%X", "%o", "%5d", "%-5d|", "%05d", "%+d", "% d", "%+05d", "%-+8d|",
                      "%,d", "%,u", "%,012d", "%,.10d", "%.0d", "%.3d", "%8.3d", "%-8.3d|", "%#x", "%#X", "%#o",
-                     "%#010x", "%#10x", "%#.6o", "%,x", "%+u", "%+x", "% o", "%ld", "%lld", "%lu", "%lx",
-                     "%.36d", "%.37d", "%.40x", "%,.40d", "%025d", "%-025d|", "%0,15d", "%30d"]
+                     "%#010x", "%#010X", "%#010o", "%#02x", "%#01o", "%-#010x|", "%#10x", "%#.6o", "%,x", "%+u",
+                     "%+x", "% o", "%ld", "%lld", "%lu", "%lx", "%.36d", "%.37d", "%.40x", "%,.40d", "%025d",
+                     "%-025d|", "%0,15d", "%30d"]
   REAL_FORMATS = ["%f", "%e", "%E", "%g", "%G", "%.0f", "%.0e", "%.0g", "%.1f", "%.2f", "%.3e", "%.10g", "%.15g",
                   "%.16g", "%.17g", "%.20f", "%.20e", "%.30g", "%.50f", "%10.2f", "%-10.2f|", "%010.2f", "%+f",
                   "% f", "%+e", "%+010.3e", "%#.0f", "%#.0e", "%#g", "%#.3g", "%#.2f", "%#+.2f", "%,f", "%,.2f",
@@ -152,7 +156,8 @@ module PrintfSpecFixture
                   "%5.1f", "%.100f", "%.330f"]
   TEXT_FORMATS = ["%s", "%z", "%.0s", "%.2s", "%10s", "%-10s|", "%10.2s", "%c", "%5c", "%-5c|", "%.3c", "%5.3c",
                   "%-5.3c|", "%.0c", "%.1c", "%.10c", "%2.10c", "%q", "%Q", "%w", "%.2q", "%.3Q", "%10q", "%-10Q|",
-                  "%#q", "%#Q", "%#w", "%#.4q", "%,s", "%+s", "%05s"]
+                  "%#q", "%#Q", "%#w", "%#.4q", "%,s", "%+s", "%05s", "%j", "%J", "%.0j", "%.0J", "%.3j", "%.3J",
+                  "%10j|", "%-10j|", "%10J|", "%-10J|", "%10.3J|"]
 
   # Whole calls: missing arguments, odd formats, `*` widths and
   # precisions, and C's caps.
@@ -174,14 +179,17 @@ module PrintfSpecFixture
     "printf('%q', 'a' || char(0) || 'b')", "printf('%Q%Q', 'x')", "printf('%5.3c|', '😀')", "printf('%-5.3c|', '😀')",
     "printf('%,30.2f', 1e20)", "printf('%,f', 1e300)", "printf('%,d', 999)", "printf('%,d', 1000)",
     "printf('%,.4d', 7)", "printf('%,06d', -1234)", "printf('%#,o', 64)",
-    # C's limits: the width is kept to 31 bits; past SQLITE_LIMIT_LENGTH the
-    # text is NULL. Float precision stops at 100,000,000.
+    "printf('%j|%J|%j|%J', NULL, NULL, char(8,9,10,11,12,13,1,31,34,92), char(8,9,10,11,12,13,1,31,34,92))",
+    "printf('%#06x|%#06X|%#06o|%#06x|%#06o', 1, 1, 1, 0, 0)",
+    # C's limits: the width is kept to 31 bits; past SQLITE_LIMIT_LENGTH
+    # sqlite3_result_str raises SQLITE_TOOBIG. Float precision stops at 100,000,000.
     "printf('%2147483647d', 1)", "printf('%*d', 2147483647, 1)", "printf('%.2147483647d', 1)",
     "printf('%.999999991d', 1)", "printf('%,.749999999d', 1)", "printf('%.*c', 1000000001, 'x')",
     "printf('%1000000000f', 1.5)", "length(printf('%.100000000f', 1.5))",
     "length(printf('%.100000001f', 1.5))", "length(printf('%.2147483647f', 0.25))", "length(printf('%.*c', 1000000, 'é'))",
     "length(printf('%1000000d', 7))", "length(printf('%-1000000s|', 'x'))", "substr(printf('%.1000f', 1e-300), -20)",
-    "printf('%.*q', 2147483647, 'it''s')",
+    "printf('%.*q', 2147483647, 'it''s')", "printf('%2147483647j', 'it''s')", "printf('%-*J', 2147483647, 'x')",
+    "printf('%.2147483647j|%.*J', 'it''s', 2147483647, 'x')", "length(printf('%1000000j|%-1000000J|', 'x', 'y'))",
     # A refused form after a step where C stops (a scratch buffer past the
     # limit): C gives NULL.
     "printf('%.1000000000d%n', 1)", "printf('%.1000000000d%T', 1)", "printf('%,.749999999d%p', 1)",
@@ -234,7 +242,7 @@ module PrintfSpecFixture
   def self.random_calls(seed : UInt64, count : Int32) : Array(String)
     random = Random::PCG32.new(seed)
     flags = ['-', '+', ' ', '#', '0', ',']
-    conversions = "diuxXofeEgGcszqQw%".chars
+    conversions = "diuxXofeEgGcszjJqQw%".chars
     # Values whose integer reading, cut to 32 bits as a `*` width or
     # precision is, stays small, so no call builds a huge text.
     values = ["0", "1", "-1", "7", "-42", "255", "9223372036854775807", "-9223372036854775808", "4294967296",
@@ -291,11 +299,15 @@ describe Grant::SQLiteEngine::Query::PrintfFunction do
     end
 
     context "just past the boundary of C's limits" do
-      it "stops float precision at the cap, gives NULL past the length limit and refuses %n" do
+      it "stops float precision at the cap, raises past the length limit and refuses %n" do
         text = Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%.100000001f", 1.5] of PrintfSpecFixture::V, "printf").to_s
         text.bytesize.should eq(100_000_002)
-        Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%.999999991d", 1_i64] of PrintfSpecFixture::V, "printf").should be_nil
-        Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%2147483647d", 1_i64] of PrintfSpecFixture::V, "printf").should be_nil
+        expect_raises(Grant::SQLiteEngine::SQLError, "string or blob too big") do
+          Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%.999999991d", 1_i64] of PrintfSpecFixture::V, "printf")
+        end
+        expect_raises(Grant::SQLiteEngine::SQLError, "string or blob too big") do
+          Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%2147483647d", 1_i64] of PrintfSpecFixture::V, "printf")
+        end
         expect_raises(Grant::SQLiteEngine::UnsupportedSQL, "unsupported SQL: printf() conversion %n") do
           Grant::SQLiteEngine::Query::PrintfFunction.format_arguments(["%d%n", 1_i64] of PrintfSpecFixture::V, "printf")
         end
@@ -383,7 +395,7 @@ describe Grant::SQLiteEngine::Query::PrintfFunction do
               elsif !call.allocator_decides? || PrintfSpecFixture::EXACT_ALLOCATOR_SIZES
                 placeholders = (1..arguments.size).join(", ") { |index| "?#{index}" }
                 expected = oracle.query("SELECT printf(#{placeholders})", arguments)
-                expected_token = PrintfSpecFixture.outcome_token(expected.list_of_rows.first?.try(&.first?), expected.error)
+                expected_token = PrintfSpecFixture.outcome_token((expected.list_of_rows.first?.try(&.first?) unless expected.error), expected.error)
                 "#{label}: C #{expected_token}, engine #{actual_token}" unless expected_token == actual_token
               end
             end
@@ -398,7 +410,7 @@ describe Grant::SQLiteEngine::Query::PrintfFunction do
 
   describe ".refuse_unsupported_forms" do
     it "passes every implemented conversion and flag" do
-      Grant::SQLiteEngine::Query::PrintfFunction.refuse_unsupported_forms("%-+ #0,5.2d %*.*f %c %s %z %q %Q %w %x %X %o %u %i %e %E %g %G %%".to_slice, "printf").should be_nil
+      Grant::SQLiteEngine::Query::PrintfFunction.refuse_unsupported_forms("%-+ #0,5.2d %*.*f %c %s %z %j %J %q %Q %w %x %X %o %u %i %e %E %g %G %%".to_slice, "printf").should be_nil
     end
 
     it "refuses a format read from a row when the call runs" do

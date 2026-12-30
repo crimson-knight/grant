@@ -1,6 +1,7 @@
 require "spec"
 require "json"
 require "file_utils"
+require "./reference_library"
 require "../../../src/grant/sqlite_engine"
 
 # Builds fixtures with the sqlite3 tool (fixtures/generate.rb) and compares
@@ -40,6 +41,12 @@ module SQLiteEngineDifferential
 
   @@generated = {} of String => {Path, Manifest}
 
+  # What the Ruby scripts read: the `sqlite3` they build and dump C's files with.
+  # The one on the PATH can be another release, which stores some values differently.
+  def self.script_environment : Hash(String, String)
+    {"SQLITE3" => SQLiteEngineReferenceLibrary.shell_command}
+  end
+
   # Runs the generator once per mode and arguments, into a temporary
   # directory that lives for the spec run (removed by `.remove_generated`).
   def self.generate(mode : String, arguments : Array(String) = [] of String) : {Path, Manifest}
@@ -50,7 +57,7 @@ module SQLiteEngineDifferential
     directory = Path[Dir.tempdir] / "grant-sqlite-engine-#{Process.pid}-#{mode}-#{@@generated.size}"
     Dir.mkdir_p(directory)
     output = IO::Memory.new
-    status = Process.run(RUBY, [GENERATOR.to_s, mode, directory.to_s] + arguments, output: output, error: output)
+    status = Process.run(RUBY, [GENERATOR.to_s, mode, directory.to_s] + arguments, env: script_environment, output: output, error: output)
     unless status.success?
       FileUtils.rm_rf(directory)
       raise "fixture generator failed:\n#{output}"

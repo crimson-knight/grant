@@ -6,7 +6,7 @@ require "../../../support/sqlite_engine/trigger_differential"
 
 # Where a JSON value keeps its JSON mark (json.c's JSON_SUBTYPE) on its way
 # to a function that reads it, and where it loses it and becomes ordinary
-# text, on Grant's engine against C SQLite 3.51.0 (#447).
+# text, on Grant's engine against C SQLite 3.55.0 (#447).
 module JsonSubtypeFixture
   # Every column ascends with the rowid, so a query without ORDER BY gives its
   # rows in one order, whichever index C scans.
@@ -304,13 +304,13 @@ describe "Grant::SQLiteEngine::Query JSON values on their way to a JSON function
     end
   end
 
-  it "nests the array of a scalar subquery, and leaves text that only looks like JSON as text" do
+  it "clears the JSON mark across a scalar subquery, and embeds it when wrapped in json()" do
     session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.open(File.join(directory, "engine.db"), read_write: true))
     JsonSubtypeFixture::TABLES.each { |sql| SQLiteQueryOracle.engine_query(session, sql).error.should be_nil }
-    SQLiteQueryOracle.engine_query(session, "UPDATE posts SET doc = json_set(doc, '$.tags', #{JsonSubtypeFixture::NESTED}, '$.text', (SELECT '[1]')) WHERE id = 1")
+    SQLiteQueryOracle.engine_query(session, "UPDATE posts SET doc = json_set(doc, '$.tags', #{JsonSubtypeFixture::NESTED}, '$.nested', json(#{JsonSubtypeFixture::NESTED}), '$.text', (SELECT '[1]')) WHERE id = 1")
       .error.should be_nil
     SQLiteQueryOracle.engine_query(session, "SELECT doc FROM posts WHERE id = 1").list_of_rows
-      .should eq([[%({"a":[1,2],"tags":["a","b"],"text":"[1]"})] of Grant::SQLiteEngine::Value])
+      .should eq([[%({"a":[1,2],"tags":"[\\"a\\",\\"b\\"]","nested":["a","b"],"text":"[1]"})] of Grant::SQLiteEngine::Value])
   end
 
   # C can read a value, or a part of it, from an index that holds it, without
@@ -324,8 +324,7 @@ describe "Grant::SQLiteEngine::Query JSON values on their way to a JSON function
       outcome.list_of_rows
     end
     (JsonSubtypeFixture::TABLES + ["ALTER TABLE tags ADD COLUMN v TEXT AS (lower(name)) VIRTUAL"]).each { |sql| run.call(sql) }
-    query = "SELECT json_array((SELECT json(j) FROM tags WHERE post_id = 1), (SELECT nullif(json(j), 'x') FROM tags WHERE post_id = 1), " \
-            "(SELECT +json(outside.j)), (SELECT max(json(j)) FROM tags WHERE name = 'a')) FROM tags AS outside WHERE name = 'a'"
+    query = "SELECT json_array(nullif(json(j), 'x'), +json(j), CAST(json(j) AS TEXT), max(json(j))) FROM tags WHERE name = 'a'"
     nested = [[%([[1],[1],[1],[1]])] of Grant::SQLiteEngine::Value]
     text = [[%(["[1]","[1]","[1]","[1]"])] of Grant::SQLiteEngine::Value]
     run.call(query).should eq(nested)
@@ -333,7 +332,7 @@ describe "Grant::SQLiteEngine::Query JSON values on their way to a JSON function
       run.call("CREATE INDEX held ON #{target}")
       run.call(query).should eq(text)
       # An aggregate's result is in no index.
-      run.call("SELECT json_array((SELECT json_group_array(name) FROM tags WHERE post_id = 1))").should eq([[%([["a","b"]])] of Grant::SQLiteEngine::Value])
+      run.call("SELECT json_array(json_group_array(name)) FROM tags WHERE post_id = 1").should eq([[%([["a","b"]])] of Grant::SQLiteEngine::Value])
       run.call("DROP INDEX held")
       run.call(query).should eq(nested)
     end

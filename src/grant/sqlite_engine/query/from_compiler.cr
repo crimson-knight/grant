@@ -62,6 +62,7 @@ module Grant::SQLiteEngine::Query
         on = nil
         using = item.using
         if natural || using
+          @session.column_rename.try(&.reads_join(item))
           names = if using
                     using.map(&.value)
                   else
@@ -76,7 +77,7 @@ module Grant::SQLiteEngine::Query
             unless left && right_index && left_index
               raise SQLError.new("cannot join using column #{name} - column not present in both tables")
             end
-            @session.column_rename.try(&.joined(using.try(&.[name_index]), left, left_index.to_u32, entry, right_index.to_u32))
+            @session.column_rename.try(&.joined(item, using.try(&.[name_index]), left, left_index.to_u32, entry, right_index.to_u32))
             entry.merged_columns << right_index
             left_expression = left.table.try(&.rowid_alias) == left_index ? rowid_expression(left) : column_expression(left, left_index)
             right_expression = entry.table.try(&.rowid_alias) == right_index ? rowid_expression(entry) : column_expression(entry, right_index)
@@ -131,12 +132,18 @@ module Grant::SQLiteEngine::Query
     # collar: none, only a FROM item reaches it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
     private def compile_from_subquery(query : SQL::SelectStatement, context : QueryContext) : QueryPlan
       plan = compile_query(query, context.parent, context.ctes, reader: context)
+      refer_to_outer_rows(plan, context)
+      plan
+    end
+
+    # The rows of enclosing queries that *plan*, compiled inside *context*,
+    # refers to are rows *context* refers to, unless they are its own.
+    private def refer_to_outer_rows(plan : QueryPlan, context : QueryContext) : Nil
       plan.outer_slots.each do |slot|
         next if context.owns_slot?(slot)
         context.correlated = true
         context.add_outer_slot(slot)
       end
-      plan
     end
 
     # sqlite3ColumnsFromExprList: the columns a subquery, view or CTE
@@ -218,10 +225,11 @@ module Grant::SQLiteEngine::Query
           raise SQLError.new("no such index: #{indexed_by.value}")
         end
         plan = compile_view(view)
+        refer_to_outer_rows(plan, context)
         slot = allocate_slot
         entry = FromEntry.new(alias_name, slot, subquery_columns(plan, view.list_of_column_names, view_name: name), nil,
           database: @session.database)
-        return {entry, MaterializedSource.new(slot, plan.producer, false).as(RowSource)}
+        return {entry, MaterializedSource.new(slot, plan.producer, !plan.outer_slots.empty?)}
       end
       table = @session.table(name, schema)
       # An eponymous table-valued function (pragma_database_list) named
@@ -307,11 +315,7 @@ module Grant::SQLiteEngine::Query
                  compile_query(query, context.parent, definition.enclosing, reader: context)
                end
              end
-      plan.outer_slots.each do |slot|
-        next if context.owns_slot?(slot)
-        context.correlated = true
-        context.add_outer_slot(slot)
-      end
+      refer_to_outer_rows(plan, context)
       plan
     end
 

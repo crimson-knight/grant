@@ -46,6 +46,9 @@ module Grant::SQLiteEngine::Query
     @positions = Hash(String, UInt32).new.compare_by_identity
     @reports = [] of Report
     @list_of_meanings = [] of Meaning
+    # The USING and NATURAL joins the resolver has read, by their place in the
+    # statement: whether they compare the renamed column.
+    @joins = Hash(SQL::FromItem, Bool).new.compare_by_identity
     @edited = ""
     @old : String
     @trigger_on_source = false
@@ -58,17 +61,17 @@ module Grant::SQLiteEngine::Query
     end
 
     # Returns the original bytes except at names resolved in this statement.
-    # Raises UnsupportedSQL, naming the statement, when one of its names spells
-    # the old column and nothing settled what it means.
+    # Raises C's error when a join compares the renamed column, and
+    # UnsupportedSQL, naming the statement, when one of its names spells the old
+    # column and nothing settled what it means.
     def rewrite(sql : String) : String
-      statement = resolve(sql)
-      refuse_unsettled_name(statement) if statement
-      @list_of_meanings = @reports.map(&.meaning).reject(&.kind.text?)
-      @edited = with_replacements(sql)
-    rescue error : SQLError
-      raise SQLError.new("error in #{@label}: #{error.message}", error.result_code, error.extended_result_code)
-    rescue error : UnsupportedSQL
-      raise UnsupportedSQL.new("#{error.construct} in #{@label}")
+      statement = labeled("") { resolve(sql) }
+      refuse_join_key(statement) if statement
+      labeled("") do
+        refuse_unsettled_name(statement) if statement
+        @list_of_meanings = @reports.map(&.meaning).reject(&.kind.text?)
+        @edited = with_replacements(sql)
+      end
     end
 
     # Resolves the rewritten statement against *source*, the table after the
@@ -76,11 +79,17 @@ module Grant::SQLiteEngine::Query
     # UnsupportedSQL when one now means something else.
     def verify(source : TableInfo) : Nil
       @source = source
-      resolve(@edited)
+      labeled(" after rename") { resolve(@edited) }
       return if @reports.map(&.meaning) == @list_of_meanings
       raise UnsupportedSQL.new("RENAME COLUMN #{@old} TO #{@target.value}, which changes what a name means in #{@label}")
+    end
+
+    private def labeled(moment : String, & : -> T) : T forall T
+      yield
     rescue error : SQLError
-      raise SQLError.new("error in #{@label} after rename: #{error.message}", error.result_code, error.extended_result_code)
+      raise SQLError.new("error in #{@label}#{moment}: #{error.message}", error.result_code, error.extended_result_code)
+    rescue error : UnsupportedSQL
+      raise UnsupportedSQL.new("#{error.construct} in #{@label}")
     end
 
     # Keeps text a literal even when the new column acquires its spelling.
@@ -91,21 +100,24 @@ module Grant::SQLiteEngine::Query
     # Receives the FROM entry chosen by normal name resolution and the
     # column's position, nil for the rowid. A column of a view, a subquery or
     # a CTE has no table here. While a TEMP table has the renamed table's name,
-    # a statement of another schema that reads the name is refused.
+    # a statement of another schema that reads the name is refused. A `rowid`
+    # that means the renamed column stays, as in C.
     def bound(column : SQL::Name, entry : FromEntry, position : UInt32?) : Nil
       table = entry.table
       if table && SQL::Name.same?(table.name, @source.name) && !table.database.same?(@catalog) && !@catalog.same?(@session.temp_database)
         raise UnsupportedSQL.new("RENAME COLUMN #{@old}, while #{@session.schema_name_of(table.database)}.#{table.name} has the table's name,")
       end
-      position ||= rowid_alias_of(table) if table
       own = !table.nil? && source?(table) && position == @position
+      position ||= rowid_alias_of(table) if table
       report(column, Meaning.new(:source, entry.slot.to_u32, position), own ? replacement(column) : nil)
     end
 
     # Renames OLD and NEW only for a trigger attached to the source.
-    # *position* is nil for the rowid.
+    # *position* is nil for the rowid and for the INTEGER PRIMARY KEY that is
+    # it; the written name tells the two apart.
     def trigger_column(column : SQL::Name, kind : Kind, position : UInt32?) : Nil
-      own = @trigger_on_source && (position || rowid_alias_of(@source)) == @position
+      same_column = position ? position == @position : column.same?(@old)
+      own = @trigger_on_source && same_column
       report(column, Meaning.new(kind, 0, position), own ? replacement(column) : nil)
     end
 
@@ -119,9 +131,17 @@ module Grant::SQLiteEngine::Query
       report(column, Meaning.new(:constant, 0, nil), nil)
     end
 
-    # The columns a join compares; *column* is the name after USING, which C
-    # leaves as it is, and nil for a NATURAL join.
-    def joined(column : SQL::Name?, left : FromEntry, left_position : UInt32, right : FromEntry, right_position : UInt32) : Nil
+    # The resolver reads the USING or NATURAL join of *item*, which may compare
+    # no column at all.
+    def reads_join(item : SQL::FromItem) : Nil
+      @joins[item] ||= false
+    end
+
+    # The columns the join of *item* compares: the right table's and the first
+    # one on its left. *column* is the name after USING, which C leaves as it is,
+    # and nil for a NATURAL join.
+    def joined(item : SQL::FromItem, column : SQL::Name?, left : FromEntry, left_position : UInt32, right : FromEntry, right_position : UInt32) : Nil
+      @joins[item] ||= renamed_column?(left, left_position) || renamed_column?(right, right_position)
       start = column.try { |name| @positions[name.text]? }
       return if column && start.nil?
       [{left, left_position}, {right, right_position}].each do |(entry, position)|
@@ -153,6 +173,11 @@ module Grant::SQLiteEngine::Query
     private def report(column : SQL::Name, meaning : Meaning, replacement : String?) : Nil
       start = @positions[column.text]? || return
       @reports << Report.new(start, column.text.bytesize.to_u32, meaning, replacement)
+    end
+
+    private def renamed_column?(entry : FromEntry, position : UInt32) : Bool
+      table = entry.table
+      !table.nil? && source?(table) && position == @position
     end
 
     private def source?(table : TableInfo) : Bool
@@ -192,6 +217,69 @@ module Grant::SQLiteEngine::Query
         end
         output << sql.byte_slice(offset)
       end
+    end
+
+    # C refuses a join that compares the renamed column, wherever a view or a
+    # trigger writes a SELECT: it names the last such join that its walk meets
+    # (renameColumnJoinCheck). A join inside another view is that view's own.
+    private def refuse_join_key(statement : SQL::Statement) : Nil
+      return unless statement.is_a?(SQL::CreateView) || statement.is_a?(SQL::CreateTrigger)
+      list_of_joins = [] of SQL::FromItem
+      add_joins(statement, list_of_joins)
+      if last_join = list_of_joins.reverse_each.find { |join| @joins[join]? }
+        reason = natural?(last_join) ? "participates in a NATURAL JOIN" : "appears in a USING clause"
+        place = statement.is_a?(SQL::CreateTrigger) ? "within TRIGGER" : (natural?(last_join) ? "in VIEW" : "of VIEW")
+        raise SQLError.new("cannot rename #{@old} because it #{reason} #{place} #{statement.name.value}")
+      end
+      return if list_of_joins.all? { |join| !natural?(join) || @joins.has_key?(join) }
+      raise UnsupportedSQL.new("RENAME COLUMN #{@old}, with a NATURAL join that Grant's engine does not resolve, in #{@label}")
+    end
+
+    private def natural?(joined : SQL::FromItem) : Bool
+      joined.join.try(&.keywords.includes?("NATURAL")) || false
+    end
+
+    # Adds the joins of every SELECT in *node*, in the order C's walk meets
+    # them, and the first of each FROM that compares the column before the others.
+    private def add_joins(node : SQL::Node, found : Array(SQL::FromItem)) : Nil
+      case node
+      when SQL::SelectStatement
+        node.cores.each_index do |index|
+          add_joins_of_select(node, node.cores[-1 - index], index == 0, found)
+        end
+      when SQL::Update
+        add_joins_of_parts([node.where] + node.assignments.map(&.value), found)
+        add_joins_of_sources(node.from, found)
+      when SQL::Upsert
+        add_joins_of_parts((node.target || [] of SQL::OrderingTerm) + (node.assignments || [] of SQL::Assignment) + [node.where, node.target_where], found)
+      else
+        node.child_nodes.each { |child| add_joins(child, found) }
+      end
+    end
+
+    # A compound's WITH, ORDER BY and LIMIT belong to its last SELECT.
+    private def add_joins_of_select(query : SQL::SelectStatement, core : SQL::SelectCore, last : Bool, found : Array(SQL::FromItem)) : Nil
+      select_clause = core.as?(SQL::SelectClause)
+      from = select_clause.try(&.from)
+      if list_of_joined = from.try(&.items)
+        found.concat(list_of_joined.reverse)
+      end
+      add_joins_of_parts([query.with_clause], found) if last
+      if select_clause
+        add_joins_of_parts(select_clause.columns + [select_clause.where] + (list_of_joined || [] of SQL::FromItem).map(&.on) + select_clause.group_by + [select_clause.having], found)
+      else
+        add_joins(core, found)
+      end
+      add_joins_of_parts(query.order_by + [query.limit], found) if last
+      add_joins_of_sources(from, found)
+    end
+
+    private def add_joins_of_parts(list_of_parts : Array, found : Array(SQL::FromItem)) : Nil
+      list_of_parts.each { |part| add_joins(part, found) if part }
+    end
+
+    private def add_joins_of_sources(from : SQL::From?, found : Array(SQL::FromItem)) : Nil
+      from.try(&.items.each { |joined| add_joins(joined.source, found) })
     end
 
     # The names of *statement* that spell the old column are each reported or
@@ -257,6 +345,7 @@ module Grant::SQLiteEngine::Query
     private def resolve(sql : String) : SQL::Statement?
       @positions.clear
       @reports.clear
+      @joins.clear
       statement = SQL::Parser.parse_schema(sql, @positions)
       case statement
       when SQL::CreateTable
@@ -286,8 +375,9 @@ module Grant::SQLiteEngine::Query
     end
 
     private def table_column(column : SQL::Name, table : TableInfo) : Nil
-      position = position_in(table.list_of_column_names, column) || rowid_alias_of(table)
-      report(column, Meaning.new(:table, 0, position), source?(table) && position == @position ? replacement(column) : nil)
+      position = position_in(table.list_of_column_names, column)
+      own = source?(table) && position == @position
+      report(column, Meaning.new(:table, 0, position || rowid_alias_of(table)), own ? replacement(column) : nil)
     end
 
     private def expression(node : SQL::Expression, table : TableInfo) : Nil

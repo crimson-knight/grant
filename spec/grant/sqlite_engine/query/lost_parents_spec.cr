@@ -424,39 +424,6 @@ describe Grant::SQLiteEngine::Query::LostParents do
     end
   end
 
-  describe "#add_all" do
-    it "takes in the rows of another list" do
-      LostParentsFixture.with_rows do |lost, _, table, x, y|
-        other = Grant::SQLiteEngine::Query::LostParents.new
-        other.add(table, x, 1_i64)
-        other.add(table, y, 2_i64)
-        lost.add_all(other)
-        lost.size.should eq(2)
-      end
-    end
-
-    context "at the boundary: a row that is in both" do
-      it "keeps it once" do
-        LostParentsFixture.with_rows do |lost, _, table, x|
-          other = Grant::SQLiteEngine::Query::LostParents.new
-          {lost, other}.each(&.add(table, x, 1_i64))
-          lost.add_all(other)
-          lost.size.should eq(1)
-        end
-      end
-    end
-
-    context "just past the boundary: an empty list" do
-      it "adds nothing" do
-        LostParentsFixture.with_rows do |lost|
-          other = Grant::SQLiteEngine::Query::LostParents.new
-          lost.add_all(other)
-          lost.empty?.should_not be_false
-        end
-      end
-    end
-  end
-
   describe "#mark" do
     it "is the point undo_to goes back to" do
       LostParentsFixture.with_rows do |lost, _, table, x|

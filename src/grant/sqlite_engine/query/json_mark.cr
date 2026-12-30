@@ -27,27 +27,6 @@ module Grant::SQLiteEngine::Query
       result
     end
 
-    # Whether the one column of *core*, *value*, reaches a scalar subquery
-    # around it in a register.
-    private def core_keeps_mark?(core : SQL::SelectClause, value : Expr, context : QueryContext, steps : Array(JoinStep),
-                                 aggregate : Bool, ordered : Bool) : Bool
-      parent = context.parent
-      return false if plain_json? || (parent && groups_by_expression?(parent))
-      kept = if !core.group_by.empty?
-               # A sorter may hold the rows of the groups, never an aggregate's result.
-               !ordered && !core.distinct.distinct? && mark_of_aggregate?(value)
-             elsif aggregate
-               # One row, which C neither sorts nor compares.
-               true
-             elsif core.from.nil?
-               # C turns DISTINCT with the same ORDER BY into a GROUP BY.
-               !(ordered && core.distinct.distinct?)
-             else
-               !ordered && steps.size == 1 && !steps[0].entry.table.nil?
-             end
-      kept && mark_certain?(value, context)
-    end
-
     # Whether every mark *value* can have is one C computes into a register:
     # no index holds the part of it that sets or hands on the mark.
     private def mark_certain?(value : Expr, context : QueryContext) : Bool
@@ -63,21 +42,6 @@ module Grant::SQLiteEngine::Query
       else
         true
       end
-    end
-
-    # Whether the mark of *value* is set by an aggregate, or by a function
-    # over one, which no GROUP BY term can be.
-    private def mark_of_aggregate?(value : Expr) : Bool
-      case value
-      when JsonAggregateResultExpr                                             then true
-      when CollateExpr, UnaryPlusExpr, CastExpr, PassThroughExpr, CoalesceExpr then value.children.all? { |child| mark_of_aggregate?(child) }
-      when SubtypeReadingFunctionExpr                                          then value.children.any? { |child| reads_aggregate?(child) }
-      else                                                                          false
-      end
-    end
-
-    private def reads_aggregate?(expression : Expr) : Bool
-      expression.is_a?(AggregateResultExpr) || expression.children.any? { |child| reads_aggregate?(child) }
     end
 
     # Whether GROUP BY here or in a query around names anything but columns:

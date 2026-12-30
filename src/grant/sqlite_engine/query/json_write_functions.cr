@@ -1,5 +1,5 @@
 module Grant::SQLiteEngine::Query
-  # The JSON functions of json.c (SQLite 3.51.0) that build or change JSON:
+  # The JSON functions of json.c (SQLite 3.55.0) that build or change JSON:
   # json_array, json_object and json_quote; json_set, json_insert,
   # json_replace, json_remove and json_patch; json_pretty; and the jsonb_
   # forms, which return the JSONB bytes C returns (jsonb, jsonb_array,
@@ -92,6 +92,7 @@ module Grant::SQLiteEngine::Query
 
     # jsonSetFunc and jsonReplaceFunc over jsonInsertIntoBlob: each PATH,
     # VALUE pair edits the JSON in turn.
+    # collar: none, json_write_functions_spec.cr covers it against C
     def self.insert_into(arguments : Array(Value), context : CallContext, edit : Edit, name : String, binary : Bool) : Value
       return if arguments.empty?
       raise SQLError.new("json_#{name}() needs an odd number of arguments") if arguments.size.even?
@@ -111,6 +112,7 @@ module Grant::SQLiteEngine::Query
             code = editor.apply(edit, Json::Bytes0.new(path.to_slice), insertion)
           end
           raise Json.malformed if code == Json::LOOKUP_ERROR
+          raise Json.path_too_deep if code == Json::LOOKUP_TOODEEP
           raise Json.bad_path(path) if code == Json::LOOKUP_PATHERROR
         end
         index += 2
@@ -120,6 +122,7 @@ module Grant::SQLiteEngine::Query
 
     # jsonRemoveFunc: json(X) and jsonb(X) with no path; with paths, the
     # JSON without the elements they name.
+    # collar: none, json_write_functions_spec.cr covers it against C
     def self.remove(arguments : Array(Value), binary : Bool, session : Session) : Value
       return if arguments.empty?
       if arguments.size == 1
@@ -135,6 +138,7 @@ module Grant::SQLiteEngine::Query
         return if path.bytesize == 1
         code = editor.apply(Edit::Delete, Json::Bytes0.new(path.to_slice))
         raise Json.bad_path(path) if code == Json::LOOKUP_PATHERROR
+        raise Json.path_too_deep if code == Json::LOOKUP_TOODEEP
         raise Json.malformed if code == Json::LOOKUP_ERROR
       end
       Json.return_edited(editor, binary, session)
@@ -151,33 +155,39 @@ module Grant::SQLiteEngine::Query
 
     # jsonPrettyFunc: the JSON on indented lines; the indent is four spaces
     # unless the second argument gives another.
+    # collar: none, json_write_functions_spec.cr covers it against C
     def self.pretty(arguments : Array(Value), session : Session) : Value
       document = Json.parse_argument(arguments[0], session.json_cache) || return
       indent = (arguments.size == 2 ? Json.path_text(arguments[1]) : nil) || "    "
       output = Json::TextOutput.new
       pretty_text(document, 0, output, indent, 0)
+      raise Json.nested_too_deep if output.too_deep?
       raise Json.malformed if output.malformed?
       output.to_s
     end
 
     # jsonTranslateBlobToPrettyText; returns the index after the element.
-    private def self.pretty_text(document : Json::Document, index : Int32, output : Json::TextOutput, indent : String, depth : Int32) : Int32
+    # collar: none, only pretty calls it; json_write_functions_spec.cr covers it against C
+    private def self.pretty_text(document : Json::Document, index : Int32, output : Json::TextOutput, indent : String, depth : UInt16) : Int32
       header, size = document.payload_size(index)
       if header == 0
         output.malformed = true
         return document.size + 1
       end
       type = document.type_at(index)
-      return document.render(index, output) unless type == Json::ARRAY || type == Json::OBJECT
+      return document.render(index, output, depth) unless type == Json::ARRAY || type == Json::OBJECT
       at = index + header
       finish = at + size
       output.write_byte((type == Json::ARRAY ? '[' : '{').ord.to_u8)
       if at < finish
         output.write_byte('\n'.ord.to_u8)
-        until output.malformed?
+        if depth + 1 >= Json::MAX_DEPTH
+          output.too_deep = true
+        end
+        until output.error?
           (depth + 1).times { output.write(indent) }
           if type == Json::OBJECT
-            at = document.render(at, output)
+            at = document.render(at, output, depth + 1)
             if at > finish
               output.malformed = true
               break
@@ -185,7 +195,10 @@ module Grant::SQLiteEngine::Query
             output.write(": ")
           end
           at = pretty_text(document, at, output, indent, depth + 1)
-          break if at >= finish
+          if at >= finish
+            output.malformed = true if at > finish
+            break
+          end
           output.write(",\n")
         end
         output.write_byte('\n'.ord.to_u8)
@@ -197,16 +210,16 @@ module Grant::SQLiteEngine::Query
   end
 
   # Readies the operands of a function that reads subtypes, once, when it
-  # is compiled: the subqueries and the min() and max() aggregates whose
-  # value can reach it keep that value's subtype. The others of a statement
-  # keep none, so ordinary values cost nothing.
+  # is compiled: min() and max() aggregates whose value can reach it keep
+  # that value's subtype. Scalar subqueries always clear subtype in 3.55.0
+  # (OP_ClrSubtype on SRT_Mem).
   module SubtypeReader
     # collar: none, json_subtype_differential_spec.cr covers it against C
     def self.prepare(expression : Expr) : Nil
       case expression
-      when ScalarSubqueryExpr, MinMaxResultExpr then expression.keep_subtype
-      when SubtypeReadingFunctionExpr           then nil # its own operands are ready
-      else                                           expression.each_child { |child| prepare(child) }
+      when MinMaxResultExpr           then expression.keep_subtype
+      when SubtypeReadingFunctionExpr then nil # its own operands are ready
+      else                                 expression.each_child { |child| prepare(child) }
       end
     end
   end

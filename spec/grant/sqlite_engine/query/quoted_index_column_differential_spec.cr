@@ -3,7 +3,7 @@ require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/write_oracle"
 
 # CREATE INDEX terms written as strings, `ON users('email')` (#428): C
-# SQLite 3.51.0 reads such a term as the column it names (build.c,
+# SQLite 3.55.0 reads such a term as the column it names (build.c,
 # sqlite3StringToId). Every scenario runs on an index each side made and on
 # a file C made; each statement's rows, error and counts are compared, then
 # both files as C reads them, with C's integrity_check of the engine's file.
@@ -62,7 +62,7 @@ module QuotedIndexColumnFixture
   end
 end
 
-describe "An index on a column written in single quotes against C SQLite 3.51.0" do
+describe "An index on a column written in single quotes against C SQLite 3.55.0" do
   unless SQLiteEngineReferenceLibrary.linked?
     pending SQLiteEngineReferenceLibrary.pending_reason("the comparison")
     next

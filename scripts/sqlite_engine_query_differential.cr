@@ -200,10 +200,11 @@ module QueryDifferential
     row.map { |value| SQLiteQueryOracle.folded_token(value) }.join('|')
   end
 
-  # C 3.51.0 runs a correlated EXISTS as a join and lets OFFSET skip one
-  # row per matching inner row, so its rows under an OFFSET are not a
-  # window of its own unlimited result. True when that is so and the
-  # engine's rows are that window.
+  # C 3.51.0 ran a correlated EXISTS as a join and let OFFSET skip one row
+  # per matching inner row, so its rows under an OFFSET were not a window of
+  # its own unlimited result. C 3.55.0 leaves such an EXISTS a subquery
+  # (existsToJoin). True when the linked library still counts that way and
+  # the engine's rows are the window.
   def self.offset_counted_per_match?(connection : SQLiteQueryOracle::Connection, statement : SQL::SelectStatement,
                                      parameters : Array(Value), expected : Outcome, actual : Outcome) : Bool
     limit = statement.limit

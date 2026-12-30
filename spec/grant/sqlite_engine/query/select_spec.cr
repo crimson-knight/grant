@@ -260,6 +260,19 @@ module SelectSpecFixture
     # A column read before the decided one leaves it pending; the decided
     # column read afterwards is decoded then.
     {"SELECT name, id, age, score FROM users WHERE age > ? AND score > ? ORDER BY id DESC", [20_i64, 1_i64] of Grant::SQLiteEngine::Value},
+    # 3.55.0 value semantics: 17-digit REAL-to-text round-trip, round()
+    # without n==0 special case, CAST('Inf' AS REAL), and -0.0 and -2^63 under
+    # INTEGER affinity, and unionWithLimitOne.
+    {"SELECT CAST(0.1 AS TEXT), CAST(1.0 / 3.0 AS TEXT), CAST(1.7976931348623157e308 AS TEXT), CAST(5e-324 AS TEXT), quote(1.0 / 3.0)", [] of Grant::SQLiteEngine::Value},
+    {"SELECT round(0.49999999999999994), round(-0.49999999999999994), round(-0.1), typeof(round(-0.1)), round(4503599627370495.5)", [] of Grant::SQLiteEngine::Value},
+    {"SELECT CAST('Inf' AS REAL), CAST('-Inf' AS REAL), CAST('+Infinity' AS REAL), CAST('Inf' AS NUMERIC), 'Inf' + 0", [] of Grant::SQLiteEngine::Value},
+    {"SELECT typeof(CAST(-0.0 AS INTEGER)), CAST(-0.0 AS INTEGER), typeof(CAST(-9223372036854775808.0 AS INTEGER)), CAST(-9223372036854775808.0 AS INTEGER), typeof(CAST('-9223372036854775808.0' AS INTEGER))", [] of Grant::SQLiteEngine::Value},
+    {"SELECT 3 UNION SELECT 1 LIMIT 1", [] of Grant::SQLiteEngine::Value},
+    {"SELECT 3 UNION SELECT 1 LIMIT 1 OFFSET 0", [] of Grant::SQLiteEngine::Value},
+    {"SELECT 1 UNION SELECT abs(-9223372036854775808) LIMIT 1", [] of Grant::SQLiteEngine::Value},
+    {"SELECT 3 UNION ALL SELECT 2 UNION SELECT 1 LIMIT 1", [] of Grant::SQLiteEngine::Value},
+    {"SELECT 3 UNION SELECT 2 UNION ALL SELECT 1 LIMIT 1", [] of Grant::SQLiteEngine::Value},
+    {"SELECT substr(x'', 1), substr(x'', -2, 3), substr('abc', -10)", [] of Grant::SQLiteEngine::Value},
   ]
 end
 
@@ -275,18 +288,33 @@ describe "Grant::SQLiteEngine::Query SELECT" do
   database = Grant::SQLiteEngine::Database.open(path)
   session = Grant::SQLiteEngine::Query::Session.new(database)
 
-  # The engine follows C SQLite 3.51.0; these cases show behavior other
-  # libraries lack (OP_IfEmpty before INTERSECT and EXCEPT, which macOS's
+  # The engine follows C SQLite 3.55.0; these cases show behavior other
+  # libraries lack (the text of a REAL with up to 17 digits, 'Inf' as a number,
+  # a sort of a one-row UNION, exact integers in IN, OP_IfEmpty before INTERSECT and EXCEPT, which macOS's
   # 2025-06-12 "3.51.0" does not have; quote() of an infinity as 9.0e+999)
   # or a build option (load_extension(), which a build without
   # SQLITE_OMIT_LOAD_EXTENSION refuses as "not authorized").
   reference_only = {"SELECT 1 WHERE 0 INTERSECT SELECT abs(-9223372036854775807 - 1)", "SELECT quote(1e999), quote(-1e999), quote(0.1)",
-                    "SELECT load_extension('nothing')"}
+                    "SELECT load_extension('nothing')",
+                    "SELECT 1 UNION SELECT abs(-9223372036854775808) LIMIT 1",
+                    "SELECT 2 NOT IN (SELECT level FROM ranked), 2 NOT IN (SELECT level FROM ranked WHERE 1), 2 NOT IN (SELECT parent_id FROM nodes)",
+                    "SELECT 3 UNION ALL SELECT 2 UNION SELECT 1 LIMIT 1",
+                    "SELECT 3 UNION SELECT 1 LIMIT 1",
+                    "SELECT 3 UNION SELECT 2 UNION ALL SELECT 1 LIMIT 1",
+                    "SELECT 9 IS (2 NOT IN ()), 9 IS (2 IN ()), 0 IS TRUE, NULL IS NOT FALSE, 5 IS FALSE, NULL IS TRUE, 'x' IS NOT TRUE, 2 IN (), 2 NOT IN ()",
+                    "SELECT 9223372036854775807 IN (SELECT CAST(level AS REAL) FROM ranked), 9223372036854775807 IN (SELECT CAST(level AS REAL) FROM ranked WHERE 1), 9223372036854775807 = (SELECT CAST(level AS REAL) FROM ranked WHERE code = ?)",
+                    "SELECT abs(-0.0), abs(-(0.0)), abs(-1.5)",
+                    "SELECT CAST('Inf' AS REAL), CAST('-Inf' AS REAL), CAST('+Infinity' AS REAL), CAST('Inf' AS NUMERIC), 'Inf' + 0",
+                    "SELECT CAST(0.1 AS TEXT), CAST(1.0 / 3.0 AS TEXT), CAST(1.7976931348623157e308 AS TEXT), CAST(5e-324 AS TEXT), quote(1.0 / 3.0)",
+                    "SELECT id FROM users WHERE (SELECT count(*) FROM (SELECT 1 UNION ALL SELECT sum(users.age))) ORDER BY id",
+                    "SELECT round(0.49999999999999994), round(-0.49999999999999994), round(-0.1), typeof(round(-0.1)), round(4503599627370495.5)",
+                    "SELECT substr(x'', 1, 2), substr(NULL, 1), substr('abc', 0), substr('abc', -5, 3)",
+                    "SELECT substr(x'', 1), substr(x'', -2, 3), substr('abc', -10)"}
   library_is_reference = SQLiteEngineReferenceLibrary.linked?
 
   SelectSpecFixture::QUERIES.each do |(sql, parameters)|
     if reference_only.includes?(sql) && !library_is_reference
-      pending SQLiteEngineReferenceLibrary.pending_reason("returning C SQLite 3.51.0's result for #{sql}")
+      pending SQLiteEngineReferenceLibrary.pending_reason("returning C SQLite 3.55.0's result for #{sql}")
       next
     end
     it "returns C SQLite's result for #{sql}" do

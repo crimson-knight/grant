@@ -1,10 +1,11 @@
 module Grant::SQLiteEngine::Query
   # The printf() SQL function and its other name, format(): printfFunc
-  # (func.c) and `sqlite3_str_vappendf` (printf.c) of SQLite 3.51.0 in
+  # (func.c) and `sqlite3_str_vappendf` (printf.c) of SQLite 3.55.0 in
   # SQLITE_PRINTF_SQLFUNC mode, where each conversion takes its value from
   # the next SQL argument. The output matches C byte for byte, including its
   # limits: a result that would pass SQLITE_LIMIT_LENGTH (1,000,000,000
-  # bytes) is NULL, as C's string accumulator gives it.
+  # bytes) raises "string or blob too big" (SQLITE_TOOBIG), as C's
+  # `sqlite3_result_str` gives it.
   #
   # The forms C reserves for its own internal use or that only make sense in
   # C (the `!` flag and the `%n`, `%p`, `%r`, `%T` and `%S` conversions)
@@ -167,11 +168,10 @@ module Grant::SQLiteEngine::Query
     DEFAULT_LIMIT = Limits::MAX_VALUE_BYTES.to_u32
 
     # printfFunc: NULL without a format or with a NULL one; otherwise the
-    # formatted text, NULL when the text or a scratch buffer would pass
-    # *limit* (mxAlloc) on the way. *name* is the name the call used, for
-    # the refusal message. Raises `UnsupportedSQL` at the first refused form
-    # the format reaches while the text is still whole, and "string or blob
-    # too big" when the finished text is longer than *limit*.
+    # formatted text. *name* is the name the call used, for the refusal
+    # message. Raises `UnsupportedSQL` at the first refused form the format
+    # reaches while the text is still whole, and "string or blob too big"
+    # when the text or a scratch buffer would pass *limit* (mxAlloc).
     def self.format_arguments(arguments : Array(Value), name : String, limit : UInt32 = DEFAULT_LIMIT) : Value
       return if arguments.empty?
       format = RenderFormatWithArguments.c_text(arguments[0])
@@ -250,11 +250,42 @@ module Grant::SQLiteEngine::Query
         @size += count
       end
 
+      # sqlite3_str_appendchar for one byte.
+      def append_byte(byte : UInt8) : Nil
+        return if @size.to_u64 + 1 >= @allocated && !enlarge(1_u64)
+        @buffer[@size] = byte
+        @size += 1
+      end
+
       # sqlite3_str_appendchar: *count* copies of *byte*.
       def append_repeated(byte : UInt8, count : UInt64) : Nil
         return if @size.to_u64 + count >= @allocated && !enlarge(count)
         Slice.new(@buffer + @size, count).fill(byte)
         @size += count
+      end
+
+      # Reserves *count* writable bytes at the end of the accumulator for
+      # direct rendering (used by float conversions). Returns nil and marks
+      # the accumulator failed if enlarging would pass the limit.
+      def reserve_writable(count : UInt64) : Bytes?
+        return if @failed
+        if @size.to_u64 + count >= @allocated && !enlarge(count)
+          return
+        end
+        Slice.new(@buffer + @size, count)
+      end
+
+      # Commits *count* bytes written into the slice returned by
+      # `reserve_writable`.
+      def advance(count : UInt64) : Nil
+        @size += count
+      end
+
+      # Moves *length* bytes at *start* right by *spaces* bytes and fills
+      # the gap with ASCII spaces (for right-justified %j/%J).
+      def shift_right(start : UInt32, length : UInt32, spaces : UInt32) : Nil
+        Slice.new(@buffer + start, length).move_to(Slice.new(@buffer + start + spaces, length))
+        Slice.new(@buffer + start, spaces).fill(' '.ord.to_u8)
       end
 
       # Appends the last *count* bytes again (the doubling copy of %c).
@@ -284,13 +315,12 @@ module Grant::SQLiteEngine::Query
         true
       end
 
-      # sqlite3StrAccumFinish as printfFunc returns it: NULL after an error
-      # or when nothing was ever appended.
+      # sqlite3_result_str as printfFunc returns it: raises SQLITE_TOOBIG
+      # after an error or when the text passed the limit; empty string when
+      # nothing was appended.
       def result : Value
-        return if @failed || @buffer.null?
-        # sqlite3_result_text: a text longer than the limit, which the
-        # allocator's rounding can let through, is an error.
-        raise SQLError.new("string or blob too big", SQLError::TOO_BIG) if @size > @limit
+        raise SQLError.new("string or blob too big", SQLError::TOO_BIG) if @failed || @size > @limit
+        return "" if @size == 0 || @buffer.null?
         String.new(Slice.new(@buffer, @size))
       end
 
@@ -310,6 +340,7 @@ module Grant::SQLiteEngine::Query
       FLOAT_PRECISION_LIMIT = 100_000_000_i64
       LOWER_DIGITS          = "0123456789abcdef".to_slice
       UPPER_DIGITS          = "0123456789ABCDEF".to_slice
+      JSON_CONTROL_ESCAPES  = "btn?fr".to_slice
 
       # The next argument to read (argument 0 is the format).
       @used : UInt32 = 1_u32
@@ -349,14 +380,15 @@ module Grant::SQLiteEngine::Query
           end
           directive = Directive.read(@format, position + 1)
           # Reached with the text whole: the engine refuses. (After a step
-          # past the limit the loop has already returned C's NULL.)
+          # past the limit the loop has already broken out to raise
+          # SQLITE_TOOBIG.)
           if refusal = directive.refusal(@name)
             raise refusal
           end
           break unless convert(directive)
           # After a failed step C keeps reading the format, but its result
-          # is NULL whatever follows, a refused form included.
-          return if @output.failed?
+          # is SQLITE_TOOBIG whatever follows, a refused form included.
+          break if @output.failed?
           position = directive.conversion_index + 1
         end
         @output.result
@@ -411,9 +443,7 @@ module Grant::SQLiteEngine::Query
           return false unless field
           emit(field, width, left_justify)
         when 'f'.ord, 'e'.ord, 'E'.ord, 'g'.ord, 'G'.ord
-          field = real_field(directive, width, precision, left_justify)
-          return false unless field
-          emit(field, width, left_justify)
+          return real_field(directive, width, precision, left_justify)
         when '%'.ord
           emit("%".to_slice, width, left_justify)
         when 'c'.ord
@@ -422,6 +452,8 @@ module Grant::SQLiteEngine::Query
           text = text_argument || Bytes.empty
           length = precision >= 0 ? Math.min(precision, text.size.to_i64) : text.size.to_i64
           emit(text[0, length], width, left_justify)
+        when 'j'.ord, 'J'.ord
+          json_escaped(directive, width, precision, left_justify)
         when 'q'.ord, 'Q'.ord, 'w'.ord
           field = escaped_field(directive, precision)
           return false unless field
@@ -466,7 +498,17 @@ module Grant::SQLiteEngine::Query
         end
         alternate_form = false if magnitude == 0
         has_prefix = prefix != 0 ? 1_i64 : 0_i64
-        precision = width - has_prefix if directive.zero_pad? && precision < width - has_prefix
+        if directive.zero_pad?
+          if alternate_form
+            prefix_size = case conversion
+                          when 'x'.ord, 'X'.ord then 2_i64
+                          when 'o'.ord          then 1_i64
+                          else                       0_i64
+                          end
+            width -= prefix_size
+          end
+          precision = width - has_prefix if precision < width - has_prefix
+        end
         if precision < BUFFER_SIZE - 10 - BUFFER_SIZE // 3
           size = BUFFER_SIZE
         else
@@ -530,8 +572,9 @@ module Grant::SQLiteEngine::Query
         buffer[cursor, size - 1 - cursor]
       end
 
-      # etFLOAT, etEXP and etGENERIC.
-      private def real_field(directive : Directive, width : Int64, precision : Int64, left_justify : Bool) : Bytes?
+      # etFLOAT, etEXP and etGENERIC. Renders directly into `@output` as C
+      # 3.55.0 does (returning false on limit overflow).
+      private def real_field(directive : Directive, width : Int64, precision : Int64, left_justify : Bool) : Bool
         conversion = directive.conversion
         alternate_form = directive.alternate_form?
         zero_pad = directive.zero_pad?
@@ -558,16 +601,23 @@ module Grant::SQLiteEngine::Query
         digits = decoded.digits.to_slice
         decimal_point = decoded.decimal_point.to_i64
         if decoded.special == 2
-          return (zero_pad ? "null" : "NaN").to_slice
+          emit((zero_pad ? "null" : "NaN").to_slice, width, left_justify)
+          return true
         elsif decoded.special == 1
           if zero_pad
             # C writes infinity zero-padded as 9 followed by 999 zeros.
             digits = "9".to_slice
             decimal_point = 1000_i64
           else
-            return "-Inf".to_slice if decoded.sign == '-'
-            return Bytes[sign_flag, 'I'.ord, 'n'.ord, 'f'.ord] if sign_flag != 0
-            return "Inf".to_slice
+            special = if decoded.sign == '-'
+                        "-Inf".to_slice
+                      elsif sign_flag != 0
+                        Bytes[sign_flag, 'I'.ord, 'n'.ord, 'f'.ord]
+                      else
+                        "Inf".to_slice
+                      end
+            emit(special, width, left_justify)
+            return true
           end
         end
         if decoded.sign == '-'
@@ -589,14 +639,10 @@ module Grant::SQLiteEngine::Query
           trim_zeros = false
         end
         e2 = kind.exponential? ? 0_i64 : decimal_point - 1
-        needed = Math.max(e2, 0_i64) + precision + width + 15
+        needed = Math.max(e2, 0_i64) + precision + width + 10
         needed += (e2 + 2) // 3 if directive.thousands? && e2 > 0
-        if needed > BUFFER_SIZE
-          return unless @output.scratch_allowed?(needed.to_u64)
-        else
-          needed = BUFFER_SIZE
-        end
-        buffer = Bytes.new(needed)
+        buffer = @output.reserve_writable(needed.to_u64)
+        return false unless buffer
         cursor = 0_i64
         with_point = precision > 0 || alternate_form
         if prefix != 0
@@ -636,9 +682,11 @@ module Grant::SQLiteEngine::Query
             buffer[cursor, remaining].copy_from(digits[index, remaining])
             cursor += remaining
           end
-          zeros = precision - Math.max(remaining, 0_i64)
-          buffer[cursor, zeros].fill('0'.ord.to_u8)
-          cursor += zeros
+          unless trim_zeros
+            zeros = precision - Math.max(remaining, 0_i64)
+            buffer[cursor, zeros].fill('0'.ord.to_u8)
+            cursor += zeros
+          end
         end
         if trim_zeros && with_point
           while buffer[cursor - 1] == '0'.ord
@@ -662,14 +710,68 @@ module Grant::SQLiteEngine::Query
           cursor += 2
         end
         length = cursor
-        if zero_pad && !left_justify && length < width
+        if length < width
           padding = width - length
-          buffer[0, length].move_to(buffer[padding, length])
-          start = prefix != 0 ? 1_i64 : 0_i64
-          buffer[start, padding].fill('0'.ord.to_u8)
+          if left_justify
+            buffer[length, padding].fill(' '.ord.to_u8)
+          elsif !zero_pad
+            buffer[0, length].move_to(buffer[padding, length])
+            buffer[0, padding].fill(' '.ord.to_u8)
+          else
+            adjust = prefix != 0 ? 1_i64 : 0_i64
+            buffer[adjust, length - adjust].move_to(buffer[padding + adjust, length - adjust])
+            buffer[adjust, padding].fill('0'.ord.to_u8)
+          end
           length = width
         end
-        buffer[0, length]
+        @output.advance(length.to_u64)
+        true
+      end
+
+      # etESCAPE_j (%j: JSON string without quotes; NULL -> empty) and
+      # etESCAPE_J (%J: JSON string with quotes; NULL -> null).
+      private def json_escaped(directive : Directive, width : Int64, precision : Int64, left_justify : Bool) : Nil
+        quoted = directive.conversion == 'J'.ord
+        text = text_argument
+        start = @output.size
+        if text.nil?
+          @output.append("null".to_slice) if quoted
+        else
+          @output.append_byte('"'.ord.to_u8) if quoted
+          limit = 0 <= precision < text.size ? precision.to_u32 : text.size.to_u32
+          copied = 0_u32
+          index = 0_u32
+          while index < limit
+            byte = text.unsafe_fetch(index)
+            if byte <= 0x1f_u8 || byte == '"'.ord || byte == '\\'.ord
+              @output.append(text[copied, index - copied]) if copied < index
+              copied = index + 1
+              @output.append_byte('\\'.ord.to_u8)
+              if byte > 0x1f_u8
+                @output.append_byte(byte)
+              elsif ((1_u32 << byte) & 0x3700_u32) != 0
+                @output.append_byte(JSON_CONTROL_ESCAPES.unsafe_fetch(byte - 8))
+              else
+                @output.append("u00".to_slice)
+                @output.append_byte(LOWER_DIGITS.unsafe_fetch(byte >> 4))
+                @output.append_byte(LOWER_DIGITS.unsafe_fetch(byte & 0x0f_u8))
+              end
+            end
+            index += 1
+          end
+          @output.append(text[copied, index - copied]) if copied < index
+          @output.append_byte('"'.ord.to_u8) if quoted
+        end
+        if width > 0 && !@output.failed?
+          written = @output.size - start
+          if width > written
+            spaces = width.to_u64 - written
+            @output.append_repeated(' '.ord.to_u8, spaces)
+            if !left_justify && written > 0 && !@output.failed?
+              @output.shift_right(start, written, spaces.to_u32)
+            end
+          end
+        end
       end
 
       # etCHARX: the first character of the argument's text, *precision*

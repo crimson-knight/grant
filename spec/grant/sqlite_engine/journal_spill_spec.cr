@@ -57,7 +57,7 @@ module JournalSpill
     path
   end
 
-  # True when the linked C library is SQLite 3.51.0 with upstream's page
+  # True when the linked C library is SQLite 3.55.0 with upstream's page
   # cache sizing (cache_size -2000 by default): the build whose spill
   # points the engine follows page for page. The build macOS ships sizes
   # its cache otherwise.
@@ -280,7 +280,7 @@ describe "Grant::SQLiteEngine rollback journal with cache spills" do
 
   {10, 37, 100}.each do |cache_size|
     it "spills at C's cache limit, giving C's journal segments (cache_size=#{cache_size}, updates by rowid)" do
-      pending!("needs C SQLite 3.51.0 with upstream's page cache") unless JournalSpill.upstream_page_cache?
+      pending!("needs C SQLite 3.55.0 with upstream's page cache") unless JournalSpill.upstream_page_cache?
       setup = JournalSpill::PAGE_ROWS % 1200
       statements = JournalSpill.page_statements(1200)[0, 1200]
       engine = JournalSpill.segment_layout(:grant, setup, statements, cache_size)
@@ -290,7 +290,7 @@ describe "Grant::SQLiteEngine rollback journal with cache spills" do
     end
 
     it "spills at C's cache limit, giving C's journal segments, with appends and deletes (cache_size=#{cache_size})" do
-      pending!("needs C SQLite 3.51.0 with upstream's page cache") unless JournalSpill.upstream_page_cache?
+      pending!("needs C SQLite 3.55.0 with upstream's page cache") unless JournalSpill.upstream_page_cache?
       setup = JournalSpill::PAGE_ROWS % 1200
       statements = JournalSpill.page_statements(1200)
       engine = JournalSpill.segment_layout(:grant, setup, statements, cache_size)
@@ -304,7 +304,7 @@ describe "Grant::SQLiteEngine rollback journal with cache spills" do
   # kept them all would leave the next transaction few fetches and fewer
   # spills than C's.
   it "spills where C does in a transaction after one that spilled (cache_size=10)" do
-    pending!("needs C SQLite 3.51.0 with upstream's page cache") unless JournalSpill.upstream_page_cache?
+    pending!("needs C SQLite 3.55.0 with upstream's page cache") unless JournalSpill.upstream_page_cache?
     setup = JournalSpill::PAGE_ROWS % 1200
     statements = JournalSpill.page_statements(1200)
     list_of_earlier_statements = statements[0, 600]
@@ -314,11 +314,11 @@ describe "Grant::SQLiteEngine rollback journal with cache spills" do
     JournalSpill.first_difference(engine, c_layout).should be_nil
   end
 
-  it "spills where C 3.51.0 does with a new connection's page cache defaults" do
+  it "spills where C 3.55.0 does with a new connection's page cache defaults" do
     setup = JournalSpill::PAGE_ROWS % 2600
     statements = JournalSpill.page_statements(2600)[0, 2600]
     engine = JournalSpill.segment_layout(:grant, setup, statements, 0, pragmas: "")
-    # C 3.51.0 spills past 483 pages; Apple's build would hold 20,000.
+    # C 3.55.0 spills past 483 pages; Apple's build would hold 20,000.
     engine.size.should be > 3
     if SQLiteEngineReferenceLibrary.linked?
       c_layout = JournalSpill.segment_layout(:libsqlite3, setup, statements, 0, pragmas: "")
@@ -327,7 +327,7 @@ describe "Grant::SQLiteEngine rollback journal with cache spills" do
   end
 
   it "spills where C does when cache_spill lies past the cache size (cache_size=2000, cache_spill=2500)" do
-    pending!("needs C SQLite 3.51.0") unless SQLiteEngineReferenceLibrary.linked?
+    pending!("needs C SQLite 3.55.0") unless SQLiteEngineReferenceLibrary.linked?
     setup = JournalSpill::PAGE_ROWS % 3500
     statements = JournalSpill.page_statements(3500)[0, 3500]
     pragmas = "PRAGMA cache_size=2000; PRAGMA cache_spill=2500;"
@@ -431,7 +431,7 @@ describe "Grant::SQLiteEngine rollback journal with cache spills" do
   # #160: the index entry goes in before its row, a freelist leaf is taken
   # where C takes it and keeps the bytes C keeps, and a page freed outside
   # any savepoint or statement journal is left unwritten, as C leaves it.
-  it "leaves C's bytes on every page after the savepoint script without spills" do
+  it_with_the_reference_library "leaves C's bytes on every page after the savepoint script without spills" do
     script = JournalSpill.savepoint_script([] of String)
     bytes = JournalSpill.read(JournalSpill.file_after(:grant, "pages_grant.db", script))
     c_bytes = JournalSpill.read(JournalSpill.file_after(:libsqlite3, "pages_c.db", script))
@@ -441,7 +441,7 @@ describe "Grant::SQLiteEngine rollback journal with cache spills" do
 
   # With spills, every page but the freelist's leaves (none of which
   # dbstat lists) holds C's bytes.
-  it "leaves C's page and freelist counts and C's bytes on every b-tree page after the savepoint script with spills" do
+  it_with_the_reference_library "leaves C's page and freelist counts and C's bytes on every b-tree page after the savepoint script with spills" do
     script = JournalSpill.savepoint_script(["PRAGMA cache_size=10", "PRAGMA cache_spill=1"])
     bytes = JournalSpill.read(JournalSpill.file_after(:grant, "spilled_pages_grant.db", script))
     c_bytes = JournalSpill.read(JournalSpill.file_after(:libsqlite3, "spilled_pages_c.db", script))

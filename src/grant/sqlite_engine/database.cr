@@ -306,6 +306,7 @@ module Grant::SQLiteEngine
         @real_columns = (0...@column_count).select { |index| definition.list_of_columns[index].affinity.real? }
       end
 
+      # collar: none, #rows, #each_row and #find_row reach it; default_constant_spec.cr reads older rows through it
       def map(rowid : Int64?, record : Array(Value)) : Array(Value)
         return map_in_place(rowid, record) if @in_place && record.size == @column_count
         values = Array(Value).new(@column_count, nil)
@@ -315,7 +316,7 @@ module Grant::SQLiteEngine
           values[column_index] = if position < record.size
                                    realify(column, record.unsafe_fetch(position))
                                  else
-                                   default_for(column)
+                                   column.default_value
                                  end
         end
         alias_index = @definition.rowid_alias_index
@@ -340,15 +341,6 @@ module Grant::SQLiteEngine
       private def realify(column : ColumnDefinition, value : Value) : Value
         return value.to_f64 if value.is_a?(Int64) && column.affinity.real?
         value
-      end
-
-      private def default_for(column : ColumnDefinition) : Value
-        if expression = column.default_expression
-          raise UnsupportedSQL.new("DEFAULT #{expression} of #{@table_name}.#{column.column_name} for a row written before the column was added")
-        end
-        literal = column.default_real_literal
-        return literal if literal && column.affinity.text?
-        column.affinity.apply(column.default_value)
       end
     end
   end

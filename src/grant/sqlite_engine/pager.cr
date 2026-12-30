@@ -58,7 +58,7 @@ module Grant::SQLiteEngine
 
     # The SQLite release whose file format the writer follows; written at
     # header offset 96 on every commit (fileformat2.html §1.3.16).
-    WRITER_VERSION_NUMBER = 3_051_000_u32
+    WRITER_VERSION_NUMBER = 3_055_000_u32
 
     # Header offsets (fileformat2.html §1.3).
     CHANGE_COUNTER_OFFSET    = 24
@@ -92,7 +92,7 @@ module Grant::SQLiteEngine
     # many frames in the WAL runs a passive checkpoint.
     DEFAULT_WAL_AUTOCHECKPOINT = 1_000
 
-    # Every default follows upstream C SQLite 3.51.0 on every platform,
+    # Every default follows upstream C SQLite 3.55.0 on every platform,
     # macOS included; Apple's libsqlite3 build options are not the reference (#270).
     # SQLITE_DEFAULT_CACHE_SIZE in upstream sqliteLimit.h: 2,000 KiB of pages.
     DEFAULT_CACHE_SIZE = -2_000_i64
@@ -332,7 +332,7 @@ module Grant::SQLiteEngine
       Math.max(cache_page_limit, @cache_spill_pages)
     end
 
-    # ROUND8(sizeof(MemPage)) of a 64-bit C SQLite 3.51.0: the bytes C adds
+    # ROUND8(sizeof(MemPage)) of a 64-bit C SQLite 3.55.0: the bytes C adds
     # to each cached page when it turns a cache_size in KiB into pages
     # (numberOfCachePages).
     C_PAGE_EXTRA = 136
@@ -1633,8 +1633,12 @@ module Grant::SQLiteEngine
 
     # Puts *page_number* on the freelist: as a leaf of the first trunk when
     # it has room (SQLite leaves 8 slots unused for old readers), otherwise
-    # as a new first trunk.
+    # as a new first trunk. Raises for page 1 and for a page past the end
+    # of the file (freePage2): neither is ever free.
     def free_page(page_number : UInt32) : Nil
+      if page_number < 2 || page_number > @page_count
+        raise CorruptDatabase.new("page #{page_number} cannot be freed", page_number)
+      end
       page_one = page_for_write(1_u32)
       put_u32(page_one, FREELIST_COUNT_OFFSET, get_u32(page_one, FREELIST_COUNT_OFFSET) + 1)
       # freePage2 with BTS_SECURE_DELETE: the whole page is zeroed, and

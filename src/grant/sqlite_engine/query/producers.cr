@@ -12,37 +12,10 @@ module Grant::SQLiteEngine::Query
     def lend_rows : Nil
     end
 
-    # Asks for `subtype` before the producer opens.
-    def keep_subtype : Nil
-    end
-
-    # The subtype of the first column of the row last returned, for a scalar
-    # subquery. It is 0 unless `keep_subtype` was called and C is certain to
-    # keep the mark (json_mark.cr).
-    def subtype : UInt8
-      0_u8
-    end
-
     # For the top-level ORDER BY: whether the row last returned sorted equal
     # to the one before it (nil when the output has no defined order).
     def tied_with_previous? : Bool?
       nil
-    end
-  end
-
-  # The rows a producer holds whose first value has a subtype, by identity.
-  class SubtypedRows
-    @subtype_of_row = ({} of Array(Value) => UInt8).compare_by_identity
-    delegate clear, to: @subtype_of_row
-
-    # Remembers *row*'s subtype; a row without one takes no room.
-    def add(row : Array(Value), subtype : UInt8) : Nil
-      @subtype_of_row[row] = subtype unless subtype == 0
-    end
-
-    # The subtype *row* was added with, 0 for none.
-    def subtype_of(row : Array(Value)) : UInt8
-      @subtype_of_row[row]? || 0_u8
     end
   end
 
@@ -219,21 +192,8 @@ module Grant::SQLiteEngine::Query
       @lending = true
     end
 
-    @keeps_subtype = false
-    getter subtype = 0_u8
-    # Whether C is certain to keep the mark of the one column
-    # (`Compiler#core_keeps_mark?`).
-    property? carries_mark = false
-
-    # collar: none, json_subtype_differential_spec.cr covers it against C
-    def keep_subtype : Nil
-      return unless carries_mark?
-      @keeps_subtype = true
-      SubtypeReader.prepare(@list_of_columns[0])
-    end
-
     # The result row, or nil when DISTINCT has seen it.
-    # collar: none, json_subtype_differential_spec.cr covers it against C
+    # collar: none, only next_row calls it; exists_result_differential_spec.cr covers it against C
     private def project(frame : Frame) : Array(Value)?
       column_count = @list_of_columns.size
       width = column_count + @list_of_extras.size
@@ -254,13 +214,7 @@ module Grant::SQLiteEngine::Query
       else
         row = Array(Value).new(width)
       end
-      if @keeps_subtype
-        # A scalar subquery's one column.
-        value, @subtype = @list_of_columns[0].value_with_subtype(frame)
-        row << value
-      else
-        @list_of_columns.each { |column| row << Expr.value_of(column, frame) }
-      end
+      @list_of_columns.each { |column| row << Expr.value_of(column, frame) }
       if seen = @seen
         return unless seen.add?(distinct_key(row))
       end
@@ -621,10 +575,6 @@ module Grant::SQLiteEngine::Query
     def initialize(@input : Producer, @list_of_keys : Array(SortKey), @width : Int32, @presorted : Bool = false)
     end
 
-    # A core under an ORDER BY keeps a mark only when it gives one row, so the
-    # row last read is the row returned.
-    delegate keep_subtype, subtype, to: @input
-
     def open(frame : Frame) : Nil
       @input.open(frame)
       @has_previous = false
@@ -690,29 +640,23 @@ module Grant::SQLiteEngine::Query
     end
   end
 
-  # LIMIT and OFFSET (OP_MustBeInt: each must be an integer after NUMERIC
-  # affinity, or the statement fails with "datatype mismatch"; a negative
-  # LIMIT means no limit and a negative OFFSET none).
+  # LIMIT and OFFSET (OP_MustBeInt: each must be a value that could be
+  # written as a rowid, or the statement fails with "datatype mismatch"; a
+  # negative LIMIT means no limit and a negative OFFSET none).
   class LimitProducer < Producer
     @remaining = -1_i64
 
     def initialize(@input : Producer, @limit : Expr, @offset : Expr?)
     end
 
-    def self.integer_or_mismatch(value : Value) : Int64
-      converted = ValueSemantics.apply_affinity(value, ExpressionAffinity::Numeric)
-      return converted if converted.is_a?(Int64)
-      raise SQLError.new("datatype mismatch", SQLError::MISMATCH)
-    end
-
     def open(frame : Frame) : Nil
-      @remaining = LimitProducer.integer_or_mismatch(@limit.evaluate(frame))
+      @remaining = RowidValue.written!(@limit.evaluate(frame))
       # computeLimitRegisters: LIMIT 0 jumps past the whole query before
       # the OFFSET is read or a row is computed.
       return if @remaining == 0
       skip = 0_i64
       if offset = @offset
-        skip = Math.max(LimitProducer.integer_or_mismatch(offset.evaluate(frame)), 0_i64)
+        skip = Math.max(RowidValue.written!(offset.evaluate(frame)), 0_i64)
       end
       @input.open(frame)
       while skip > 0
@@ -724,8 +668,6 @@ module Grant::SQLiteEngine::Query
     def lend_rows : Nil
       @input.lend_rows
     end
-
-    delegate keep_subtype, subtype, to: @input
 
     def next_row(frame : Frame) : Array(Value)?
       return if @remaining == 0
@@ -745,9 +687,6 @@ module Grant::SQLiteEngine::Query
     # The one array every row is evaluated into once `lend_rows` is called.
     @lent_row : Array(Value)? = nil
 
-    # Whether C is certain to keep the mark of the one column.
-    property? carries_mark = false
-
     def initialize(@list_of_rows : Array(Array(Expr)))
     end
 
@@ -759,17 +698,6 @@ module Grant::SQLiteEngine::Query
       @lent_row ||= [] of Value
     end
 
-    @keeps_subtype = false
-    getter subtype = 0_u8
-
-    # collar: none, json_subtype_differential_spec.cr covers it against C
-    def keep_subtype : Nil
-      return unless carries_mark?
-      @keeps_subtype = true
-      @list_of_rows.each { |expressions| SubtypeReader.prepare(expressions[0]) }
-    end
-
-    # collar: none, json_subtype_differential_spec.cr covers it against C
     def next_row(frame : Frame) : Array(Value)?
       return if @position >= @list_of_rows.size
       expressions = @list_of_rows[@position]
@@ -778,11 +706,6 @@ module Grant::SQLiteEngine::Query
         lent_row.clear
         expressions.each { |expression| lent_row << expression.evaluate(frame) }
         return lent_row
-      end
-      if @keeps_subtype
-        # A scalar subquery's one column.
-        value, @subtype = expressions[0].value_with_subtype(frame)
-        return [value]
       end
       expressions.map(&.evaluate(frame))
     end
@@ -825,37 +748,35 @@ module Grant::SQLiteEngine::Query
   # With an ORDER BY (*ordered*), SQLite merges the sorted operands and keeps
   # the first of equal rows (multiSelectOrderBy), ordered by the ORDER BY
   # terms and then the remaining columns (*list_of_merge_keys*); the sort
-  # that follows puts the rows in order.
+  # that follows puts the rows in order. UNION ALL alone without an ORDER BY
+  # holds no rows: each SELECT opens when its first row is asked for.
   class CompoundProducer < Producer
     @rows = [] of Array(Value)
     @position = 0
-    @subtyped_rows : SubtypedRows? = nil
-    getter subtype = 0_u8
-
-    # Whether C is certain to keep the marks its SELECTs keep.
-    property? carries_mark = false
-
-    # collar: none, json_subtype_differential_spec.cr covers it against C
-    def keep_subtype : Nil
-      return unless carries_mark?
-      @list_of_inputs.each(&.keep_subtype)
-      @subtyped_rows = SubtypedRows.new
-    end
+    @streaming : Bool
+    # The SELECT whose rows are being given, and whether it is open.
+    @stream_index = 0_u32
+    @stream_opened = false
 
     def initialize(@list_of_inputs : Array(Producer), @list_of_operators : Array(SQL::CompoundOperator),
                    @list_of_collations : Array(Collation), @ordered : Bool = false,
                    @list_of_merge_keys : Array(SortKey) = [] of SortKey)
+      @streaming = !@ordered && @list_of_operators.all?(&.union_all?)
     end
 
     def open(frame : Frame) : Nil
-      @subtyped_rows.try &.clear
+      if @streaming
+        @stream_index = 0_u32
+        @stream_opened = false
+        return
+      end
       result = read_all(@list_of_inputs[0], frame)
-      indexed = false
+      any_set_op = false
       @list_of_operators.each_with_index do |operator, index|
         # OP_IfEmpty: an INTERSECT or EXCEPT whose left side is empty never
         # runs its right side.
         if result.empty? && (operator.intersect? || operator.except?)
-          indexed = true
+          any_set_op = true
           next
         end
         right = read_all(@list_of_inputs[index + 1], frame)
@@ -870,13 +791,20 @@ module Grant::SQLiteEngine::Query
                    distinct(result).reject { |row| keys.includes?(key(row)) }
                  end
         indexed = !operator.union_all?
-        # multiSelectOrderBy: a merge for an operator other than UNION ALL
-        # orders by the ORDER BY terms and then every other column.
+        any_set_op ||= indexed
+        # multiSelectByMerge: a merge for an operator other than UNION ALL
+        # orders by the ORDER BY terms and then every other column; without
+        # an explicit ORDER BY, C 3.55.0 invents ORDER BY 1 for any compound
+        # that mixes UNION/EXCEPT/INTERSECT with UNION ALL.
         if @ordered && indexed && !@list_of_merge_keys.empty?
           result = Sorting.stable_sort(result) { |first, second| SortProducer.compare(@list_of_merge_keys, first, second) }
+        elsif !@ordered && indexed
+          result = Sorting.stable_sort(result) { |left, right| compare_rows(left, right) }
+        elsif !@ordered && any_set_op
+          first_collation = @list_of_collations[0]? || Collation::Binary
+          result = Sorting.stable_sort(result) { |left, right| ValueSemantics.compare(left[0], right[0], first_collation) }
         end
       end
-      result = Sorting.stable_sort(result) { |left, right| compare_rows(left, right) } if indexed && !@ordered
       @rows = result
       @position = 0
     end
@@ -891,11 +819,9 @@ module Grant::SQLiteEngine::Query
 
     private def read_all(input : Producer, frame : Frame) : Array(Array(Value))
       rows = [] of Array(Value)
-      subtyped_rows = @subtyped_rows
       input.open(frame)
       while row = input.next_row(frame)
         rows << row
-        subtyped_rows.add(row, input.subtype) if subtyped_rows
       end
       rows
     end
@@ -914,14 +840,26 @@ module Grant::SQLiteEngine::Query
       kept.values
     end
 
-    # collar: none, json_subtype_differential_spec.cr covers it against C
+    # collar: none, select_spec.cr and compound_stream_spec.cr cover it against C
     def next_row(frame : Frame) : Array(Value)?
+      if @streaming
+        while @stream_index < @list_of_inputs.size
+          input = @list_of_inputs[@stream_index]
+          unless @stream_opened
+            input.open(frame)
+            @stream_opened = true
+          end
+          if row = input.next_row(frame)
+            return row
+          end
+          @stream_index += 1
+          @stream_opened = false
+        end
+        return
+      end
       return if @position >= @rows.size
       row = @rows[@position]
       @position += 1
-      if subtyped_rows = @subtyped_rows
-        @subtype = subtyped_rows.subtype_of(row)
-      end
       row
     end
   end
@@ -948,10 +886,10 @@ module Grant::SQLiteEngine::Query
       limit = -1_i64
       skip = 0_i64
       if limit_expression = @limit
-        limit = LimitProducer.integer_or_mismatch(limit_expression.evaluate(frame))
+        limit = RowidValue.written!(limit_expression.evaluate(frame))
       end
       if offset_expression = @offset
-        skip = Math.max(LimitProducer.integer_or_mismatch(offset_expression.evaluate(frame)), 0_i64)
+        skip = Math.max(RowidValue.written!(offset_expression.evaluate(frame)), 0_i64)
       end
       @seen = @union_all ? nil : Set(Array(EqualityKey)).new
       @queue = Deque(Array(Value)).new

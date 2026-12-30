@@ -8,7 +8,7 @@ private def assert_same(list_of_statements : Array(String), list_of_queries : Ar
   pending_without_reference_shell
 end
 
-# The engines agreed; the check of Grant's file by the pinned 3.51.0 shell
+# The engines agreed; the check of Grant's file by the pinned 3.55.0 shell
 # is still to come when that shell is not built (#280).
 private def pending_without_reference_shell : Nil
   return if SQLiteEngineReferenceLibrary.shell

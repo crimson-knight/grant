@@ -3,7 +3,7 @@ require "../../support/sqlite_engine/reference_library"
 require "../../support/sqlite_engine/migration_differential"
 
 # What common migrations (Amber V2's generators, Grant's migrator, Rails,
-# Django, Laravel, Prisma, Ecto) see on Grant's engine, as C SQLite 3.51.0
+# Django, Laravel, Prisma, Ecto) see on Grant's engine, as C SQLite 3.55.0
 # answers. Each example pins one difference the migration differential
 # found and the engine now matches; the corpus example replays every
 # migration of spec/grant/sqlite_engine/migrations against the linked C
@@ -94,7 +94,7 @@ describe "Grant::SQLiteEngine common migrations" do
   end
 
   it "calls a function written name(*) with no arguments, as Rails' SELECT sqlite_version(*) does" do
-    MigrationParitySpec.rows(["SELECT sqlite_version(*)"]).should eq([["3.51.0"] of EngineValue])
+    MigrationParitySpec.rows(["SELECT sqlite_version(*)"]).should eq([["3.55.0"] of EngineValue])
     MigrationParitySpec.error(["SELECT upper(*)"]).should eq("wrong number of arguments to function upper()")
     MigrationParitySpec.error(["SELECT nosuch(*)"]).should eq("no such function: nosuch")
   end
@@ -239,16 +239,16 @@ describe "Grant::SQLiteEngine common migrations" do
     end
   end
 
-  # The corpus compared with C: SQLite 3.51.0 only, since error messages
+  # The corpus compared with C: SQLite 3.55.0 only, since error messages
   # and PRAGMA answers differ between releases.
   if SQLiteEngineReferenceLibrary.linked?
-    it "matches C SQLite 3.51.0 on the migration corpus, apart from the listed remaining differences" do
+    it "matches C SQLite 3.55.0 on the migration corpus, apart from the listed remaining differences" do
       report = MigrationDifferential.run(MigrationDifferential::CORPUS, File.join(Dir.tempdir, "grant-migration-corpus-#{Process.pid}"))
       report.counts["migrations"].should be > 20
       report.list_of_unexplained.should eq([] of String)
       report.list_of_unused_rules.map(&.needle).should eq([] of String)
     end
   else
-    pending SQLiteEngineReferenceLibrary.pending_reason("matching C SQLite 3.51.0 on the migration corpus")
+    pending SQLiteEngineReferenceLibrary.pending_reason("matching C SQLite 3.55.0 on the migration corpus")
   end
 end

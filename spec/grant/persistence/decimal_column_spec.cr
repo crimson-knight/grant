@@ -255,13 +255,25 @@ describe Grant::Counters::DecimalColumn do
       end
     end
 
-    it "leaves results outside signed 64 bits to SQLite REAL storage" do
-      {Int64::MIN => -1, Int64::MAX => 1}.each do |endpoint, step|
+    it "applies SQLite numeric affinity after a whole sum overflows Int64" do
+      # MIN - 1 rounds to MIN as a Float64. SQLite before 3.55.0 keeps it
+      # real, and 3.55.0 stores it as an integer. The next lower Float64 and
+      # MAX + 1 stay real on both.
+      minimum_type = "CASE WHEN sqlite_version() < '3.55' THEN 'real' ELSE 'integer' END"
+      [
+        {Int64::MIN, -1_i16, minimum_type, "-9223372036854775808"},
+        {Int64::MIN, -2048_i16, "'real'", "-9223372036854777856.0"},
+        {Int64::MAX, 1_i16, "'real'", "9223372036854775808.0"},
+      ].each do |endpoint, step, storage, value|
         row = DecimalWalkRow.create!(price: BigDecimal.new(0))
         DecimalWalkRow.update_counters(row.id!, {:price => endpoint})
         DecimalWalkRow.find!(row.id!).price.should eq(BigDecimal.new(endpoint))
         DecimalWalkRow.update_counters(row.id!, {:price => step})
-        DecimalWalkRow.where(id: row.id!).where("TYPEOF(price) = 'real'").count.should eq(1)
+        # In a combined WHERE, SQLite can substitute the comparison literal
+        # for the column inside TYPEOF and hide the actual storage class.
+        stored = DecimalWalkRow.where(id: row.id!)
+        stored.where("TYPEOF(price) = #{storage}").count.should eq(1), storage
+        stored.where("price = #{value}").count.should eq(1), value
       end
     end
 

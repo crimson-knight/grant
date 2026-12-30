@@ -187,13 +187,21 @@ module Grant::SQLiteEngine::Query
       false
     end
 
+    # codeRowTrigger counts unfinished programs. A reference back to a
+    # program already linked by program_for does not start another one.
+    @compiling_depth = 0_u16
+
     private def compile(session : Session, trigger : TriggerDefinition, target : TriggerTarget, override : ConflictAction) : TriggerProgram
+      if @compiling_depth >= WriteRun::MAX_TRIGGER_DEPTH
+        raise SQLError.new("triggers nested too deep")
+      end
       program = TriggerProgram.new(trigger, target)
       # In the list before its body compiles: a body that fires its own
       # trigger finds it there (codeRowTrigger links it first).
       @programs[{trigger, override}] = program
       saved = session.trigger_compilation
       session.trigger_compilation = self
+      @compiling_depth += 1
       begin
         program.compile(session, override)
       rescue error
@@ -202,6 +210,7 @@ module Grant::SQLiteEngine::Query
         @failures[{trigger, override}] = error if @remembers_failures
         raise error
       ensure
+        @compiling_depth -= 1
         session.trigger_compilation = saved
       end
       program
@@ -417,7 +426,7 @@ module Grant::SQLiteEngine::Query
     # and last_insert_rowid() and changes() come back when it ends.
     def enter_trigger(trigger : TriggerDefinition) : TriggerFrameState
       if @trigger_depth >= MAX_TRIGGER_DEPTH
-        raise SQLError.new("too many levels of trigger recursion")
+        raise SQLError.new("triggers nested too deep")
       end
       state = TriggerFrameState.new(@nested, @step_changes, @session.last_insert_rowid, @session.changes)
       @nested = 0
@@ -446,13 +455,14 @@ module Grant::SQLiteEngine::Query
     # NEW of a BEFORE INSERT trigger: the row with its columns' affinity
     # (or STRICT check) and generated columns, and the rowid it will have
     # when one was given, else -1.
+    # collar: none, only INSERT calls it; rowid_value_differential_spec.cr and triggers_spec.cr cover it against C
     def new_row_before_insert(table : WriteTable, row : Array(Value), explicit_rowid : Value) : {Int64?, Array(Value)}
       copy = row.dup
       rowid = nil.as(Int64?)
       alias_index = table.rowid_alias
       unless table.without_rowid?
         candidate = alias_index ? row[alias_index] : explicit_rowid
-        rowid = candidate.nil? ? -1_i64 : WriteRun.must_be_int(candidate)
+        rowid = candidate.nil? ? -1_i64 : RowidValue.written!(candidate)
       end
       with_affinity(table, copy, rowid)
       {rowid, copy}

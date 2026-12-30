@@ -16,9 +16,7 @@ module Grant::SQLiteEngine::Query
     def initialize(@session : Session, @statement : SQL::Statement, @text : String)
       statement = @statement
       case statement
-      when SQL::CreateTable
-        check_schema_name(statement.schema)
-      when SQL::CreateIndex
+      when SQL::CreateTable, SQL::CreateIndex, SQL::CreateTrigger
         check_schema_name(statement.schema)
       when SQL::CreateView
         raise UnsupportedSQL.new("TEMP views (the temp schema)") if statement.temporary
@@ -36,11 +34,15 @@ module Grant::SQLiteEngine::Query
         if (schema = statement.schema) && !@session.schema?(schema.value)
           raise SQLError.new("no such table: #{schema.value}.#{statement.table.value}")
         end
-      when SQL::CreateTrigger
-        check_schema_name(statement.schema)
       when SQL::CreateVirtualTable
         raise UnsupportedSQL.new("virtual tables (CREATE VIRTUAL TABLE)")
       end
+    end
+
+    # sqlite3FinishTrigger checks the finished list before installing it.
+    private def check_step_count(statement : SQL::CreateTrigger) : Nil
+      return if statement.body.size <= SQL::Limits::MAX_TRIGGER_STEPS
+      raise SQLError.new(%(trigger #{SchemaAlteration.quoted(statement.name.value)} contains too many steps))
     end
 
     private def check_schema_name(schema : SQL::Name?) : Nil
@@ -100,15 +102,7 @@ module Grant::SQLiteEngine::Query
                codes_implicit_delete?(statement.name.value, statement.schema.try(&.value))
       prepare_foreign_keys(@session) if counts
       @session.run_write(list_of_parameters, counts_changes: counts) do |run|
-        choose_target(statement)
-        case statement
-        when SQL::CreateTable   then create_table(statement, run)
-        when SQL::CreateIndex   then create_index(statement, run)
-        when SQL::CreateView    then create_view(statement)
-        when SQL::CreateTrigger then create_trigger(statement)
-        when SQL::Drop          then statement.kind.trigger? ? drop_trigger(statement) : drop(statement, run)
-        when SQL::AlterTable    then SchemaAlteration.new(@session, run, statement, @text).perform
-        end
+        apply_change(statement, run)
       rescue error : SchemaError
         raise SQLError.new(error.message || "schema error")
       rescue error : ConstraintViolation
@@ -116,6 +110,20 @@ module Grant::SQLiteEngine::Query
       end
       @session.reset_schema
       [] of Array(Value)
+    end
+
+    private def apply_change(statement : SQL::Statement, run : WriteRun) : Nil
+      choose_target(statement)
+      case statement
+      when SQL::CreateTable then create_table(statement, run)
+      when SQL::CreateIndex then create_index(statement, run)
+      when SQL::CreateView  then create_view(statement)
+      when SQL::CreateTrigger
+        check_step_count(statement)
+        create_trigger(statement)
+      when SQL::Drop       then statement.kind.trigger? ? drop_trigger(statement) : drop(statement, run)
+      when SQL::AlterTable then SchemaAlteration.new(@session, run, statement, @text).perform
+      end
     end
 
     private def database : Database
@@ -135,50 +143,62 @@ module Grant::SQLiteEngine::Query
         return false unless statement.if_not_exists
         found_in?(creation_database(statement.schema, statement.temporary), statement.name.value) { |entry| entry.table? || entry.object_type == "view" }
       when SQL::CreateIndex
-        # sqlite3CreateIndex: the table first, then an index of that name
-        # in the table's database.
-        return false unless statement.if_not_exists
-        return false unless present?(statement.schema)
-        table = @session.table(statement.table.value, statement.schema.try(&.value))
-        return false unless table
-        # C refuses an index on a system table before it looks at the name.
-        return false if table.entry.object_name.downcase.starts_with?("sqlite_")
-        found_in?(table.database, statement.name.value, &.index?)
+        index_exists?(statement)
       when SQL::CreateTrigger
-        # sqlite3BeginTrigger: the table or view first, then a trigger of
-        # that name.
-        return false unless statement.if_not_exists
-        return false unless present?(statement.table_schema)
-        table_schema = statement.table_schema.try(&.value)
-        table = @session.table(statement.table.value, table_schema)
-        return false unless table || @session.view(statement.table.value)
-        database = creation_database(statement.schema, statement.temporary)
-        # An unqualified trigger on a temp table goes to temp, as C places
-        # it.
-        temp_database = @session.existing_database_named("temp")
-        database = temp_database if statement.schema.nil? && table && temp_database && table.database.same?(temp_database)
-        found_in?(database, statement.name.value) { |entry| entry.object_type == "trigger" }
+        trigger_exists?(statement)
       when SQL::Drop
-        return false unless statement.if_exists
-        name = statement.name.value
-        # The schema tables are always found, and refused on the write path.
-        return false if statement.kind.table? && Session.schema_table_name(name, statement.schema.try(&.value) || "main")
-        list_of_databases = if schema = statement.schema
-                              [@session.existing_database_named(schema.value)].compact
-                            else
-                              @session.list_of_databases
-                            end
-        list_of_databases.none? do |database|
-          found_in?(database, name) do |entry|
-            case statement.kind
-            when .index?   then entry.index?
-            when .trigger? then entry.object_type == "trigger"
-            else                entry.table? || entry.object_type == "view"
-            end
-          end
-        end
+        missing_object?(statement)
       else
         false
+      end
+    end
+
+    private def index_exists?(statement : SQL::CreateIndex) : Bool
+      # sqlite3CreateIndex: the table first, then an index of that name
+      # in the table's database.
+      return false unless statement.if_not_exists
+      return false unless present?(statement.schema)
+      table = @session.table(statement.table.value, statement.schema.try(&.value))
+      return false unless table
+      # C refuses an index on a system table before it looks at the name.
+      return false if table.entry.object_name.downcase.starts_with?("sqlite_")
+      found_in?(table.database, statement.name.value, &.index?)
+    end
+
+    private def trigger_exists?(statement : SQL::CreateTrigger) : Bool
+      # sqlite3BeginTrigger: the table or view first, then a trigger of
+      # that name.
+      return false unless statement.if_not_exists
+      return false unless present?(statement.table_schema)
+      table_schema = statement.table_schema.try(&.value)
+      table = @session.table(statement.table.value, table_schema)
+      return false unless table || @session.view(statement.table.value)
+      database = creation_database(statement.schema, statement.temporary)
+      # An unqualified trigger on a temp table goes to temp, as C places
+      # it.
+      temp_database = @session.existing_database_named("temp")
+      database = temp_database if statement.schema.nil? && table && temp_database && table.database.same?(temp_database)
+      found_in?(database, statement.name.value) { |entry| entry.object_type == "trigger" }
+    end
+
+    private def missing_object?(statement : SQL::Drop) : Bool
+      return false unless statement.if_exists
+      name = statement.name.value
+      # The schema tables are always found, and refused on the write path.
+      return false if statement.kind.table? && Session.schema_table_name(name, statement.schema.try(&.value) || "main")
+      list_of_databases = if schema = statement.schema
+                            [@session.existing_database_named(schema.value)].compact
+                          else
+                            @session.list_of_databases
+                          end
+      list_of_databases.none? do |database|
+        found_in?(database, name) do |entry|
+          case statement.kind
+          when .index?   then entry.index?
+          when .trigger? then entry.object_type == "trigger"
+          else                entry.table? || entry.object_type == "view"
+          end
+        end
       end
     end
 
@@ -323,6 +343,7 @@ module Grant::SQLiteEngine::Query
         end
       end
       return unless check_new_object(name, statement.name.text, statement.if_not_exists, "index")
+      @session.check_no_other_writer(info)
       database.create_index_from(@text, run)
     end
 
@@ -352,31 +373,7 @@ module Grant::SQLiteEngine::Query
       entry = entry_named(name)
       case statement.kind
       when .table?
-        if schema_table = Session.schema_table_name(name, schema_name)
-          raise SQLError.new("table #{schema_table} may not be dropped")
-        end
-        unless entry && entry.table?
-          if entry && entry.object_type == "view"
-            raise SQLError.new("use DROP VIEW to delete view #{name}")
-          end
-          return if statement.if_exists
-          raise SQLError.new("no such table: #{name}")
-        end
-        # sqlite3DropTable lets the sqlite_stat tables go (tableMayNotBeDropped).
-        if name.downcase.starts_with?("sqlite_") && !name.downcase.starts_with?("sqlite_stat")
-          raise SQLError.new("table #{entry.object_name} may not be dropped")
-        end
-        drop_table_rows(entry.object_name, run)
-        # C drops each trigger, which writes the cookie, before the b-trees.
-        has_a_trigger = database.schema.list_of_entries.any? do |other|
-          other.object_type == "trigger" && other.table_name.compare(entry.object_name, case_insensitive: true) == 0
-        end
-        @session.check_no_other_statement_reads(cookie_written_in: has_a_trigger ? database : nil)
-        database.drop(entry.object_name)
-        drop_temp_triggers_of(entry.object_name)
-        @session.lost_parents.drop_table(database, entry.object_name)
-        # The rows still remembered are judged by the schema without the table.
-        @session.reset_schema unless @session.lost_parents.empty?
+        drop_table(statement, run, name, entry)
       when .view?
         unless entry && entry.object_type == "view"
           if entry && entry.table?
@@ -392,9 +389,37 @@ module Grant::SQLiteEngine::Query
           return if statement.if_exists
           raise SQLError.new("no such index: #{name}")
         end
-        @session.check_no_other_statement_reads(cookie_written_in: database)
+        @session.check_no_other_statement_reads(cookie_written_in: nil)
         database.drop(entry.object_name)
       end
+    end
+
+    private def drop_table(statement : SQL::Drop, run : WriteRun, name : String, entry : SchemaEntry?) : Nil
+      if schema_table = Session.schema_table_name(name, schema_name)
+        raise SQLError.new("table #{schema_table} may not be dropped")
+      end
+      unless entry && entry.table?
+        if entry && entry.object_type == "view"
+          raise SQLError.new("use DROP VIEW to delete view #{name}")
+        end
+        return if statement.if_exists
+        raise SQLError.new("no such table: #{name}")
+      end
+      # sqlite3DropTable lets the sqlite_stat tables go (tableMayNotBeDropped).
+      if name.downcase.starts_with?("sqlite_") && !name.downcase.starts_with?("sqlite_stat")
+        raise SQLError.new("table #{entry.object_name} may not be dropped")
+      end
+      drop_table_rows(entry.object_name, run)
+      # C drops each trigger, which writes the cookie, before the b-trees.
+      has_a_trigger = database.schema.list_of_entries.any? do |other|
+        other.object_type == "trigger" && other.table_name.compare(entry.object_name, case_insensitive: true) == 0
+      end
+      @session.check_no_other_statement_reads(cookie_written_in: has_a_trigger ? database : nil)
+      database.drop(entry.object_name)
+      drop_temp_triggers_of(entry.object_name)
+      @session.lost_parents.drop_table(database, entry.object_name)
+      # The rows still remembered are judged by the schema without the table.
+      @session.reset_schema unless @session.lost_parents.empty?
     end
 
     # sqlite3FkDropTable: with foreign keys on, DROP TABLE first runs a

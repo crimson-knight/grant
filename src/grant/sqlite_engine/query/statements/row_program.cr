@@ -59,9 +59,7 @@ module Grant::SQLiteEngine::Query
         @returning_slot = slot if @query_depth == 1 && table.same?(@returning_table)
         @excluded_slot = slot if pseudo.excluded_row?
         columns = (0...table.list_of_column_names.size).map do |index|
-          affinity = table.list_of_affinities[index]
-          affinity = ExpressionAffinity::Real if pseudo.excluded_row? && table.excluded_reads_as_real?(index)
-          SourceColumn.new(table.list_of_column_names[index], affinity, table.list_of_collations[index])
+          SourceColumn.new(table.list_of_column_names[index], table.list_of_affinities[index], table.list_of_collations[index])
         end
         match_name = pseudo.excluded_row? ? "excluded" : reference.alias_name.try(&.value) || pseudo.name
         entry = FromEntry.new(match_name, slot, columns, table)
@@ -70,6 +68,10 @@ module Grant::SQLiteEngine::Query
         return {entry, PseudoRowSource.new(slot, pseudo).as(RowSource)}
       end
       result = previous_def
+      if (slot = @returning_slot) && (table = result[0].table) && returning_table?(table)
+        context.correlated = true
+        context.add_outer_slot(slot)
+      end
       if (name = @capture_name) && @captured_slot.nil? && context.parent.nil? &&
          reference.name.value.compare(name, case_insensitive: true) == 0
         @captured_slot = result[0].slot
@@ -84,35 +86,17 @@ module Grant::SQLiteEngine::Query
       result
     end
 
-    # The table a RETURNING list belongs to, and the slot of its row: a
-    # subquery whose own FROM names that table is computed again for each
-    # row, as if it read the row (sqlite3ReturningSubqueryCorrelated);
-    # any other uncorrelated subquery once per run.
+    # The table a RETURNING list belongs to, and the slot of its row. A query
+    # that reads the table itself is computed again for each row, as if it
+    # referred to the row, and so is every query around it
+    # (sqlite3ReturningSubqueryCorrelated); any other uncorrelated subquery is
+    # computed once per run.
     property returning_table : TableInfo? = nil
     @returning_slot : Int32? = nil
 
-    # collar: none, only the compiler calls it; exists_result_differential_spec.cr covers it through RETURNING
-    private def compile_subquery(query : SQL::SelectStatement, context : QueryContext, use : QueryUse = QueryUse::Rows) : QueryPlan
-      plan = super
-      slot = @returning_slot
-      table = @returning_table
-      return plan unless slot && table && names_table_in_from?(query, table)
-      plan.copy_with(outer_slots: plan.outer_slots.dup.add(slot))
-    end
-
-    # Whether the FROM of *query*'s last SELECT (the top Select of a
-    # compound) names *table* itself.
-    private def names_table_in_from?(query : SQL::SelectStatement, table : TableInfo) : Bool
-      core = query.cores.last
-      return false unless core.is_a?(SQL::SelectClause)
-      from = core.from
-      return false unless from
-      from.items.any? do |item|
-        source = item.source
-        next false unless source.is_a?(SQL::TableReference)
-        found = @session.table(source.name.value, source.schema.try(&.value))
-        !found.nil? && found.name.compare(table.name, case_insensitive: true) == 0 && found.database.same?(table.database)
-      end
+    private def returning_table?(table : TableInfo) : Bool
+      written = @returning_table
+      !written.nil? && table.name.compare(written.name, case_insensitive: true) == 0 && table.database.same?(written.database)
     end
 
     # The root page of the index the captured table is read through (nil:

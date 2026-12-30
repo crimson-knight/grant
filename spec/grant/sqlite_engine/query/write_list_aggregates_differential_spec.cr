@@ -3,7 +3,7 @@ require "../../../support/sqlite_engine/reference_library"
 require "../../../support/sqlite_engine/trigger_differential"
 
 # An aggregate of a SET or RETURNING list belongs to a subquery there, as in C
-# SQLite 3.51.0, never to the write itself. Results, errors, change counters
+# SQLite 3.55.0, never to the write itself. Results, errors, change counters
 # and stored rows are compared. upsert_excluded_differential_spec.cr has the
 # upserts.
 private TABLES = [

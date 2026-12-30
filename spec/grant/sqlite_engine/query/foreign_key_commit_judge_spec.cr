@@ -4,7 +4,7 @@ require "../../../support/sqlite_engine/replace_differential"
 
 # What foreign keys make of rows without a parent that the statement or the
 # transaction did not cause, and of violations PRAGMA defer_foreign_keys put off
-# before it was turned off again. C SQLite 3.51.0 forgets those, and its COMMIT
+# before it was turned off again. C SQLite 3.55.0 forgets those, and its COMMIT
 # stores the orphans; the engine refuses them: a named difference (#382).
 private module CommitJudgeFixture
   alias Query = Grant::SQLiteEngine::Query

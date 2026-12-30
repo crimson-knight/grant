@@ -166,10 +166,10 @@ module Grant::SQLiteEngine::Query
         end
       when SQL::CaseExpression then compile_case(expression, context)
       when SQL::Cast
-        type_text = expression.type_name.try { |type_name| type_name_text(type_name) } || ""
+        type_text = expression.type_name.try(&.declared_type) || ""
         target = ValueSemantics::CastTarget.for_type(type_text)
         settle_mark(CastExpr.new(compile_expression(expression.operand, context), target,
-          ExpressionAffinity.from(Affinity.from_declared_type(type_text))), context)
+          ExpressionAffinity.from(Affinity.from_cast_type(type_text))), context)
       when SQL::Collate
         collated = compile_expression(expression.operand, context)
         raise SQLError.new("row value misused") if collated.is_a?(VectorExpr)
@@ -192,12 +192,6 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    private def type_name_text(type_name : SQL::TypeName) : String
-      words = type_name.words.map(&.value).join(' ')
-      return words if type_name.arguments.empty?
-      "#{words}(#{type_name.arguments.join(',')})"
-    end
-
     # ---------------------------------------------------------- literals
 
     private def compile_literal(literal : SQL::Literal, negative : Bool) : Expr
@@ -217,12 +211,15 @@ module Grant::SQLiteEngine::Query
 
     # An integer literal: decimal digits past the Int64 range read as a
     # REAL (codeInteger); hexadecimal is a 64-bit two's complement pattern.
+    # collar: none, only the compiler calls it; default_constant_differential_spec.cr covers every literal and sign against C
     def literal_integer(text : String, negative : Bool) : Value
       digits = text.includes?('_') ? text.delete('_') : text
       if digits.size > 2 && digits[0] == '0' && digits[1].in?('x', 'X')
         hex = digits[2..]
-        raise SQLError.new("hex literal too big: #{negative ? "-" : ""}#{text}") if hex.size > 16
-        value = hex.to_u64(16).to_i64!
+        value = hex.lstrip('0').rjust(1, '0').to_u64?(16).try(&.to_i64!)
+        if value.nil? || (negative && value == Int64::MIN)
+          raise SQLError.new("hex literal too big: #{negative ? "-" : ""}#{text}")
+        end
         return negative ? 0_i64 &- value : value
       end
       parse = NumericText.atoi64(negative ? "-#{digits}" : digits)
@@ -557,9 +554,9 @@ module Grant::SQLiteEngine::Query
     end
 
     private def compile_in_list(expression : SQL::InList, context : QueryContext) : Expr
-      # The parser replaces `x IN ()` with FALSE (`NOT IN ()` with TRUE) and
-      # drops x unresolved.
-      return TrueFalseExpr.new(expression.negated) if expression.values.empty?
+      # The parser replaces `x IN ()` with integer 0 (`NOT IN ()` with 1)
+      # and drops x unresolved.
+      return ConstantExpr.new(expression.negated ? 1_i64 : 0_i64) if expression.values.empty?
       # parse.y: `x IN ((SELECT ...))`, one list element that is a
       # subquery, is an IN-subquery like `x IN (SELECT ...)`.
       if expression.values.size == 1 && (subquery = expression.values[0]).is_a?(SQL::ScalarSubquery)
@@ -605,7 +602,10 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("sub-select returns #{width} columns - expected #{operands.size}")
       end
       affinities = operands.map_with_index do |left, index|
-        ValueSemantics.comparison_affinity(plan.list_of_affinities[index], left.affinity)
+        affinity = ValueSemantics.comparison_affinity(plan.list_of_affinities[index], left.affinity)
+        # sqlite3ExprInAffinity: use NUMERIC instead of REAL so large
+        # integers are not rounded to double before comparison.
+        affinity.real? ? ExpressionAffinity::Numeric : affinity
       end
       operands.each_with_index do |left, index|
         if left.explicit_collate?
@@ -617,48 +617,7 @@ module Grant::SQLiteEngine::Query
       collations = operands.map_with_index do |left, index|
         Query.binary_collation(left, plan.list_of_first_core_columns[index]?)
       end
-      descending = operands.size == 1 && descending_index_for_in?(query, plan, operands[0], context)
-      InSelectExpr.new(plan.producer, plan.outer_slots, operands, affinities, collations, negated,
-        nulls_from_first_entry_only: descending)
-    end
-
-    # sqlite3FindInIndex: `x IN (SELECT col FROM table)` (one table, no
-    # WHERE, DISTINCT, aggregate or LIMIT) reads an existing index on col
-    # when the comparison's affinity and collation allow, the newest such
-    # index first. Whether the set holds a NULL is then taken from the
-    # index's first entry (sqlite3SetHasNullFlag); on an index whose column
-    # is DESC that entry is the largest value, so a NULL counts only when
-    # every value is NULL. True when SQLite would read such an index.
-    private def descending_index_for_in?(query : SQL::SelectStatement, plan : QueryPlan, left : Expr,
-                                         context : QueryContext) : Bool
-      return false unless query.with_clause.nil? && query.cores.size == 1 && query.limit.nil? && plan.outer_slots.empty?
-      core = query.cores[0]
-      return false unless core.is_a?(SQL::SelectClause)
-      return false if core.distinct.distinct? || core.where || !core.group_by.empty? || core.having
-      return false if core.columns.any? { |column| !column.is_a?(SQL::ExpressionColumn) || contains_aggregate?(column.expression) }
-      from = core.from
-      return false unless from && from.items.size == 1
-      source = from.items[0].source
-      return false unless source.is_a?(SQL::TableReference)
-      return false if context.ctes.try(&.find(source.name.value))
-      table = @session.table(source.name.value)
-      return false unless table
-      column = plan.list_of_first_core_columns[0]?
-      return false unless column.is_a?(ColumnExpr)
-      position = column.column
-      return false if table.definition.list_of_columns[position]?.try(&.not_null?)
-      index_affinity = table.list_of_affinities[position]
-      comparison = ValueSemantics.comparison_affinity(left.affinity, index_affinity)
-      return false if comparison >= ExpressionAffinity::Numeric && !index_affinity.numeric?
-      required = Query.binary_collation(left, column)
-      table.list_of_indexes.reverse_each do |layout|
-        next if layout.needs_evaluation?
-        next unless layout.list_of_key_positions.first? == position
-        key = layout.comparator.list_of_key_columns.first?
-        next unless key && key.collation == required
-        return key.descending
-      end
-      false
+      InSelectExpr.new(plan.producer, plan.outer_slots, operands, affinities, collations, negated)
     end
 
     # Compiles a subquery inside an expression of *context*. Returns the
@@ -686,11 +645,7 @@ module Grant::SQLiteEngine::Query
       saved_aggregates = context.aggregates
       plan = compile_query(query, context, context.ctes, use)
       context.aggregates = saved_aggregates
-      plan.outer_slots.each do |slot|
-        next if context.owns_slot?(slot)
-        context.correlated = true
-        context.add_outer_slot(slot)
-      end
+      refer_to_outer_rows(plan, context)
       plan
     end
 

@@ -4,7 +4,7 @@ require "../../../../src/grant/sqlite_engine"
 # ParentLookup on Grant's engine alone: how it finds a foreign key's
 # parent key and parent rows, a WITHOUT ROWID table's PRIMARY KEY among
 # them (#253). without_rowid_foreign_key_differential_spec.cr compares the
-# same shapes with C SQLite 3.51.0.
+# same shapes with C SQLite 3.55.0.
 module ParentLookupFixture
   SCHEMA = [
     "CREATE TABLE t(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES t(id)) WITHOUT ROWID",

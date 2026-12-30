@@ -189,8 +189,12 @@ module Grant::SQLiteEngine::Query
     private def compile_single(statement : SQL::SelectStatement, core : SQL::SelectCore, parent : QueryContext?,
                                ctes : CteScope?, use : QueryUse, reader : QueryContext?) : QueryPlan
       exists = use.exists?
+      # Do not ignore DISTINCT on an EXISTS with an OFFSET: duplicates must
+      # be discarded before OFFSET is applied.
+      keep_distinct_for_offset = exists && core.is_a?(SQL::SelectClause) &&
+                                 core.distinct.distinct? && !statement.limit.try(&.offset).nil?
       context = QueryContext.new(parent, @slot_count, ctes, reader)
-      context.codes_result = !exists
+      context.codes_result = !exists || keep_distinct_for_offset
       context.limited = exists || use.value? || !statement.limit.nil?
       # resolveSelectStep resolves LIMIT and OFFSET before anything else.
       limit = compile_limit(statement.limit, context)
@@ -292,19 +296,47 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # selectIsUnionAndUnionAll: zero or more UNION ALL operators followed by
+    # one or more UNION operators (no EXCEPT/INTERSECT, and no UNION before
+    # a UNION ALL).
+    private def union_and_union_all?(operators : Array(SQL::CompoundOperator)) : Bool
+      operators.reverse_each.skip_while(&.union?).all?(&.union_all?)
+    end
+
+    # unionWithLimitOne: rightmost operator is UNION, no OFFSET, and LIMIT
+    # is literal integer 1 (or an EXISTS / scalar subquery without an
+    # explicit LIMIT, which sqlite3CodeSubselect gives LIMIT 1).
+    private def union_with_limit_one?(statement : SQL::SelectStatement, use : QueryUse) : Bool
+      return false unless statement.operators.last.union?
+      limit = statement.limit
+      return use.exists? || use.value? if limit.nil?
+      return false unless limit.offset.nil?
+      count = limit.count
+      count.is_a?(SQL::Literal) && count.kind.integer? && literal_integer(count.text, negative: false).as?(Int64) == 1_i64
+    end
+
     # collar: none, only the compiler calls it; exists_result_differential_spec.cr covers it through SELECT and writes
     private def compile_compound(statement : SQL::SelectStatement, parent : QueryContext?, ctes : CteScope?, use : QueryUse, reader : QueryContext?) : QueryPlan
       exists = use.exists?
       plans = [] of CorePlan
       contexts = [] of QueryContext
       list_of_errors = [] of SQLError?
-      # multiSelect hands an EXISTS on to each SELECT of a UNION ALL; the
-      # SELECTs up to the last other operator fill a set of rows.
-      last_set = exists ? statement.operators.rindex { |operator| !operator.union_all? } : nil
-      statement.cores.each_with_index do |core, index|
+      # multiSelect runs a compound sequentially (preserving SRT_Exists)
+      # when there is no ORDER BY and either every operator is UNION ALL or
+      # unionWithLimitOne && selectIsUnionAndUnionAll holds. Every other
+      # compound runs through multiSelectByMerge, which computes all arms.
+      ordering = exists ? NO_ORDERING_TERMS : statement.order_by
+      all_union_all = statement.operators.all?(&.union_all?)
+      sequential_union_limit_one = ordering.empty? && union_with_limit_one?(statement, use) &&
+                                   union_and_union_all?(statement.operators)
+      sequential = ordering.empty? && (all_union_all || sequential_union_limit_one)
+      has_offset = !statement.limit.try(&.offset).nil?
+      statement.cores.each do |core|
         context = QueryContext.new(parent, @slot_count, ctes, reader)
         context.limited = true
-        context.codes_result = !exists || (!last_set.nil? && index <= last_set + 1)
+        keep_distinct_for_offset = exists && sequential && has_offset &&
+                                   core.is_a?(SQL::SelectClause) && core.distinct.distinct?
+        context.codes_result = !exists || !sequential || keep_distinct_for_offset
         begin
           plans << compile_core(core, context, [] of SQL::OrderingTerm)
           list_of_errors << nil
@@ -322,8 +354,7 @@ module Grant::SQLiteEngine::Query
       # `SELECT * FROM (compound) ORDER BY ...`: the compound itself is
       # unordered, its column names are made unique, and its REAL columns
       # read back with REAL affinity.
-      ordering = exists ? NO_ORDERING_TERMS : statement.order_by
-      wrapped = !ordering.empty? && statement.operators.any? { |operator| !operator.union_all? } &&
+      wrapped = !ordering.empty? && !all_union_all &&
                 ordering.any? { |term| contains_collate?(term.expression) }
       column_affinities = compound_column_affinities(plans)
       ordered = !ordering.empty? && !wrapped
@@ -334,11 +365,9 @@ module Grant::SQLiteEngine::Query
       merge_keys = keys + (0...width).reject { |index| keys.any? { |key| key.position == index } }.map do |index|
         SortKey.new(index, collations[index], false, true)
       end
-      compound = CompoundProducer.new(plans.map(&.producer), statement.operators, collations,
+      operators = sequential_union_limit_one ? Array.new(statement.operators.size, SQL::CompoundOperator::UnionAll) : statement.operators
+      compound = CompoundProducer.new(plans.map(&.producer), operators, collations,
         ordered: ordered, list_of_merge_keys: ordered ? merge_keys : [] of SortKey)
-      # Each SELECT of a UNION ALL without ORDER BY hands its rows on as they
-      # come. Every other compound can sort them or fill a temporary table.
-      compound.carries_mark = ordering.empty? && statement.operators.all?(&.union_all?)
       producer : Producer = compound
       if wrapped && column_affinities.any?(&.real?)
         producer = RealAffinityProducer.new(producer, column_affinities.map(&.real?))
@@ -352,9 +381,13 @@ module Grant::SQLiteEngine::Query
       contexts.each { |context| propagate_correlation(context, parent) }
       names = plans[0].list_of_names
       names = Compiler.unique_names(plans[0].list_of_subquery_names) if wrapped
+      outer_core = reader.try(&.select_clause)
+      flattened = all_union_all && statement.order_by.empty? && statement.limit.nil? &&
+                  !outer_core.nil? && !aggregate_core?(outer_core) && !outer_core.distinct.distinct? &&
+                  statement.cores.all? { |arm| arm.is_a?(SQL::SelectClause) && !arm.from.nil? && !arm.distinct.distinct? && arm.group_by.empty? }
       QueryPlan.new(producer, names, plans[0].list_of_columns, leftmost_collations,
         plans.last.list_of_columns.map(&.affinity), contexts.reduce(Set(Int32).new) { |all, context| all | context.outer_slots },
-        column_affinities, statement.operators.all?(&.union_all?), plans[0].list_of_subquery_names)
+        column_affinities, flattened, plans[0].list_of_subquery_names)
     end
 
     private def leftmost_collations(plans : Array(CorePlan)) : Array(Collation)
@@ -612,11 +645,11 @@ module Grant::SQLiteEngine::Query
       context.select_clause = core
       context.list_of_ordering_terms = order_by
       steps = compile_from(core.from, context)
-      # countOfViewOptimization turns count(*) over a UNION ALL subquery
-      # into a sum of counts of its SELECTs, whose result columns are then
-      # never coded: an aggregate there that belongs to an outer query
-      # raises no "misuse of aggregate".
-      if (codegen_errors = @list_of_codegen_errors) && count_of_view?(core, order_by)
+      # countOfViewOptimization turns count(*) over an uncorrelated UNION ALL
+      # subquery into a sum of counts of its SELECTs, whose result columns
+      # are then never coded: an aggregate there that belongs to an outer
+      # query raises no "misuse of aggregate".
+      if (codegen_errors = @list_of_codegen_errors) && !context.correlated? && count_of_view?(core, order_by)
         kept = codegen_errors[codegen_mark..].reject(&.starts_with?("misuse of aggregate"))
         codegen_errors.truncate(0, codegen_mark)
         codegen_errors.concat(kept)
@@ -729,7 +762,7 @@ module Grant::SQLiteEngine::Query
         else
           mark = count_of_codegen_errors
           key_expression = codegen_errors_dropped(!codes_result) do
-            without_outer_names(context) { resolve_expression(expression, context) }
+            resolve_expression(expression, context)
           end
           keep_column_errors(context, nil, mark)
         end
@@ -758,7 +791,7 @@ module Grant::SQLiteEngine::Query
           end
           group_keys << (group_syntax ? resolve_expression(group_syntax, context) : expanded[position])
         else
-          group_keys << without_outer_names(context) { resolve_expression(term, context) }
+          group_keys << resolve_expression(term, context)
         end
       end
       context.resolves_group_by = false
@@ -800,9 +833,6 @@ module Grant::SQLiteEngine::Query
       row = codes_result ? expanded : Array(Expr).new(expanded.size, ConstantExpr.new(nil))
       core_producer = CoreProducer.new(source, where, row, extras, aggregation, distinct, column_collations,
         streaming: !aggregation.nil? && ordered)
-      if @query_depth > 1 && expanded.size == 1
-        core_producer.carries_mark = core_keeps_mark?(core, expanded[0], context, steps, aggregate, !order_by.empty?)
-      end
       producer : Producer = core_producer
       if table = simple_count_table(core, steps, order_by)
         producer = TableCountProducer.new(table.database, table)
@@ -900,8 +930,6 @@ module Grant::SQLiteEngine::Query
         sort_key(term, position, Collation::Binary)
       end
       producer = ValuesProducer.new(rows)
-      # C may read several rows from a co-routine, whose columns hold no mark.
-      producer.carries_mark = rows.size == 1 && width == 1 && !plain_json? && mark_certain?(first[0], context)
       CorePlan.new(producer, first, names, Array(SQL::ExpressionColumn?).new(width, nil), sort_keys)
     end
 

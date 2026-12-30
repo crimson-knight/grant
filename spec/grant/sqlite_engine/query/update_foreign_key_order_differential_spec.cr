@@ -2,7 +2,7 @@ require "spec"
 require "../../../support/sqlite_engine/replace_differential"
 require "../../../support/sqlite_engine/trigger_differential"
 
-# The foreign key work of an UPDATE in C SQLite 3.51.0's order, on Grant's
+# The foreign key work of an UPDATE in C SQLite 3.55.0's order, on Grant's
 # engine against C (#259, #260, #265 to #268). sqlite3Update checks the old
 # row (regOld, read before the BEFORE UPDATE triggers; the engine reads the
 # stored row, foreign_key_orphan_difference_spec.cr), deletes the index
@@ -90,9 +90,8 @@ module UpdateForeignKeyOrderFixture
   end
 end
 
-describe "Grant::SQLiteEngine::Query::WriteRun#update_row foreign keys against C SQLite 3.51.0" do
-  linked = SQLiteSQLOracle.version.split(' ').first
-  if linked == "3.51.0"
+describe "Grant::SQLiteEngine::Query::WriteRun#update_row foreign keys against C SQLite 3.55.0" do
+  if SQLiteEngineReferenceLibrary.linked?
     UpdateForeignKeyOrderFixture.list_of_scenarios.each do |scenario|
       it "matches C: #{scenario.name}" do
         report = TriggerReport.new
@@ -107,50 +106,40 @@ describe "Grant::SQLiteEngine::Query::WriteRun#update_row foreign keys against C
       end
     end
   else
-    pending "matches C for an UPDATE's foreign key order (the linked libsqlite3 is #{linked})"
+    pending SQLiteEngineReferenceLibrary.pending_reason("matches C for an UPDATE's foreign key order")
   end
 end
 
-# With ON UPDATE CASCADE C deletes the old row first (#266, row 12) and then
-# refuses the UPDATE, because it compares the row with itself by its stored
-# values: TEXT '20' is not its own INTEGER 20 (#382). With NO ACTION the old row,
-# still stored, is counted as a child that finds its parent, and C accepts.
+# TEXT '20' names INTEGER 20 of its own row. With ON UPDATE CASCADE the old row is
+# deleted first (#266, row 12), so only the new row can be the parent. A row that
+# keeps the reference it has lacked a parent for is no new orphan to the engine
+# (#399, foreign_key_orphan_difference_spec.cr), so the refused one takes another.
 describe "an UPDATE that gives an orphan a parent, itself" do
-  {"" => [] of ReplaceDifferential::Named, " ON UPDATE CASCADE" => [ReplaceDifferential::Named::CRefusedAValidKey]}.each do |action, list_of_named|
-    if SQLiteEngineReferenceLibrary.linked?
-      it "is accepted with#{action.presence || " NO ACTION"}" do
-        result = ReplaceDifferential.run([
-          "CREATE TABLE t(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, p TEXT REFERENCES t(u)#{action})", "INSERT INTO t VALUES (1, 10, '20')",
-          "PRAGMA foreign_keys = ON", "UPDATE t SET u = 20 WHERE id = 1",
-        ])
-        result.difference.should be_nil
-        result.list_of_named.should eq(list_of_named)
-      end
-    else
-      pending SQLiteEngineReferenceLibrary.pending_reason("an UPDATE that gives an orphan a parent#{action}")
-    end
+  {"", " ON UPDATE CASCADE"}.each do |action|
+    table = ["CREATE TABLE t(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, p TEXT REFERENCES t(u)#{action})", "INSERT INTO t VALUES (1, 10, '20')", "PRAGMA foreign_keys = ON"]
+    ReplaceDifferential.check_accepted("is accepted with#{action.presence || " NO ACTION"}", table + ["UPDATE t SET u = 20 WHERE id = 1"])
+    ReplaceDifferential.check_refused("is refused one past its own key with#{action.presence || " NO ACTION"}", table + ["UPDATE t SET u = 20, p = '21' WHERE id = 1"])
   end
 end
 
-# fkLookupParent compares a new row with itself by its stored values (#260,
-# row 5): it refuses TEXT '5' under its own INTEGER 5 and 'a' under its own
-# NOCASE 'A', though both rows have a parent. The engine compares them as it does
-# for any other row, by the parent key's type and collation (#382).
+# fkLookupParent compares a new row with itself as with any other row, by the
+# parent key's type and collation (#260, row 5): TEXT '5' has its parent in its own
+# INTEGER 5, and 'a' in its own NOCASE 'A'.
 describe "a new row that is its own parent through another type or case" do
   {"TEXT '5' for INTEGER 5"                           => {"INTEGER", "TEXT", "5, '5'", ""},
    "'a' for a NOCASE 'A'"                             => {"TEXT COLLATE NOCASE", "TEXT", "'A', 'a'", ""},
    "TEXT '5' for INTEGER 5, in a WITHOUT ROWID table" => {"INTEGER", "TEXT", "5, '5'", " WITHOUT ROWID"}}.each do |kind, parts|
     parent_type, child_type, values, without_rowid = parts
     table = ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER NOT NULL PRIMARY KEY, u #{parent_type} UNIQUE, p #{child_type} REFERENCES t(u))#{without_rowid}"]
-    ReplaceDifferential.check_named("is accepted: #{kind}", ReplaceDifferential::Named::CRefusedAValidKey, table + ["INSERT INTO t VALUES (1, #{values})"])
-    ReplaceDifferential.check_named("is accepted from an UPDATE that sets the reference: #{kind} (#260, row 8)", ReplaceDifferential::Named::CRefusedAValidKey,
+    ReplaceDifferential.check_accepted("is accepted: #{kind}", table + ["INSERT INTO t VALUES (1, #{values})"])
+    ReplaceDifferential.check_accepted("is accepted from an UPDATE that sets the reference: #{kind} (#260, row 8)",
       table + ["INSERT INTO t VALUES (1, #{values.split(", ")[0]}, NULL)", "UPDATE t SET p = #{values.split(", ")[1]} WHERE id = 1"])
-    ReplaceDifferential.check("is refused when its key is another's: #{kind}", table + ["INSERT INTO t VALUES (1, #{values.split(", ")[0]}, 'x')"])
+    ReplaceDifferential.check_refused("is refused when its key is another's: #{kind}", table + ["INSERT INTO t VALUES (1, #{values.split(", ")[0]}, 'x')"])
   end
-  ReplaceDifferential.check_named("is accepted from an UPDATE of another key that deletes the old row first (#265, row 11)", ReplaceDifferential::Named::CRefusedAValidKey,
+  ReplaceDifferential.check_accepted("is accepted from an UPDATE of another key that deletes the old row first (#265, row 11)",
     ["CREATE TABLE t(k TEXT PRIMARY KEY, u INTEGER UNIQUE, p TEXT REFERENCES t(u))", "CREATE TABLE c(x REFERENCES t ON UPDATE CASCADE)",
      "INSERT INTO t VALUES ('a', 5, '5')", "PRAGMA foreign_keys = ON", "UPDATE t SET k = 'b' WHERE k = 'a'"])
-  ReplaceDifferential.check("matches C where both sides are stored alike",
+  ReplaceDifferential.check_accepted("is accepted where both sides are stored alike",
     ["PRAGMA foreign_keys = ON", "CREATE TABLE t(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, p TEXT REFERENCES t(u))",
      "CREATE TABLE q(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, p INTEGER REFERENCES q(u))", "INSERT INTO q VALUES (1, 5, '5')"])
 end

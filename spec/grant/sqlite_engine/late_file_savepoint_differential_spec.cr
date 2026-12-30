@@ -7,7 +7,7 @@ require "../../support/sqlite_engine/watched_file_system"
 
 # ROLLBACK TO gives every file of the transaction what it held when the
 # savepoint opened, also a file that joined the write later or after a refused
-# write. In C SQLite 3.51.0 a file that begins its write opens every savepoint
+# write. In C SQLite 3.55.0 a file that begins its write opens every savepoint
 # of the connection (sqlite3BtreeBeginTrans, sqlite3PagerOpenSavepoint), and
 # OP_Savepoint rolls back or releases them in each file (sqlite3BtreeSavepoint).
 private module LateFileSavepoints

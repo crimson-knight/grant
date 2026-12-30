@@ -4,7 +4,7 @@ require "../../../../src/grant/sqlite_engine"
 # ForeignKeyPreparation on Grant's engine alone: which foreign keys a write
 # statement locates while it is prepared, and the message it reports (#255).
 # foreign_key_preparation_differential_spec.cr compares the same shapes
-# with C SQLite 3.51.0.
+# with C SQLite 3.55.0.
 module ForeignKeyPreparationSpecFixture
   # p.b has no UNIQUE index, so c's key has no parent key; p.a is the
   # rowid alias, a parent key k refers to.

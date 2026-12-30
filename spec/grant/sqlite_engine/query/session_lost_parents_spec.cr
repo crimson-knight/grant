@@ -3,7 +3,7 @@ require "../../../../src/grant/sqlite_engine"
 
 # The rows a Session's transaction left without a parent: how it starts with
 # none, commits by them and gives them back. lost_parent_spec.cr compares the
-# statements with C SQLite 3.51.0.
+# statements with C SQLite 3.55.0.
 module SessionLostParentsFixture
   # A self-reference with two old orphans that name the key 50.
   def self.session : Grant::SQLiteEngine::Query::Session
@@ -19,6 +19,13 @@ module SessionLostParentsFixture
     query = session.prepare(sql)
     while query.step
     end
+  end
+
+  # The one row of *sql*.
+  def self.row(session : Grant::SQLiteEngine::Query::Session, sql : String) : Array(Grant::SQLiteEngine::Value)
+    query = session.prepare(sql)
+    query.step.should be_true
+    query.row.dup
   end
 end
 
@@ -115,8 +122,8 @@ describe Grant::SQLiteEngine::Query::Session do
     end
   end
 
-  # As in C, a statement no check can abort keeps what it did before a runtime
-  # error, inside a transaction (#490). C stores the orphan it left.
+  # C 3.55.0 undoes every failed statement whole. Releases before it kept what
+  # this one did before its error, orphans included (#490).
   describe "#commit_transaction after a DELETE that failed halfway through its cascade" do
     failed = ->(failing_row : Int32) do
       session = SessionLostParentsFixture.session
@@ -127,28 +134,29 @@ describe Grant::SQLiteEngine::Query::Session do
       session
     end
 
-    it "refuses while a child is left without its parent, and commits once it is deleted" do
+    it "commits with every parent and child the statement had deleted" do
       session = failed.call(2)
-      expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") { session.commit_transaction }
-      SessionLostParentsFixture.run(session, "DROP TRIGGER z")
-      SessionLostParentsFixture.run(session, "DELETE FROM c WHERE id = 2")
+      session.lost_parents.empty?.should be_true
       session.commit_transaction
       session.in_transaction?.should be_false
+      SessionLostParentsFixture.row(session, "SELECT count(*) FROM p JOIN c ON c.x = p.id").should eq([3_i64])
     end
 
     context "at the boundary: it failed on the first child of the last parent" do
-      it "commits once that parent is back" do
+      it "commits with all of them too" do
         session = failed.call(3)
-        SessionLostParentsFixture.run(session, "INSERT OR IGNORE INTO p VALUES (2)")
+        session.lost_parents.empty?.should be_true
         session.commit_transaction
-        session.in_transaction?.should be_false
+        SessionLostParentsFixture.row(session, "SELECT count(*) FROM p JOIN c ON c.x = p.id").should eq([3_i64])
       end
     end
 
-    context "just past the boundary: a later statement leaves no row of its own" do
-      it "accepts that statement, and still refuses COMMIT for the rows of the failed one" do
+    context "just past the boundary: a row that waited before the statement" do
+      it "still waits, and still refuses COMMIT" do
         session = failed.call(2)
-        SessionLostParentsFixture.run(session, "INSERT INTO p VALUES (7)")
+        SessionLostParentsFixture.run(session, new_orphan)
+        expect_raises(Grant::SQLiteEngine::SQLError, "datatype mismatch") { SessionLostParentsFixture.run(session, "DELETE FROM p") }
+        session.lost_parents.size.should eq(1)
         expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "FOREIGN KEY constraint failed") { session.commit_transaction }
       end
     end

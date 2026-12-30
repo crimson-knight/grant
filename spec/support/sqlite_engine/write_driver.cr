@@ -2,6 +2,7 @@ require "json"
 require "file_utils"
 require "./differential"
 require "./crash_file"
+require "./reference_library"
 
 # Applies the random write sequences fixtures/operations.rb generates
 # through the engine's write API, and compares the files the engine writes
@@ -160,7 +161,7 @@ module SQLiteEngineWriteDriver
 
   def self.ruby(arguments : Array(String)) : Nil
     output = IO::Memory.new
-    status = Process.run(SQLiteEngineDifferential::RUBY, [OPERATIONS.to_s] + arguments, output: output, error: output)
+    status = Process.run(SQLiteEngineDifferential::RUBY, [OPERATIONS.to_s] + arguments, env: SQLiteEngineDifferential.script_environment, output: output, error: output)
     raise "operations.rb #{arguments.first} failed:\n#{output}" unless status.success?
   end
 
@@ -244,7 +245,7 @@ module SQLiteEngineWriteDriver
   # the checkpointed file (checked in `check`).
   def self.live_wal_problem(path : String) : String?
     output = IO::Memory.new
-    status = Process.run("sqlite3", [path, "PRAGMA integrity_check;"], output: output, error: output)
+    status = Process.run(SQLiteEngineReferenceLibrary.shell_command, [path, "PRAGMA integrity_check;"], output: output, error: output)
     return "sqlite3 on the live WAL database: #{output.to_s.strip[0, 300]}" unless status.success? && output.to_s == "ok\n"
     nil
   end

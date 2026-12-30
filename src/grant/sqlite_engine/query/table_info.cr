@@ -74,6 +74,7 @@ module Grant::SQLiteEngine::Query
     # the alias column, REAL affinity restored on whole numbers SQLite
     # stored as integers, and DEFAULT values for columns the record
     # predates.
+    # collar: none, only a row source calls it; default_constant_differential_spec.cr reads the rows older than a column through it
     def row_from(rowid : Int64?, record : Array(Value)) : Array(Value)
       count = @list_of_column_names.size
       if @in_place && record.size == count
@@ -94,7 +95,7 @@ module Grant::SQLiteEngine::Query
                                  stored = record.unsafe_fetch(position)
                                  stored.is_a?(Int64) && column.affinity.real? ? stored.to_f64 : stored
                                else
-                                 default_for(column)
+                                 column.default_value
                                end
       end
       if (alias_index = rowid_alias) && rowid
@@ -156,6 +157,7 @@ module Grant::SQLiteEngine::Query
     # Writes the columns at stored *positions* from the record *header*
     # into *values* (one slot per column), as `decode_row` does, and the
     # rowid alias.
+    # collar: none, only a row source calls it; default_constant_differential_spec.cr reads the rows older than a column through it
     def fill_columns(header : RecordHeader, rowid : Int64, positions : Array(Int32), encoding : TextEncoding,
                      values : Array(Value)) : Nil
       stored_order = @stored_order
@@ -165,7 +167,7 @@ module Grant::SQLiteEngine::Query
           value = header.value(position, encoding)
           value = value.to_f64 if value.is_a?(Int64) && @list_of_affinities.unsafe_fetch(column_index).real?
         else
-          value = default_for(@definition.list_of_columns[column_index])
+          value = @definition.list_of_columns[column_index].default_value
         end
         values.unsafe_put(column_index, value)
       end
@@ -189,19 +191,6 @@ module Grant::SQLiteEngine::Query
         values[alias_index] = rowid
       end
       values
-    end
-
-    private def default_for(column : ColumnDefinition) : Value
-      if expression = column.default_expression
-        raise UnsupportedSQL.new("DEFAULT #{expression} of #{name}.#{column.column_name} for a row written before the column was added")
-      end
-      literal = column.default_real_literal
-      return literal if literal && column.affinity.text?
-      if column.default_negated_text?
-        negated = ValueSemantics.arithmetic(ValueSemantics::Arithmetic::Subtract, 0_i64, column.default_value)
-        return column.affinity.apply(negated)
-      end
-      column.affinity.apply(column.default_value)
     end
   end
 end

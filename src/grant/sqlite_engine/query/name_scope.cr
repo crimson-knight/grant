@@ -142,8 +142,8 @@ module Grant::SQLiteEngine::Query
     # NC_InAggFunc: while an aggregate's arguments are resolved, another
     # aggregate of this query is misuse.
     property? inside_aggregate_call = false
-    # True while a term of ORDER BY, GROUP BY or LIMIT is resolved: such a
-    # term reads no enclosing query (resolveSelectStep clears pNext).
+    # True while a term of LIMIT or OFFSET is resolved: such a term reads
+    # no enclosing query (resolveSelectStep passes an empty NameContext).
     property? hides_outer_names = false
     # The SELECT compiled in this context; nil for the row of a write.
     property select_clause : SQL::SelectClause? = nil

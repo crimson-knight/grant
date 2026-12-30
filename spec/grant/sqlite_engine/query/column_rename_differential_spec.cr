@@ -5,7 +5,7 @@ require "../../../support/sqlite_engine/reference_library"
 
 # ALTER TABLE ... RENAME COLUMN over every place of a stored statement that can
 # hold a column's name (parse.y; alter.c, renameColumnFunc): Grant's engine
-# stores what C SQLite 3.51.0 stores, refuses what it refuses with its message,
+# stores what C SQLite 3.55.0 stores, refuses what it refuses with its message,
 # and afterwards the views and triggers give the same rows. The cases are in
 # column_rename_cases.txt. The two lists below hold the cases Grant answers in
 # another way.
@@ -39,22 +39,17 @@ module ColumnRenameForms
   # Forms Grant refuses with this message. Each keeps the catalog as it was.
   REFUSED = {
     # C renames, and a name silently means another column or a text from then on.
-    "view-on-view-dq"           => another_meaning("view w"),
-    "view-on-view-order"        => another_meaning("view w"),
-    "view-natural"              => another_meaning("view v"),
-    "view-natural-other-shared" => another_meaning("view v"),
-    "view-natural-gain"         => another_meaning("view v"),
-    "view-natural-star"         => another_meaning("view v"),
-    "view-capture-inner"        => another_meaning("view v"),
-    "view-dup-columns"          => another_meaning("view w"),
-    "using-three"               => another_meaning("view v"),
-    "span"                      => another_meaning("view w"),
-    "swallowed-order"           => another_meaning("view v"),
-    "swallowed-order-compound"  => another_meaning("view v"),
-    "update-of-view"            => another_meaning("trigger x"),
-    "table-check-true"          => another_meaning("table c", new: "true"),
-    "rowid-name-becomes"        => another_meaning("view v", old: "kind", new: "rowid"),
-    "rowid-taken"               => another_meaning("view v", old: "a", new: "rowid"),
+    "view-on-view-dq"          => another_meaning("view w"),
+    "view-on-view-order"       => another_meaning("view w"),
+    "view-natural-gain"        => another_meaning("view v"),
+    "view-capture-inner"       => another_meaning("view v"),
+    "view-dup-columns"         => another_meaning("view w"),
+    "span"                     => another_meaning("view w"),
+    "swallowed-order"          => another_meaning("view v"),
+    "swallowed-order-compound" => another_meaning("view v"),
+    "join-update-from-natural" => another_meaning("trigger x"),
+    "update-of-view"           => another_meaning("trigger x"),
+    "table-check-true"         => another_meaning("table c", new: "true"),
     # C renames and leaves a trigger that fails when it fires.
     "instead-insert" => "error in trigger x after rename: table v has no column named email",
     "broken-trigger" => "error in trigger x: table o has no column named gone",
@@ -65,6 +60,7 @@ module ColumnRenameForms
     "up-set-same-twice"             => not_resolved(129, "trigger x"),
     "view-recursive-order-star"     => not_resolved(125, "view v"),
     "view-recursive-order-star-own" => not_resolved(119, "view v"),
+    "join-in-an-unread-with"        => "unsupported SQL: RENAME COLUMN email, with a NATURAL join that Grant's engine does not resolve, in view v",
     # A TEMP table has the renamed table's name.
     "temp-table-same-name"               => "unsupported SQL: RENAME COLUMN email, while temp.t has the table's name, in view v",
     "temp-table-same-name-trigger-reads" => "unsupported SQL: RENAME COLUMN email, while temp.t has the table's name, in trigger x",

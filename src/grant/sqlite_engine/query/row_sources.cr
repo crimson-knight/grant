@@ -265,8 +265,8 @@ module Grant::SQLiteEngine::Query
   end
 
   # The rows of a rowid table whose rowid equals one of some values: `rowid
-  # = x`, `rowid IN (...)` (OP_SeekRowid: a value that is not an integer
-  # after NUMERIC affinity matches nothing).
+  # = x`, `rowid IN (...)` (OP_SeekRowid, see
+  # `RowidValue.sought`: a value that names no row matches nothing).
   class RowidLookupSource < TableSource
     @keys = [] of Int64
     @position = 0
@@ -282,16 +282,16 @@ module Grant::SQLiteEngine::Query
       if @key_expressions.size == 1
         # One key (rowid = ?): the list is refilled, nothing allocated.
         @keys.clear
-        key = ValueSemantics.apply_affinity(@key_expressions[0].evaluate(frame), ExpressionAffinity::Numeric)
-        @keys << key if key.is_a?(Int64)
+        key = RowidValue.sought(@key_expressions[0].evaluate(frame))
+        @keys << key if key
         @position = 0
         open_cursor(frame)
         return
       end
       keys = Set(Int64).new
       @key_expressions.each do |expression|
-        key = ValueSemantics.apply_affinity(expression.evaluate(frame), ExpressionAffinity::Numeric)
-        keys << key if key.is_a?(Int64)
+        key = RowidValue.sought(expression.evaluate(frame))
+        keys << key if key
       end
       @keys = keys.to_a.sort!
       @keys.reverse! if @is_reverse_scan

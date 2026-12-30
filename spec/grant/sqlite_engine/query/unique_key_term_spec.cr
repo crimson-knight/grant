@@ -32,8 +32,12 @@ private module UniqueKeyTermFixture
   end
 
   def self.column(sql : String) : SQL::ColumnReference
-    statement = SQL::Parser.parse("DELETE FROM t WHERE #{sql}").as?(SQL::Delete)
-    statement.try(&.where).as?(SQL::ColumnReference) || raise "expected a column: #{sql}"
+    condition(sql).as?(SQL::ColumnReference) || raise "expected a column: #{sql}"
+  end
+
+  # The expression *sql*, as the WHERE of a DELETE.
+  def self.condition(sql : String) : SQL::Expression
+    SQL::Parser.parse("DELETE FROM t WHERE #{sql}").as?(SQL::Delete).try(&.where) || raise "expected a condition: #{sql}"
   end
 end
 
@@ -51,9 +55,17 @@ describe Grant::SQLiteEngine::Query::UniqueKeyTerm do
         Fixture.terms("a = ?").should eq([{1, false}])
         Fixture.terms("a = new.b").should eq([{1, false}])
         Fixture.terms("id = (SELECT max(id) FROM t AS other)").should eq([{-1, false}])
+        Fixture.terms("id = (SELECT n FROM (SELECT 1 AS n))").should eq([{-1, false}])
         Fixture.terms("likely(id = 1)").should eq([{-1, false}])
         Fixture.terms("id = 1 AND 1").should eq([{-1, false}])
         Fixture.terms("id = 1 AND true").should eq([{-1, false}])
+        Fixture.terms("id = 1 AND false").should eq([{-1, false}])
+        Fixture.terms("id = 1 AND NULL").should eq([{-1, false}])
+        Fixture.terms("id = 1 OR 0").should eq([{-1, false}])
+        Fixture.terms("false OR id = 1").should eq([{-1, false}])
+        Fixture.terms("a IN () OR id = 1").should eq([{-1, false}])
+        Fixture.terms("(id = 1 AND 0) OR a = 2").should eq([{1, false}])
+        Fixture.terms("(id = 1 OR 0) AND b > 2").should eq([{-1, false}])
         Fixture.terms("id = 1 AND (0 OR b > 2)").should eq([{-1, false}])
       end
     end
@@ -62,13 +74,17 @@ describe Grant::SQLiteEngine::Query::UniqueKeyTerm do
       it "gives no term" do
         Fixture.terms("id = a").should be_empty
         Fixture.terms("id = (SELECT t.a FROM t AS other)").should be_empty
+        Fixture.terms("id = (SELECT a FROM (SELECT 1 AS n))").should be_empty
         Fixture.terms("id = 1 OR id = 1").should be_empty
+        Fixture.terms("id = 1 OR 1").should be_empty
+        Fixture.terms("id = 1 OR NULL").should be_empty
+        Fixture.terms("(a = 'x' COLLATE NOCASE) OR 0").should be_empty
         Fixture.terms("id > 1").should be_empty
         Fixture.terms("likely(id) = 1").should be_empty
       end
 
-      it "gives no term when C may turn the whole WHERE into 0" do
-        ["id = 1 AND 0", "0 AND id = 1", "id = 1 AND 0x0", "id = 1 AND false", "id = 1 AND (b = 2 AND 0)", "id = 1 AND ((b = 2 AND 0) OR 0)", "id = 1 AND NULL"].each do |where|
+      it "gives no term when the parser turns the whole WHERE into 0" do
+        ["id = 1 AND 0", "0 AND id = 1", "id = 1 AND 0x0", "id = 1 AND (b = 2 AND 0)", "id = 1 AND a IN ()"].each do |where|
           Fixture.terms(where).should be_empty, where
         end
       end
@@ -94,6 +110,25 @@ describe Grant::SQLiteEngine::Query::UniqueKeyTerm do
         Fixture.serves?("new.b = a", Grant::SQLiteEngine::Collation::Binary).should be_false
         Fixture.serves?("a = new.id", Grant::SQLiteEngine::Collation::Binary).should be_false
         Fixture.serves?("a = CAST('1' AS INTEGER)", Grant::SQLiteEngine::Collation::Binary).should be_false
+      end
+    end
+  end
+
+  describe ".without_hint" do
+    it "is what stands inside COLLATE" do
+      Fixture::Term.without_hint(Fixture.condition("a COLLATE NOCASE")).to_sql.should eq("a")
+    end
+
+    context "at the boundary: one hint inside another" do
+      it "is what stands inside both" do
+        Fixture::Term.without_hint(Fixture.condition("likely(likelihood(a, 0.5) COLLATE NOCASE)")).to_sql.should eq("a")
+      end
+    end
+
+    context "just past the boundary: any other function" do
+      it "is the call" do
+        Fixture::Term.without_hint(Fixture.condition("abs(a)")).to_sql.should_not eq("a")
+        Fixture::Term.without_hint(Fixture.condition("abs(likely(a))")).to_sql.should eq("abs(likely(a))")
       end
     end
   end

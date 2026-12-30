@@ -69,6 +69,24 @@ module OverwriteParity
     end
   end
 
+  # `u` as C leaves it with an index of *stored_sql*, whose text in the
+  # schema then reads *read_sql*, of the same length: every entry's
+  # expression holds a value the expression no longer gives.
+  def self.with_index_of_another_expression(stored_sql : String, read_sql : String) : Bytes
+    pending!(SQLiteEngineReferenceLibrary.pending_reason("index entries of another expression value")) unless SQLiteEngineReferenceLibrary.linked?
+    raise ArgumentError.new("#{read_sql} and #{stored_sql} have different lengths") unless stored_sql.bytesize == read_sql.bytesize
+    path = File.join(scratch, "another-expression.db")
+    File.write(path, original)
+    database = open(:libsqlite3, path)
+    run(database, stored_sql)
+    database.close
+    file = File.open(path, "rb", &.getb_to_end)
+    size = stored_sql.bytesize
+    offset = (0..PAGE_SIZE.to_i32 - size).find { |start| file[start, size] == stored_sql.to_slice } || raise "#{stored_sql} is not on page 1"
+    file[offset, size].copy_from(read_sql.to_slice)
+    file
+  end
+
   def self.run(database : Engine::Database, sql : String) : Nil
     code = database.exec(sql)
     raise "#{sql[0, 120]}: #{code} #{database.error_message}" unless code == Engine::OK_CODE
@@ -86,13 +104,13 @@ module OverwriteParity
   # end of the file). *list_of_schema_statements* run first, on their own.
   def self.c_run(list_of_statements : Array(String),
                  list_of_schema_statements : Array(String) = [] of String,
-                 page_size : UInt32 = PAGE_SIZE) : {Bytes, Bytes, Set(UInt32)}
+                 page_size : UInt32 = PAGE_SIZE, original : Bytes = original(page_size)) : {Bytes, Bytes, Set(UInt32)}
     path = File.join(scratch, "c.db")
     {path, "#{path}-journal"}.each { |file| File.delete?(file) }
-    File.write(path, original(page_size))
+    File.write(path, original)
     database = open(:libsqlite3, path)
     # secure_delete's default is a build option: the macOS library reads 2
-    # and zeroes freed cell bytes, upstream 3.51.0 and Grant's engine read 0.
+    # and zeroes freed cell bytes, upstream 3.55.0 and Grant's engine read 0.
     run(database, "PRAGMA secure_delete=0")
     list_of_schema_statements.each { |sql| run(database, sql) }
     before = File.open(path, "rb", &.getb_to_end)
@@ -133,9 +151,9 @@ module OverwriteParity
   # pages it wrote to the database file.
   def self.engine_run(list_of_statements : Array(String),
                       list_of_schema_statements : Array(String) = [] of String,
-                      page_size : UInt32 = PAGE_SIZE) : {Bytes, Set(UInt32)}
+                      page_size : UInt32 = PAGE_SIZE, original : Bytes = original(page_size)) : {Bytes, Set(UInt32)}
     file_system = SQLiteEngineCountingFileSystem.new
-    file_system.open("engine.db").write_at(0_i64, original(page_size))
+    file_system.open("engine.db").write_at(0_i64, original)
     database = Grant::SQLiteEngine::Database.open("engine.db", read_write: true, file_system: file_system)
     session = Grant::SQLiteEngine::Query::Session.new(database)
     list_of_schema_statements.each { |sql| step(session, sql) }
@@ -181,9 +199,9 @@ module OverwriteParity
   # pages WRITTEN.
   def self.outcome(list_of_statements : Array(String),
                    list_of_schema_statements : Array(String) = [] of String,
-                   page_size : UInt32 = PAGE_SIZE) : {Array(Int32)?, Bool, Set(UInt32)}
-    c_before, c_file, c_pages = c_run(list_of_statements, list_of_schema_statements, page_size)
-    engine_file, engine_pages = engine_run(list_of_statements, list_of_schema_statements, page_size)
+                   page_size : UInt32 = PAGE_SIZE, original : Bytes = original(page_size)) : {Array(Int32)?, Bool, Set(UInt32)}
+    c_before, c_file, c_pages = c_run(list_of_statements, list_of_schema_statements, page_size, original)
+    engine_file, engine_pages = engine_run(list_of_statements, list_of_schema_statements, page_size, original)
     {differing_pages(engine_file, c_file, page_size), c_file != c_before, (c_pages ^ engine_pages)}
   end
 
@@ -194,6 +212,63 @@ end
 
 # The scratch folder goes once every example has run.
 Spec.after_suite { FileUtils.rm_rf(OverwriteParity.scratch) }
+
+describe Grant::SQLiteEngine::Database do
+  describe "#remove_index_entries" do
+    it "finds an entry whose expression gave another value by its other fields" do
+      original = OverwriteParity.with_index_of_another_expression("CREATE INDEX expr ON u(lower(s), n )", "CREATE INDEX expr ON u(upper(s), n )")
+      OverwriteParity.outcome(["DELETE FROM u WHERE id = 7"], original: original).should eq(OverwriteParity::WRITTEN)
+    end
+
+    ["DELETE FROM u", "UPDATE u SET s = s WHERE id = 7", "UPDATE u SET s = 'other', n = 1 WHERE id = 200",
+     "REPLACE INTO u VALUES (7, 21, 'again')"].each do |sql|
+      it "finds such entries for #{sql}" do
+        original = OverwriteParity.with_index_of_another_expression("CREATE INDEX expr ON u(lower(s), n )", "CREATE INDEX expr ON u(upper(s), n )")
+        OverwriteParity.outcome([sql], original: original).should eq(OverwriteParity::WRITTEN)
+      end
+    end
+
+    context "at the boundary: every field but the rowid is computed" do
+      it "finds the entry by the rowid" do
+        original = OverwriteParity.with_index_of_another_expression("CREATE INDEX expr ON u(lower(s))", "CREATE INDEX expr ON u(upper(s))")
+        OverwriteParity.outcome(["DELETE FROM u WHERE id = 7"], original: original).should eq(OverwriteParity::WRITTEN)
+      end
+    end
+
+    context "just past the boundary: a field that is no expression differs too" do
+      it "is a damaged index to both" do
+        original = OverwriteParity.with_index_of_another_expression("CREATE INDEX expr ON u(lower(s), n )", "CREATE INDEX expr ON u(upper(s), id)")
+        expect_raises(Grant::SQLiteEngine::SQLError, "index expr has no entry for a row of u") do
+          OverwriteParity.engine_run(["DELETE FROM u WHERE id = 7"], original: original)
+        end
+        expect_raises(Exception, "DELETE FROM u WHERE id = 7: 11 database disk image is malformed") do
+          OverwriteParity.c_run(["DELETE FROM u WHERE id = 7"], original: original)
+        end
+      end
+    end
+  end
+
+  describe "#remove_row" do
+    it "removes a row and its index entry" do
+      OverwriteParity.outcome(["DELETE FROM t WHERE id = 7"]).should eq(OverwriteParity::WRITTEN)
+    end
+
+    context "at the boundary: a row of a WITHOUT ROWID table, which has its primary key for a rowid" do
+      it "removes the row and its index entry" do
+        OverwriteParity.outcome(["DELETE FROM w WHERE k = 'k7'"], ["CREATE INDEX w_v ON w(v)"]).should eq(OverwriteParity::WRITTEN)
+      end
+    end
+
+    context "just past the boundary: an index without an entry for the row" do
+      it "raises" do
+        original = OverwriteParity.with_index_of_another_expression("CREATE INDEX plain ON u(n )", "CREATE INDEX plain ON u(id)")
+        expect_raises(Grant::SQLiteEngine::SQLError, "index plain has no entry for a row of u") do
+          OverwriteParity.engine_run(["DELETE FROM u WHERE id = 7"], original: original)
+        end
+      end
+    end
+  end
+end
 
 describe Grant::SQLiteEngine::Query::WriteRun do
   describe "#update_row" do
@@ -210,9 +285,43 @@ describe Grant::SQLiteEngine::Query::WriteRun do
         OverwriteParity.outcome(["UPDATE t SET b = zeroblob(2000) WHERE id = 30"]).should eq(OverwriteParity::WRITTEN)
       end
 
-      ["CREATE INDEX expr ON u(lower(s))", "CREATE INDEX part ON u(n) WHERE s IS NOT NULL"].each do |schema|
-        it "rewrites an unchanged entry when SET names a column read by #{schema}" do
-          OverwriteParity.outcome(["UPDATE u SET s = s WHERE id = 7"], [schema]).should eq(OverwriteParity::WRITTEN)
+      it "rewrites an unchanged entry of a partial index when SET names a column its WHERE reads" do
+        OverwriteParity.outcome(["UPDATE u SET s = s WHERE id = 7"], ["CREATE INDEX part ON u(n) WHERE s IS NOT NULL"]).should eq(OverwriteParity::WRITTEN)
+      end
+
+      context "with an index on a value SQL computes" do
+        generated = ["CREATE TABLE g(id INTEGER PRIMARY KEY, s TEXT, v TEXT AS (lower(s)) VIRTUAL, k TEXT AS (lower(s)) STORED)",
+                     "INSERT INTO g(id, s) SELECT id, s FROM t ORDER BY id"]
+
+        { {"UPDATE u SET s = s WHERE id = 7", ["CREATE INDEX expr ON u(lower(s))"]},
+         {"UPDATE u SET s = s, n = n WHERE id = 7", ["CREATE INDEX expr ON u(lower(s)) WHERE n > 0"]},
+         {"UPDATE t SET b = b WHERE id = 30", ["DROP INDEX t_s", "CREATE INDEX long ON t(hex(b))"]},
+         {"UPDATE g SET s = s WHERE id = 7", generated + ["CREATE INDEX gv ON g(v)"]},
+        }.each do |sql, schema|
+          it "leaves an entry with the same bytes alone: #{sql} with #{schema.last}" do
+            OverwriteParity.outcome([sql], schema).should eq(OverwriteParity::CLEAN)
+          end
+        end
+
+        { {"UPDATE u SET s = upper(s) WHERE id = 7", ["CREATE INDEX expr ON u(lower(s))"]},
+         {"UPDATE u SET id = 7 WHERE id = 7", ["CREATE INDEX expr ON u(lower(s))"]},
+         {"UPDATE w SET v = v WHERE k = 'k9'", ["CREATE INDEX expr ON w(abs(v))", "CREATE INDEX plain ON w(v)"]},
+        }.each do |sql, schema|
+          it "writes the row and leaves its entry with the same bytes alone: #{sql}" do
+            OverwriteParity.outcome([sql], schema).should eq(OverwriteParity::WRITTEN)
+          end
+        end
+
+        context "at the boundary: equal under the index's collation, with other bytes" do
+          it "writes the entry again" do
+            OverwriteParity.outcome(["UPDATE u SET s = upper(s) WHERE id = 7"], ["CREATE INDEX expr ON u((s || '') COLLATE NOCASE)"]).should eq(OverwriteParity::WRITTEN)
+          end
+        end
+
+        context "just past the boundary: the value is stored in the row (a STORED column)" do
+          it "writes the entry again" do
+            OverwriteParity.outcome(["UPDATE g SET s = s WHERE id = 7"], generated + ["CREATE INDEX gk ON g(k)"]).should eq(OverwriteParity::WRITTEN)
+          end
         end
       end
 

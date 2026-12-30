@@ -10,7 +10,7 @@ require "../../../support/sqlite_engine/reference_library"
 # PragmaValue reads a PRAGMA's value as C's sqlite3GetInt32, sqlite3Atoi,
 # getSafetyLevel and sqlite3GetBoolean do. The unit examples state C's
 # answers from util.c and pragma.c; the differential examples ask the
-# linked libsqlite3 (the pinned 3.51.0 build in CI) through PRAGMA
+# linked libsqlite3 (the pinned 3.55.0 build in CI) through PRAGMA
 # secure_delete and PRAGMA cache_spill, which read their value with
 # sqlite3GetBoolean and sqlite3GetInt32 (cache_spill only against the
 # pinned build, whose cache_spill is upstream's).
@@ -74,16 +74,33 @@ describe Grant::SQLiteEngine::Query::PragmaValue do
       end
     end
 
-    it "answers C's row for each spelling of PRAGMA secure_delete" do
+    it "uses the same Boolean rule for all connection flags, including the previous value" do
+      pending!(SQLiteEngineReferenceLibrary.pending_reason("numeric flags")) unless SQLiteEngineReferenceLibrary.linked?
+      flags = %w[foreign_keys defer_foreign_keys recursive_triggers query_only trusted_schema automatic_index legacy_alter_table cell_size_check reverse_unordered_selects writable_schema]
+      flags.each do |flag|
+        statements = [] of String
+        {"0", "1"}.each do |initial|
+          {"0", "1", "256", "'0x100'", "2147483647", "2147483648", "'full'", "-1", "''"}.each do |value|
+            statements << "PRAGMA #{flag}=#{initial}" << "PRAGMA #{flag}=#{value}" << "PRAGMA #{flag}"
+          end
+        end
+        grant, reference = PragmaValueDifferential.both(statements)
+        grant.should eq(reference)
+      end
+    end
+
+    it_with_the_reference_library "answers C's row for each spelling of PRAGMA secure_delete" do
       grant, c = PragmaValueDifferential.both(PragmaValueDifferential.boolean_list(
         ["'0x10'", "1.5", "'1abc'", "'full'", "-1", "'  1'", "4294967296", "256", "255", "'TRUE'", "no", "extra"]))
       grant.should eq(c)
     end
 
-    context "at the boundary: 255 and 256, the 8 bits getSafetyLevel keeps" do
-      it "reads 255 as true and 256 as false" do
+    context "at the boundary: a nonzero number with a zero low byte" do
+      it "uses every bit through the largest signed integer" do
         Grant::SQLiteEngine::Query::PragmaValue.boolean("255", false).should be_true
-        Grant::SQLiteEngine::Query::PragmaValue.boolean("256", true).should be_false
+        Grant::SQLiteEngine::Query::PragmaValue.boolean("256", false).should be_true
+        Grant::SQLiteEngine::Query::PragmaValue.boolean("2147483647", false).should be_true
+        Grant::SQLiteEngine::Query::PragmaValue.boolean("2147483648", true).should be_false
       end
     end
 

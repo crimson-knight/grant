@@ -4,7 +4,7 @@ require "../../../../src/grant/sqlite_engine"
 # The write plans run their foreign key preparation when they are built
 # (#255): a plan for a statement whose program C would refuse while
 # preparing it is never built. foreign_key_preparation_differential_spec.cr
-# compares the same statements with C SQLite 3.51.0.
+# compares the same statements with C SQLite 3.55.0.
 module PlanForeignKeyPreparationFixture
   # c's key names p.b, which has no UNIQUE index; k's names p's rowid.
   SCHEMA = [

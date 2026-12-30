@@ -39,7 +39,15 @@ module SQLiteQueryOracle
 
   # The outcome of one query: its column names and rows, or C's error.
   record Outcome, list_of_column_names : Array(String), list_of_rows : Array(Array(Value)), error : String?,
-    list_of_ties : Array(Bool)
+    list_of_ties : Array(Bool) do
+    # The rows, of a query that worked. One that failed has none to show, and
+    # an empty list would pass for a table without rows.
+    def list_of_rows : Array(Array(Value))
+      message = @error
+      raise "the query failed: #{message}" if message
+      @list_of_rows
+    end
+  end
 
   class Connection
     getter handle : LibQueryOracle::Database
@@ -105,7 +113,10 @@ module SQLiteQueryOracle
       when Int64   then LibQueryOracle.bind_int64(statement, index, value)
       when Float64 then LibQueryOracle.bind_double(statement, index, value)
       when String  then LibQueryOracle.bind_text(statement, index, value, value.bytesize, TRANSIENT)
-      when Bytes   then LibQueryOracle.bind_blob(statement, index, value.to_unsafe.as(Void*), value.size, TRANSIENT)
+      when Bytes
+        # A null pointer would bind NULL in place of an empty blob.
+        pointer = value.empty? ? "".to_unsafe : value.to_unsafe
+        LibQueryOracle.bind_blob(statement, index, pointer.as(Void*), value.size, TRANSIENT)
       end
     end
 

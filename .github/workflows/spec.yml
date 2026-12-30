@@ -197,7 +197,7 @@ jobs:
 
   # Windows: Grant's SQLite engine on real files through WindowsFileSystem
   # (os_win.c's LockFileEx locks, FlushFileBuffers and file-mapped
-  # wal-index). Builds the reference C SQLite (3.51.0, pinned by hash) for
+  # wal-index). Builds the reference C SQLite (3.55.0, pinned by hash) for
   # the specs that compare with it, runs an app's round trip through
   # Grant::Adapter::Sqlite on the engine in both journal modes, then the
   # engine's file, write, WAL, crash-recovery and lock specs.
@@ -216,7 +216,7 @@ jobs:
           crystal: 1.21.0
       - name: Install shards
         run: shards install --frozen --skip-postinstall --skip-executables
-      - name: Build C SQLite 3.51.0 from the amalgamation pinned by hash
+      - name: Build C SQLite 3.55.0 from the amalgamation pinned by hash
         run: scripts/windows/build_sqlite.ps1 "$env:RUNNER_TEMP\sqlite"
       - name: Show the tools the specs run
         run: |
@@ -326,7 +326,7 @@ jobs:
           crystal: ${{ matrix.crystal }}
       - name: Install shards
         run: shards install --frozen --skip-postinstall --skip-executables
-      - name: Build C SQLite 3.51.0, the library the engine is compared with
+      - name: Build C SQLite 3.55.0, the library the engine is compared with
         # Pinned by sha256 in the script; spec/support/sqlite_engine/reference_library.cr
         # runs the release- and build-dependent comparisons only against it.
         env:

@@ -1,6 +1,6 @@
 module Grant::SQLiteEngine::Query
   # SQLite's built-in scalar functions (lang_corefunc.html), each ported
-  # from func.c of SQLite 3.51.0. coalesce, ifnull, iif and the likely
+  # from func.c of SQLite 3.55.0. coalesce, ifnull, iif and the likely
   # family evaluate their arguments lazily, so the compiler builds them as
   # expressions (`expressions.cr`) instead.
   module ScalarFunctions
@@ -99,13 +99,12 @@ module Grant::SQLiteEngine::Query
       index
     end
 
+    # collar: none, select_spec.cr covers it against C
     def self.substr(arguments : Array(Value)) : Value
       subject = arguments[0]
       start_value = arguments[1]
       start = ValueSemantics.integer_value(start_value)
       blob = subject.as?(Bytes)
-      # sqlite3_value_blob returns a null pointer for an empty blob.
-      return if blob && blob.empty?
       bytes = blob
       length = 0_i64
       unless bytes
@@ -119,7 +118,7 @@ module Grant::SQLiteEngine::Query
         count = ValueSemantics.integer_value(arguments[2])
         return if count == 0 && arguments[2].nil?
       else
-        count = Limits::MAX_VALUE_BYTES.to_i64
+        count = Int64::MAX
       end
       if start == 0
         return if start_value.nil?
@@ -127,7 +126,11 @@ module Grant::SQLiteEngine::Query
       if start < 0
         start += length
         if start < 0
-          count = count < 0 ? 0_i64 : count + start
+          if count < 0
+            count = 0_i64
+          elsif arguments.size == 3
+            count += start
+          end
           start = 0_i64
         end
       elsif start > 0
@@ -164,6 +167,7 @@ module Grant::SQLiteEngine::Query
       String.new(bytes[position, finish - position])
     end
 
+    # collar: none, select_spec.cr covers it against C
     def self.round(arguments : Array(Value)) : Value
       digits = 0_i64
       if arguments.size == 2
@@ -174,13 +178,14 @@ module Grant::SQLiteEngine::Query
       real = ValueSemantics.real_value(arguments[0])
       if real < -4503599627370496.0 || real > 4503599627370496.0
         real
-      elsif digits == 0
-        (real + (real < 0 ? -0.5 : 0.5)).to_i64!.to_f64
       else
-        NumericText.ato_f(NumericText.format_float(real, NumericText::FloatFormat::Fixed, digits.to_i32, alternate_form_2: true)).value
+        formatted = NumericText.format_float(real, NumericText::FloatFormat::Fixed, digits.to_i32,
+          alternate_form_2: true, alternate_form: true)
+        NumericText.ato_f(formatted).value
       end
     end
 
+    # collar: none, select_spec.cr covers it against C
     def self.abs(argument : Value) : Value
       case argument
       when Int64
@@ -189,9 +194,9 @@ module Grant::SQLiteEngine::Query
       when Nil
         nil
       else
-        # absFunc: a negative real is negated, so -0.0 stays -0.0.
+        # absFunc (3.55.0): signbit(rVal) negates -0.0 to +0.0 as well.
         real = ValueSemantics.real_value(argument)
-        real < 0 ? -real : real
+        (real.unsafe_as(UInt64) >> 63) != 0_u64 ? -real : real
       end
     end
 
@@ -334,16 +339,13 @@ module Grant::SQLiteEngine::Query
       Bytes.new(list_of_bytes.size) { |index| list_of_bytes[index] }
     end
 
+    # collar: none, select_spec.cr covers it against C
     def self.quote(argument : Value) : Value
       case argument
       when Float64
-        # quoteFunc's "%!0.15g" writes an infinity as 9.0e+999.
+        # sqlite3QuoteValue (3.55.0): "%!0.17g" writes infinity as 9.0e+999.
         return argument > 0 ? "9.0e+999" : "-9.0e+999" if argument.infinite?
-        rendered = NumericText.format_float(argument, NumericText::FloatFormat::Generic, 15, alternate_form_2: true)
-        if NumericText.ato_f(rendered).value != argument
-          rendered = NumericText.format_float(argument, NumericText::FloatFormat::Exponential, 20, alternate_form_2: true)
-        end
-        rendered
+        NumericText.real_text(argument)
       when Int64
         argument.to_s
       when Bytes
@@ -396,20 +398,6 @@ module Grant::SQLiteEngine::Query
         end
       end
       context.result_value(arguments, best)
-    end
-
-    def self.concat(arguments : Array(Value), separator : String?) : Value
-      String.build do |io|
-        any = false
-        arguments.each do |argument|
-          next if argument.nil?
-          piece = text(argument)
-          next unless piece
-          io << separator if any && separator && !separator.empty?
-          io << piece
-          any = true
-        end
-      end
     end
 
     def self.char(arguments : Array(Value)) : Value
@@ -509,10 +497,10 @@ module Grant::SQLiteEngine::Query
         define("abs", 1, 1) { |arguments, _| abs(arguments[0]) },
         define("changes", 0, 0) { |_, context| context.session.changes },
         define("char", 0, -1) { |arguments, _| char(arguments) },
-        define("concat", 1, -1) { |arguments, _| concat(arguments, nil) },
+        define("concat", 1, -1) { |arguments, _| JoinedText.of(arguments) },
         define("concat_ws", 2, -1) do |arguments, _|
           separator = text(arguments[0])
-          separator ? concat(arguments[1..], separator) : nil
+          separator ? JoinedText.of(arguments[1..], separator) : nil
         end,
         define("format", 0, -1) { |arguments, _| PrintfFunction.format_arguments(arguments, "format") },
         define("glob", 2, 2) { |arguments, _| like(arguments, glob: true) },

@@ -6,7 +6,7 @@ require "../../support/sqlite_engine/two_file_scenarios"
 require "../../support/sqlite_engine/watched_file_system"
 
 # A write, BEGIN IMMEDIATE or BEGIN EXCLUSIVE that one file refuses gives back
-# the locks it took on the others (#584). C SQLite 3.51.0 takes them file by
+# the locks it took on the others (#584). C SQLite 3.55.0 takes them file by
 # file (OP_Transaction, sqlite3BtreeBeginTrans) and gives them back when the
 # statement ends outside a transaction (sqlite3VdbeHalt, sqlite3BtreeRollback).
 private module RefusedWriteLocks
@@ -217,6 +217,10 @@ describe "SQLite engine: the locks of a refused write" do
     end
   end
 
+  # OP_Transaction gives every refusal to sqlite3VdbeHalt.
+  TwoFileScenarios.matches_c "a refused statement leaves main to others at its step, not only at its reset",
+    [RefusedWriteLocks::TRIGGER] + RefusedWriteLocks.writer("aux") + ["step: UPDATE aux.t SET a = 10", "main: UPDATE t SET a = a", "reset", "main: UPDATE t SET a = a"], RefusedWriteLocks::JOURNALS, main: {10}, aux: {10}
+
   describe "where Grant differs from C" do
     # Grant's write takes the locks of every attached file (#512).
     RefusedWriteLocks.differs_from_c "a write to main alone is refused when aux is busy, and leaves main to others",
@@ -227,11 +231,6 @@ describe "SQLite engine: the locks of a refused write" do
     RefusedWriteLocks.differs_from_c "an open RETURNING statement on main has aux as well, until its reset",
       ["step: UPDATE main.t SET a = 10 RETURNING a", "hold aux: BEGIN IMMEDIATE", "reset"] + RefusedWriteLocks.others_write("main") + ["free"] + RefusedWriteLocks.others_write("aux"), RefusedWriteLocks::JOURNALS, {10}, [
       {"hold aux: BEGIN IMMEDIATE -> 101 []", "hold aux: BEGIN IMMEDIATE -> 5 database is locked []"},
-    ]
-
-    RefusedWriteLocks.differs_from_c "a refused statement leaves main to others at its step, not only at its reset",
-      [RefusedWriteLocks::TRIGGER] + RefusedWriteLocks.writer("aux") + ["step: UPDATE aux.t SET a = 10", "main: UPDATE t SET a = a", "reset", "main: UPDATE t SET a = a"], RefusedWriteLocks::JOURNALS, {10}, [
-      {"main: UPDATE t SET a = a -> 5 database is locked []", "main: UPDATE t SET a = a -> 101 []"},
     ]
 
     # A new TEMP table is a write as well (#512).

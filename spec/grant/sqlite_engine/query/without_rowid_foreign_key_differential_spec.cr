@@ -3,7 +3,7 @@ require "../../../support/sqlite_engine/replace_differential"
 require "../../../support/sqlite_engine/trigger_differential"
 
 # Foreign keys whose parent key is a WITHOUT ROWID table's PRIMARY KEY, on
-# Grant's engine against C SQLite 3.51.0 (#253). C finds that key as an
+# Grant's engine against C SQLite 3.55.0 (#253). C finds that key as an
 # index of its own (sqlite3FkLocateIndex walks pTab->pIndex, the primary
 # key index pPk among them), so the table can refer to itself or be any
 # other table's parent; a key whose collation differs from its columns'
@@ -207,9 +207,8 @@ module WithoutRowidForeignKeyFixture
   end
 end
 
-describe "Grant::SQLiteEngine::Query::ParentLookup.locate for a WITHOUT ROWID parent against C SQLite 3.51.0" do
-  linked = SQLiteSQLOracle.version.split(' ').first
-  if linked == "3.51.0"
+describe "Grant::SQLiteEngine::Query::ParentLookup.locate for a WITHOUT ROWID parent against C SQLite 3.55.0" do
+  if SQLiteEngineReferenceLibrary.linked?
     WithoutRowidForeignKeyFixture.list_of_scenarios.each do |scenario|
       it "matches C: #{scenario.name}" do
         report = TriggerReport.new
@@ -224,44 +223,34 @@ describe "Grant::SQLiteEngine::Query::ParentLookup.locate for a WITHOUT ROWID pa
       end
     end
   else
-    pending "matches C for WITHOUT ROWID parent keys (the linked libsqlite3 is #{linked})"
+    pending SQLiteEngineReferenceLibrary.pending_reason("matches C for WITHOUT ROWID parent keys")
   end
 end
 
-# C compares a row with itself by its stored values, so it refuses a row that is
-# its own parent through another type once the old row is deleted, or not yet
-# there. The engine compares it as any other parent (#382).
+# fkLookupParent compares a row with itself as with any other parent, whether the
+# old row is still there, deleted already, or never was.
 describe "a WITHOUT ROWID row that is its own parent through another type" do
-  named = ReplaceDifferential::Named::CRefusedAValidKey
   on = "PRAGMA foreign_keys = ON"
   text = [on, "CREATE TABLE t(id INTEGER NOT NULL PRIMARY KEY, parent TEXT REFERENCES t(id), v) WITHOUT ROWID"]
   {"'5'", "5", "'05'"}.each do |value|
-    ReplaceDifferential.check_named("is accepted: #{value} in a TEXT column under INTEGER 5", named, text + ["INSERT INTO t VALUES (5, #{value}, 0)"])
+    ReplaceDifferential.check_accepted("is accepted: #{value} in a TEXT column under INTEGER 5", text + ["INSERT INTO t VALUES (5, #{value}, 0)"])
   end
-  ReplaceDifferential.check_named("is accepted: '5' in a column without a type", named,
+  ReplaceDifferential.check_accepted("is accepted: '5' in a column without a type",
     [on, "CREATE TABLE t(id INTEGER NOT NULL PRIMARY KEY, parent REFERENCES t(id)) WITHOUT ROWID", "INSERT INTO t VALUES (5, '5')"])
-  ReplaceDifferential.check("is refused when the value is another's: '6' under 5", text + ["INSERT INTO t VALUES (5, '6', 0)"])
+  ReplaceDifferential.check_refused("is refused when the value is another's: '6' under 5", text + ["INSERT INTO t VALUES (5, '6', 0)"])
 
   rows = text + ["INSERT INTO t VALUES (1, NULL, 0), (2, NULL, 0)"]
   {"UPDATE t SET parent = '1' WHERE id = 1", "UPDATE t SET parent = 1 WHERE id = 1", "UPDATE t SET id = 3, parent = 3 WHERE id = 1"}.each do |sql|
-    ReplaceDifferential.check_named("is accepted from #{sql}", named, rows + [sql])
+    ReplaceDifferential.check_accepted("is accepted from #{sql}", rows + [sql])
   end
-  ReplaceDifferential.check("is found when it is another row's key", rows + ["UPDATE t SET parent = '1' WHERE id = 2"])
+  ReplaceDifferential.check_accepted("is found when it is another row's key", rows + ["UPDATE t SET parent = '1' WHERE id = 2"])
 
   # ON UPDATE CASCADE makes C delete the old row first (sqlite3FkRequired 2);
   # with NO ACTION the look-up still finds it.
-  {" ON UPDATE NO ACTION" => [] of ReplaceDifferential::Named, " ON UPDATE CASCADE" => [named]}.each do |action, list_of_named|
-    if SQLiteEngineReferenceLibrary.linked?
-      it "is accepted from an UPDATE of a UNIQUE column another table names#{action}" do
-        result = ReplaceDifferential.run([
-          "CREATE TABLE t(id INTEGER NOT NULL PRIMARY KEY, parent TEXT REFERENCES t(id), u UNIQUE) WITHOUT ROWID",
-          "CREATE TABLE c(x REFERENCES t(u)#{action})", "INSERT INTO t VALUES (5, '5', 1)", on, "UPDATE t SET u = 9 WHERE id = 5",
-        ])
-        result.difference.should be_nil
-        result.list_of_named.should eq(list_of_named)
-      end
-    else
-      pending SQLiteEngineReferenceLibrary.pending_reason("an UPDATE of a UNIQUE column another table names#{action}")
-    end
+  {" ON UPDATE NO ACTION", " ON UPDATE CASCADE"}.each do |action|
+    ReplaceDifferential.check_accepted("is accepted from an UPDATE of a UNIQUE column another table names#{action}", [
+      "CREATE TABLE t(id INTEGER NOT NULL PRIMARY KEY, parent TEXT REFERENCES t(id), u UNIQUE) WITHOUT ROWID",
+      "CREATE TABLE c(x REFERENCES t(u)#{action})", "INSERT INTO t VALUES (5, '5', 1)", on, "UPDATE t SET u = 9 WHERE id = 5",
+    ])
   end
 end

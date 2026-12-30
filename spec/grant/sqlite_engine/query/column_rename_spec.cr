@@ -116,7 +116,7 @@ describe Grant::SQLiteEngine::Query::ColumnRename do
       end
     end
 
-    # Each answer is that of C SQLite 3.51.0.
+    # Each answer is that of C SQLite 3.55.0.
     {
       "a column the table does not have" => {"gone TO mail", %(no such column: "gone")},
       "an empty old name"                => {"\"\" TO mail", %(no such column: """")},
@@ -236,11 +236,22 @@ describe Grant::SQLiteEngine::Query::ColumnRename do
 
   # collar: none, a join names its columns after USING or not at all
   describe "#joined" do
-    it "leaves the name after USING, so the join that loses the column refuses the rename" do
+    it "refuses to rename the column that a join compares" do
       with_rename_table do |session|
         session.prepare("CREATE TABLE other(email TEXT)").step
         session.prepare("CREATE VIEW v AS SELECT kind FROM items JOIN other USING(email)").step
-        expect_refused_rename(session, RenameEngine::SQLError, "error in view v after rename: cannot join using column email - column not present in both tables")
+        expect_refused_rename(session, RenameEngine::SQLError, "cannot rename email because it appears in a USING clause of VIEW v")
+      end
+    end
+  end
+
+  # collar: none, a join is read or it is not
+  describe "#reads_join" do
+    it "refuses a NATURAL join that the resolver never read" do
+      with_rename_table do |session|
+        session.prepare("CREATE TABLE other(email TEXT)").step
+        session.prepare("CREATE VIEW v AS WITH unread AS (SELECT kind FROM items NATURAL JOIN other) SELECT 1 AS one").step
+        expect_refused_rename(session, RenameEngine::UnsupportedSQL, "RENAME COLUMN email, with a NATURAL join that Grant's engine does not resolve, in view v")
       end
     end
   end
