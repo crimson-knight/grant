@@ -37,6 +37,7 @@ module Grant::RecordCopy
   # timestamps or cached associations.
   #
   # :nodoc:
+  # collar: none, dup and clone copy the active validation frame. The callback copy example in autosave_circle_spec.cr checks both.
   def __reset_for_copy(fresh_identity : Bool) : Nil
     @original_attributes = @original_attributes.try(&.dup)
     @changed_attributes = @changed_attributes.try(&.dup)
@@ -45,6 +46,8 @@ module Grant::RecordCopy
     @aggregation_changes = @aggregation_changes.try(&.dup)
     @_pending_commit_callbacks = @_pending_commit_callbacks.try(&.dup)
     @errors = nil
+    @_autosave_operation = nil
+    @validation_contexts = nil
 
     {% for ivar in @type.instance_vars %}
       {% if ivar.annotation(Grant::Column) && ivar.type.union_types.any?(&.name.starts_with?("Array(")) %}
