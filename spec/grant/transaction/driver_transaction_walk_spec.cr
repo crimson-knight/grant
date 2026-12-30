@@ -51,7 +51,9 @@ describe "the decisions at a transaction boundary" do
       raw = DriverTransactionNote.with_connection(&.itself)
       answers = [] of String
       begin_too = ->(statement : String) do
-        answers << Walk.answer { raw.begin_transaction } if statement.starts_with?("BEGIN") && answers.size < 2
+        # Grant's own block sends START TRANSACTION to MySQL.
+        begins = statement.starts_with?("BEGIN") || statement == "START TRANSACTION"
+        answers << Walk.answer { raw.begin_transaction } if begins && answers.size < 2
         nil
       end
       RefusedStatement.listen(begin_too) do
