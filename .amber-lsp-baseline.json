@@ -441,12 +441,12 @@
       "library/public-return-type": 1
     },
     "src/grant/columns.cr": {
-      "library/public-method-has-spec": 8,
+      "library/public-method-has-spec": 7,
       "library/public-return-type": 3,
       "library/unsynchronized-class-variable": 1
     },
     "src/grant/columns_helpers.cr": {
-      "library/public-method-has-spec": 4
+      "library/public-method-has-spec": 3
     },
     "src/grant/commit_callbacks.cr": {
       "library/public-method-has-spec": 1

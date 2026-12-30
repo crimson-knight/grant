@@ -14,6 +14,18 @@ module Grant
 end
 
 module Grant::Transactions
+  # An import adapter reads attributes by string key, which gives the model
+  # value. Supply the same storage units as a structured assignment instead.
+  private record DecimalImportRow(Model), model : Model do
+    delegate set_timestamps, to_h, to: @model
+
+    # Reads one declared value in database units.
+    # collar: none, the import adapters call it. decimal_roads_spec.cr checks all import modes.
+    def read_attribute(field : String) : Grant::Columns::Type
+      Model.__decimal_operand(field, @model.read_attribute(field))
+    end
+  end
+
   # Opt-out macro: `partial_updates false` makes `save` write every column of
   # an existing record again, as older Grant versions did.
   macro partial_updates(value)
@@ -173,6 +185,17 @@ module Grant::Transactions
       instance
     end
 
+    # Only SQLite needs to turn these model amounts into coefficients.
+    # collar: none, the three import overloads pass this slice into the adapter. decimal_comparison_spec.cr checks the public calls.
+    private def __import_rows(records : Array(self)) : Array(self) | Array(DecimalImportRow(self))
+      {% if @type.instance_vars.any? { |var| (ann = var.annotation(Grant::Column)) && ann[:exact_decimal] } %}
+        if adapter.sqlite?
+          return records.map { |record| DecimalImportRow(self).new(record) }
+        end
+      {% end %}
+      records
+    end
+
     # Bulk-inserts every record in *model_array* using batched `INSERT`
     # statements — far faster than calling `#save` per record.
     #
@@ -208,8 +231,9 @@ module Grant::Transactions
           slice.each do |i|
             i.before_save
             i.before_create
+            i.__prepare_currency_defaults
           end
-          adapter.import(table_name, {{ primary_key.name.stringify }}, {{ ann[:auto] }}, fields_duplicate, slice)
+          adapter.import(table_name, {{ primary_key.name.stringify }}, {{ ann[:auto] }}, fields_duplicate, __import_rows(slice))
           slice.each do |i|
             i.after_create
             i.after_save
@@ -243,6 +267,8 @@ module Grant::Transactions
     # ```
     def import(model_array : Array(self) | Grant::Collection(self), update_on_duplicate : Bool, columns : Array(String), batch_size : Int32 = model_array.size) : Nil
       guard_writes!
+      columns = columns.dup
+      __pair_money_update!(columns)
       {% begin %}
         {% primary_key = @type.instance_vars.find { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:primary] } %}
         {% raise raise "A primary key must be defined for #{@type.name}." unless primary_key %}
@@ -252,8 +278,9 @@ module Grant::Transactions
           slice.each do |i|
             i.before_save
             i.before_create
+            i.__prepare_currency_defaults
           end
-          adapter.import(table_name, {{ primary_key.name.stringify }}, {{ ann[:auto] }}, fields_duplicate, slice, update_on_duplicate: update_on_duplicate, columns: columns)
+          adapter.import(table_name, {{ primary_key.name.stringify }}, {{ ann[:auto] }}, fields_duplicate, __import_rows(slice), update_on_duplicate: update_on_duplicate, columns: columns)
           slice.each do |i|
             i.after_create
             i.after_save
@@ -294,8 +321,9 @@ module Grant::Transactions
           slice.each do |i|
             i.before_save
             i.before_create
+            i.__prepare_currency_defaults
           end
-          adapter.import(table_name, {{ primary_key.name.stringify }}, {{ ann[:auto] }}, fields_duplicate, slice, ignore_on_duplicate: ignore_on_duplicate)
+          adapter.import(table_name, {{ primary_key.name.stringify }}, {{ ann[:auto] }}, fields_duplicate, __import_rows(slice), ignore_on_duplicate: ignore_on_duplicate)
           slice.each do |i|
             i.after_create
             i.after_save
@@ -309,7 +337,21 @@ module Grant::Transactions
     end
   end
 
-  # collar: none, save dispatches creation inside the callback block. decimal_roads_spec.cr checks defaults and explicit values.
+  # Supplies companion codes for defaults before save or import.
+  # :nodoc:
+  # collar: none, save and import call this on a new record. decimal_roads_spec.cr exercises both.
+  def __prepare_currency_defaults : Nil
+    # A typed default initializes the instance variable without the setter
+    # that normally supplies the companion currency.
+    {% for column in @type.instance_vars %}
+      {% if column.has_default_value? && (definition = column.annotation(Grant::Column)) && definition[:money] && !definition[:money_currency] %}
+        if self.class.__decimal_declaration({{ column.name.stringify }}).integer_on_sqlite?
+          @{{ column.id }}_currency = @{{ column.id }}.try(&.currency.code)
+        end
+      {% end %}
+    {% end %}
+  end
+
   private def __create(skip_timestamps : Bool = false)
     {% begin %}
       {% primary_key = @type.instance_vars.find { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:primary] } %}
@@ -324,15 +366,6 @@ module Grant::Transactions
       Grant::Logs::Model.debug { "Creating record - #{self.class.name}" }
 
       set_timestamps unless skip_timestamps || !self.class.record_timestamps?
-      # A typed default initializes the instance variable without the setter
-      # that normally supplies the companion currency.
-      {% for column in @type.instance_vars %}
-        {% if column.has_default_value? && (definition = column.annotation(Grant::Column)) && definition[:money] && !definition[:money_currency] %}
-          if self.class.__decimal_declaration({{ column.name.stringify }}).integer_on_sqlite?
-            @{{ column.id }}_currency = @{{ column.id }}.try(&.currency.code)
-          end
-        {% end %}
-      {% end %}
       fields = self.class.content_fields.dup
       params = content_values
 
@@ -622,6 +655,7 @@ module Grant::Transactions
           else
             __run_around_create do
               __before_create
+              __prepare_currency_defaults
               __create(skip_timestamps: skip_timestamps)
               __after_create
               queue_commit_callback(:after_create_commit) if responds_to?(:queue_commit_callback)

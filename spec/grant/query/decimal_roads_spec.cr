@@ -26,12 +26,13 @@ private struct DecimalRoad
   READS  = {:find_by, :exists, :equal, :eq, :neq, :gt, :gteq, :lt, :lteq, :closed, :exclusive, :between,
             :in, :not_in, :not, :or, :order, :sum, :typed_sum, :sum_pair, :avg_pair, :avg, :average, :calculate, :async_avg, :min, :max, :group, :pluck, :having, :raw_where}
   WRITES = {:create, :save, :update, :update_column, :update_columns, :update_all, :insert_all, :insert_all_bang, :insert, :insert_bang, :upsert, :upsert_all, :update_counters,
-            :increment, :decrement, :default, :form, :raw_update}
+            :increment, :decrement, :default, :form, :raw_update, :import, :import_ignore, :import_update, :import_default, :upsert_only}
   BULK         = {:insert, :insert_bang, :insert_all, :insert_all_bang, :upsert, :upsert_all, :update_all, :update_column, :update_columns, :update_counters}
   RECORD_STEPS = {:increment, :decrement}
 
   LOOKUPS      = {:equal, :eq, :neq, :gt, :gteq, :lt, :lteq, :closed, :exclusive, :between, :in, :not_in, :not, :or}
-  REPLACEMENTS = {:save, :update, :update_column, :update_columns, :update_all, :upsert, :upsert_all}
+  REPLACEMENTS = {:save, :update, :update_column, :update_columns, :update_all, :upsert, :upsert_all, :import_update, :upsert_only}
+  MODEL_INPUTS = {:import, :import_ignore, :import_update, :import_default, :upsert_only}
   alias Physical = Tuple(Int64, String?, String?, String?)
 
   getter field : String
@@ -323,7 +324,7 @@ private struct DecimalRoad
 
   private def seed(road : Symbol) : Nil
     RoadProduct.where(id: 8_i64).delete_all
-    return if {:create, :default, :form, :insert, :insert_bang, :insert_all, :insert_all_bang}.includes?(road)
+    return if {:import, :import_ignore, :import_default, :create, :default, :form, :insert, :insert_bang, :insert_all, :insert_all_bang}.includes?(road)
     return if road == :save && !@replace
     RoadProduct.create!(attributes(8_i64, native(initial_amount(road))))
   end
@@ -350,8 +351,35 @@ private struct DecimalRoad
     end
   end
 
+  # Import takes already typed records. Keep the duplicate-key selection
+  # explicit so amount and currency must travel through that list together.
+  private def model_write(road : Symbol, id : Int64) : Nil
+    attrs = attributes(id, @value)
+    if road == :upsert_only
+      currency_fields = case field
+                        when "money_0"  then [:money_0]
+                        when "money_2"  then [:money_2]
+                        when "money_4"  then [:money_4]
+                        when "money_18" then [:money_18]
+                        else                 raise "Expected a Money column"
+                        end
+      RoadProduct.upsert_all([attrs], update_only: currency_fields)
+      return
+    end
+    record = road == :import_default ? RoadProduct.new(id: id) : RoadProduct.new(attrs)
+    # Isolate this column. An unconverted half in another column would
+    # prevent even a correct price from being read back on an older version.
+    {"money_18", "decimal_18"}.each { |other| record.write_attribute(other, nil) unless other == field }
+    case road
+    when :import_ignore then RoadProduct.import([record], ignore_on_duplicate: true)
+    when :import_update then RoadProduct.import([record], update_on_duplicate: true, columns: [field])
+    else                     RoadProduct.import([record])
+    end
+  end
+
   private def write(road : Symbol) : Nil
     id = 8_i64
+    return model_write(road, id) if MODEL_INPUTS.includes?(road)
     return change(road, id) if @replace
     attrs = attributes(id, @value)
     case road
@@ -478,16 +506,22 @@ private struct DecimalRoad
     end
   end
 
+  private def check_writes : Nil
+    WRITES.each do |road|
+      next if @replace && !REPLACEMENTS.includes?(road)
+      next if {:default, :import_default}.includes?(road) && kind != :own
+      next if MODEL_INPUTS.includes?(road) && !{:own, :nil}.includes?(kind)
+      next if road == :upsert_only && !money?
+      next if RECORD_STEPS.includes?(road) && !{:int, :big, :float}.includes?(kind)
+      write_cell(road)
+    end
+  end
+
   def check : Array(String)
     prepare
     check_reads unless @replace
     return @wrong if @absent
-    WRITES.each do |road|
-      next if @replace && !REPLACEMENTS.includes?(road)
-      next if road == :default && kind != :own
-      next if RECORD_STEPS.includes?(road) && !{:int, :big, :float}.includes?(kind)
-      write_cell(road)
-    end
+    check_writes
     @wrong
   end
 end

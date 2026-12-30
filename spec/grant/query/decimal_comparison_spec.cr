@@ -8,6 +8,7 @@ class QuoteItem < Grant::Base
   column id : Int64, primary: true
   column price : Grant::Decimal128?, precision: 18, scale: 4
   column cash : Grant::Money?, precision: 18, scale: 2, currency: "USD"
+  column fee : Grant::Money?, precision: 18, scale: 2
   column wide : Grant::Decimal128?, precision: 19, scale: 4
 end
 
@@ -241,5 +242,102 @@ describe "#update_columns" do
       record.price.should eq(Decimal.parse("1.25"))
       QuoteItem.find!(1_i64).price.should eq(record.price)
     end
+  end
+end
+
+private def stored_fee : Array({String?, String?})
+  cast = CURRENT_ADAPTER == "mysql" ? "CHAR" : "TEXT"
+  QuoteItem.adapter.open(&.query_all("SELECT CAST(fee AS #{cast}), fee_currency FROM quote_items ORDER BY id", as: {String?, String?}))
+end
+
+describe "#read_attribute" do
+  before_each { QuoteItem.migrator.drop_and_create }
+  after_all { QuoteItem.migrator.drop }
+
+  it "preserves the typed value on the record and converts only the imported row" do
+    item = QuoteItem.new(id: 1_i64, fee: Grant::Money.new("10", "EUR"))
+    QuoteItem.import([item])
+    item.read_attribute("fee").should eq(Grant::Money.new("10", "EUR"))
+    stored_fee.should eq([{CURRENT_ADAPTER == "sqlite" ? "1000" : "10.00", "EUR"}])
+  end
+
+  context "at the boundary of a missing amount" do
+    it "imports two NULLs" do
+      QuoteItem.import([QuoteItem.new(id: 1_i64, fee: nil)])
+      stored_fee.should eq([{nil, nil}])
+    end
+  end
+
+  context "just past the boundary of a declared attribute" do
+    it "rejects the unknown field and leaves storage unchanged" do
+      item = QuoteItem.create!(id: 1_i64)
+      before = stored_fee
+      expect_raises(Exception, "Unknown attribute: absent") { item.read_attribute("absent") }
+      stored_fee.should eq(before)
+    end
+  end
+end
+
+describe "#import" do
+  before_each { QuoteItem.migrator.drop_and_create }
+  after_all { QuoteItem.migrator.drop }
+
+  it "updates a selected amount with its currency, keeping the caller's list" do
+    QuoteItem.create!(id: 1_i64, fee: Grant::Money.new("5.00", "USD"))
+    selected = ["fee"]
+    QuoteItem.import([QuoteItem.new(id: 1_i64, fee: Grant::Money.new("10.00", "EUR"))], update_on_duplicate: true, columns: selected)
+    selected.should eq(["fee"])
+    stored_fee.should eq([{CURRENT_ADAPTER == "sqlite" ? "1000" : "10.00", "EUR"}])
+  end
+
+  context "at the boundary of a one-row batch" do
+    it "keeps both amounts and codes through the next batch" do
+      records = [QuoteItem.new(id: 1_i64, fee: Grant::Money.new("-0.01", "USD")), QuoteItem.new(id: 2_i64, fee: Grant::Money.new("0.01", "EUR"))]
+      QuoteItem.import(records, batch_size: 1)
+      stored_fee.should eq([{"-1", "USD"}, {"1", "EUR"}]) if CURRENT_ADAPTER == "sqlite"
+      QuoteItem.find!(1_i64).fee.should eq(records.first.fee)
+      QuoteItem.find!(2_i64).fee.should eq(records.last.fee)
+    end
+  end
+
+  context "just past the boundary of a unique id" do
+    it "leaves the earlier pair when the second row is refused" do
+      QuoteItem.create!(id: 1_i64, fee: Grant::Money.new("5.00", "USD"))
+      before = stored_fee
+      expect_raises(Grant::RecordNotUnique, /UNIQUE constraint failed|duplicate key|Duplicate entry/) do
+        QuoteItem.import([QuoteItem.new(id: 1_i64, fee: Grant::Money.new("10", "EUR"))])
+      end
+      stored_fee.should eq(before)
+    end
+  end
+end
+
+describe "Money assignments" do
+  before_each do
+    QuoteItem.migrator.drop_and_create
+    QuoteItem.create!(id: 1_i64, fee: Grant::Money.new("5.00", "USD"))
+  end
+  after_all { QuoteItem.migrator.drop }
+
+  it "refuses a conflicting companion and a wrong fixed currency before the write" do
+    before = stored_fee
+    WriteSqlCapture.statements do
+      expect_raises(ArgumentError, "fee_currency must match the Grant::Money for fee") do
+        QuoteItem.where(id: 1_i64).update_all(fee: Grant::Money.new("2", "EUR"), fee_currency: "USD")
+      end
+      expect_raises(ArgumentError, "cash requires Grant::Money in USD") do
+        QuoteItem.where(id: 1_i64).update_all(cash: Grant::Money.new("2", "EUR"))
+      end
+    end.should be_empty
+    stored_fee.should eq(before)
+    QuoteItem.find!(1_i64).cash.should be_nil
+  end
+
+  it "refuses the final input before inserting the first row" do
+    before = stored_fee
+    first = {"id" => 2_i64, "fee" => Grant::Money.new("10", "EUR")} of String => Grant::Columns::Type
+    last = {"id" => 3_i64, "fee" => "10"} of String => Grant::Columns::Type
+    expect_raises(ArgumentError, "give Grant::Money for fee") { QuoteItem.insert_all([first, last]) }
+    stored_fee.should eq(before)
   end
 end
