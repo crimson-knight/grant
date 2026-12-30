@@ -79,6 +79,7 @@ module Grant::Querying
     #
     # :nodoc:
     @[TypeOnce]
+    # collar: none, find calls it. decimal_primary_key_spec.cr checks repeated integer lookups.
     def __find_with_kept_statement(id : Int32 | Int64 | String) : self?
       adapter = self.adapter
       family = adapter.postgres? ? 0 : (adapter.mysql? ? 1 : 2)
@@ -86,7 +87,7 @@ module Grant::Querying
       sql = Grant::PrimaryKeyLookup.statement(name, family * 3 + kind) do
         current_scope.where(primary_name, :eq, id).__first_statement_sql
       end
-      Grant::Query::Executor::List(self).new(sql, [id.as(Grant::Columns::Type)]).run.first?
+      Grant::Query::Executor::List(self).new(sql, [__stored_key(primary_name, id)] of Grant::Columns::Type).run.first?
     end
 
     # Builds a single model instance from the current row of a result set.
@@ -360,7 +361,7 @@ module Grant::Querying
     # User.find(999) # => nil
     # ```
     def find(value) : self?
-      first("WHERE #{primary_name} = ?", [value])
+      find(id: value)
     end
 
     # Like `find` but raises `NotFound` when no record has primary key *value*.

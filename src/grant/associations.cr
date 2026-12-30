@@ -480,7 +480,8 @@ module Grant::Associations
               s << "JOIN #{{{through.id.stringify}}} ON #{{{through.id.stringify}}}.#{key} = #{{{class_name.id}}.table_name}.#{{{class_name.id}}.primary_name} "
               s << "WHERE #{{{through.id.stringify}}}.#{{{foreign_key.id.stringify}}} = ?"
             end
-            owner_key = {% if options[:primary_key] %}self.read_attribute({{primary_key_name}}){% else %}self.read_attribute(self.class.primary_name){% end %}
+            column = {% if options[:primary_key] %}{{primary_key_name}}{% else %}self.class.primary_name{% end %}
+            owner_key = self.class.__stored_key(column, read_attribute(column))
             result = {{class_name.id}}.first(sql, [owner_key])
             if result
               Grant::Logs::Association.debug { "Loaded has_one :through association - #{self.class.name}.#{{{method_name.stringify}}} [#{{{class_name.id.stringify}}}] [through: #{{{through.id.stringify}}}]" }

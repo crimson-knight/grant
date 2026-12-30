@@ -126,6 +126,18 @@ module Grant::Normalization
       shape.comparison(value, decimal_sqlite?)
     end
 
+    # Returns *value* as the key column *field* stores it. Every statement that
+    # names a row by its own key binds the result. Other keys pass unchanged.
+    # :nodoc:
+    # collar: none, create, update, delete and find call it. decimal_primary_key_spec.cr checks each statement.
+    def __stored_key(field : String, value : Grant::Columns::Type) : Grant::Columns::Type
+      shape = __decimal_declaration(field)
+      if shape.text_on_sqlite? && value.is_a?(Int32 | Int64)
+        return Grant::Decimal128.new(value.to_i128).rescale(shape.scale.to_i32)
+      end
+      shape.kind.fixed? ? shape.comparison(value, decimal_sqlite?) : value
+    end
+
     private def decimal_sqlite? : Bool
       {% if @type.class.has_method?(:quoting_adapter) %}
         quoting_adapter.sqlite?

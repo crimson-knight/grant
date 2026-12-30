@@ -13,7 +13,7 @@ module Grant::CompositePrimaryKey::Validation
 
     # Build WHERE clause
     where_clause = pk_columns.map { |col| "#{self.class.quote(col.to_s)} = ?" }.join(" AND ")
-    where_values = pk_columns.map { |col| pk_values[col.to_s] }
+    where_values = pk_columns.map { |col| self.class.__stored_key(col.to_s, pk_values[col.to_s]) }
 
     # Check if a record already exists with this composite key
     !self.class.adapter.exists?(self.class.table_name, where_clause, where_values)

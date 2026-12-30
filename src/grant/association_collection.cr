@@ -1055,7 +1055,7 @@ class Grant::AssociationCollection(Owner, Target)
       join_table = join_model.quoted_table_name
       join_owner_key = join_model.quote(through_metadata[:foreign_key])
       subquery = "SELECT #{source_key} FROM #{join_table} WHERE #{join_owner_key} = ?"
-      relation.where("#{Target.quote(target_key)} IN (#{subquery})", owner_key)
+      relation.where("#{Target.quote(target_key)} IN (#{subquery})", query_owner_key)
     else
       relation = relation.where(@foreign_key.to_s, :eq, owner_key)
       if (type_column = @type_column) && (type_value = @type_value)
@@ -1079,7 +1079,7 @@ class Grant::AssociationCollection(Owner, Target)
     if chain = through_chain
       chain.owner_key(owner)
     else
-      owner_key
+      Owner.__stored_key((@primary_key || Owner.primary_name).to_s, owner_key)
     end
   end
 

@@ -140,7 +140,8 @@ module Grant::Associations
     # The key of *owner* the first link starts from.
     @[TypeOnce]
     def owner_key(owner : Grant::Base) : Grant::Columns::Type
-      owner.read_attribute(@links.first.from_column)
+      column = @links.first.from_column
+      owner.class.__stored_key(column, owner.read_attribute(column))
     end
 
     # Restricts *relation* (of the target) to the rows reachable from *owner*

@@ -136,6 +136,8 @@ module Grant::Migrator
             v =
               {% if ann[:auto] %}
                 native_type("AUTO_{{primary_key.type.union_types.find { |t| t != Nil }.id}}")
+              {% elsif ann[:exact_decimal] %}
+                Grant::Schema::TypeCatalog.exact_decimal_type(dialect, {{ann[:precision]}}, {{ann[:scale]}})
               {% else %}
                 native_type("{{primary_key.type.union_types.find { |t| t != Nil }.id}}")
               {% end %}
