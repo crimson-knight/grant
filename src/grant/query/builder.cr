@@ -2160,8 +2160,7 @@ class Grant::Query::Builder(Model)
     self
   end
 
-  # Decimal lists need the same placeholder expansion and NULL rules inside
-  # a block as at top level. Other groups retain their original SQL.
+  # Folds the conditions of a block into one clause.
   # collar: none, or! and not! call it. decimal_condition_spec.cr checks grouped lists.
   private def append_block_conditions(fields : Array(WhereField), connector : Symbol) : Nil
     return if fields.empty?
@@ -2169,14 +2168,8 @@ class Grant::Query::Builder(Model)
       own_where_fields << inverse
       return
     end
-    if fields.any? { |field| field.is_a?(InField) && Model.__decimal_lookup?(field[:field]) }
-      renderer = assembler
-      statement = renderer.where_group_sql(fields)
-      values = renderer.numbered_parameters
-    else
-      statement = grouped_conditions(fields, connector)
-      values = collect_group_values(fields)
-    end
+    values = [] of Grant::Columns::Type
+    statement = grouped_conditions(fields, connector, values)
     if connector == :not
       own_where_fields << {join: :and, stmt: "NOT (#{statement})", values: values}
     else
@@ -2184,18 +2177,35 @@ class Grant::Query::Builder(Model)
     end
   end
 
-  # Collects all parameter values from a sub-builder's where_fields in order.
-  # Both block forms retain the same operators and bind ordering.
-  private def grouped_conditions(fields : Array(WhereField), connector : Symbol) : String
+  # Both block forms retain the same operators and bind ordering. The bind
+  # values go to *values* in the order of their placeholders.
+  private def grouped_conditions(fields : Array(WhereField), connector : Symbol, values : Array(Grant::Columns::Type)) : String
     fields.map_with_index do |field, index|
-      statement = if field.is_a?(InField)
-                    operator = grouped_operator(field[:operator], connector)
-                    "#{field[:field]} #{operator}"
+      statement = if field.is_a?(InField) && rendered_key_condition?(field)
+                    renderer = statement_renderer(values)
+                    renderer.rendering_where_group = true
+                    renderer.render_where_fields([field] of WhereField)
                   else
-                    field[:stmt]
+                    values.concat(collect_group_values([field] of WhereField))
+                    if field.is_a?(InField)
+                      "#{field[:field]} #{grouped_operator(field[:operator], connector)}"
+                    else
+                      field[:stmt]
+                    end
                   end
       index.zero? ? statement : "#{field[:join].to_s.upcase} #{statement}"
     end.join(" ")
+  end
+
+  # A decimal key needs the top-level rendering for a list, nil, `:ltgt` and an
+  # amount the column cannot hold. One plain amount and every other condition
+  # keep the block's own text, which also takes a free SQL field.
+  # collar: none, grouped_conditions calls it. decimal_condition_spec.cr walks each kind beside a neighbor.
+  private def rendered_key_condition?(field : InField) : Bool
+    value = field[:value]
+    operator = field[:operator]
+    return false unless value.nil? || value.is_a?(Array) || operator == :ltgt || Grant::Query::DecimalReading.misfit_sql("", operator)
+    Model.__decimal_lookup?(field[:field])
   end
 
   private def grouped_operator(operator : Symbol, connector : Symbol) : String

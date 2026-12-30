@@ -20,6 +20,35 @@ private def selected_ids(amounts : Array(Grant::Decimal128) | Array(Grant::Decim
   selected
 end
 
+private record KeyCondition, operator : Symbol, value : Grant::Columns::Type, set : Array(Grant::Decimal128?), excludes : Bool do
+  # The rows it is true for and the rows it is false for. A row in neither has
+  # no value to compare.
+  def true_ids : Array(Int64)
+    selected_ids(set, excludes)
+  end
+
+  def false_ids : Array(Int64)
+    selected_ids(set, !excludes)
+  end
+end
+
+# Every operator with a list of each size, one amount, amounts the column
+# cannot hold, and nil where the operator takes it.
+private def key_conditions : Array(KeyCondition)
+  twenty = Grant::Decimal128.new(20)
+  misfit = Grant::Decimal128.parse("1.011")
+  conditions = [] of KeyCondition
+  {eq: false, in: false, neq: true, ltgt: true, nin: true}.each do |operator, negative|
+    [[] of Grant::Decimal128, [twenty], [twenty, Grant::Decimal128.parse("0.20")], [misfit], [misfit, twenty]].each do |list|
+      excludes = negative && (operator == :nin || !list.empty?)
+      conditions << KeyCondition.new(operator, list, list.map(&.as(Grant::Decimal128?)), excludes)
+    end
+    {twenty, misfit}.each { |amount| conditions << KeyCondition.new(operator, amount, [amount] of Grant::Decimal128?, negative) }
+    conditions << KeyCondition.new(operator, nil, [nil] of Grant::Decimal128?, negative) unless operator.in?(:in, :nin)
+  end
+  conditions
+end
+
 {% for digits in [18, 20] %}
   {% parent = "ConditionOwner#{digits}".id; kid = "ConditionChild#{digits}".id; sub = "ConditionSub#{digits}".id; mark = "ConditionMark#{digits}".id %}
   class {{ parent }} < Grant::Base
@@ -237,6 +266,56 @@ end
           end
         end
       {% end %}
+      differences.should eq([] of String)
+    end
+
+    # What the key condition needs must not change its neighbor in the block.
+    it "answers beside each kind of condition in the same block" do
+      neighbors = [
+        { {:number, :eq, 20_i64}, [2_i64], [3_i64]},
+        { {"number + 0", :lteq, 2_i64}, [3_i64], [2_i64]},
+        { {:id, :in, 1_i64}, [1_i64], [2_i64, 3_i64]},
+      ]
+      differences = [] of String
+      key_conditions.each do |key|
+        neighbors.each do |(field, operator, value), true_ids, false_ids|
+          {true, false}.each do |key_first|
+            block = ->(scope : Grant::Query::Builder({{ kid }})) do
+              if key_first
+                scope.where(:owner_code, key.operator, key.value).where(field, operator, value)
+              else
+                scope.where(field, operator, value).where(:owner_code, key.operator, key.value)
+              end
+            end
+            {
+              "not" => { {{ kid }}.all.not { |scope| block.call(scope) }, key.false_ids | false_ids},
+              "or"  => { {{ kid }}.where(id: 1_i64).or { |scope| block.call(scope) }, [1_i64] | (key.true_ids & true_ids)},
+            }.each do |form, (relation, expected)|
+              answer = relation.order(:id).ids
+              differences << "#{form} #{key.operator} #{key.value} #{field} #{key_first}: #{answer}, expected #{expected.sort}" unless answer == expected.sort
+            end
+          end
+        end
+      end
+      differences.should eq([] of String)
+    end
+
+    it "answers beside a joined column in the same block" do
+      codes = {2_i64 => Grant::Decimal128.new(20), 3_i64 => Grant::Decimal128.parse("0.20")}
+      differences = [] of String
+      key_conditions.each do |key|
+        block = ->(scope : Grant::Query::Builder({{ parent }})) do
+          scope.where(:code, key.operator, key.value).where("condition_children_{{ digits }}.id", :gt, 2_i64)
+        end
+        {
+          "not" => { {{ parent }}.joins(:children).not { |scope| block.call(scope) }, (key.false_ids | [2_i64]) - [1_i64]},
+          "or"  => { {{ parent }}.joins(:children).where(code: codes[2_i64]).or { |scope| block.call(scope) }, [2_i64] | (key.true_ids & [3_i64])},
+        }.each do |form, (relation, expected)|
+          answer = relation.to_a.compact_map(&.code).sort!
+          amounts = expected.map { |id| codes[id] }.sort!
+          differences << "#{form} #{key.operator} #{key.value}: #{answer}, expected #{amounts}" unless answer == amounts
+        end
+      end
       differences.should eq([] of String)
     end
 
