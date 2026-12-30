@@ -235,10 +235,12 @@ module Grant::NestedAttributes
 
       # The association macro records its kind on the reader it generates.
       assoc_type = nil
+      relationship = nil
       @type.methods.each do |candidate|
         if candidate.name.stringify == assoc_name.stringify
-          relationship = candidate.annotation(Grant::Relationship)
-          assoc_type = relationship[:type] if relationship
+          found = candidate.annotation(Grant::Relationship)
+          relationship = found if found
+          assoc_type = found[:type] if found
         end
       end
       reject = options[:reject_if]
