@@ -43,6 +43,8 @@ module Grant::SQLiteEngine::Query
     # Per source column (INSERT) or SET value (UPDATE), the view column it
     # fills.
     @list_of_positions = [] of Int32
+    # The source column whose value each view column gets from an INSERT.
+    @stored_sources = {} of Int32 => UInt32
     @list_of_changed_names : Array(String)? = nil
     @trigger_programs : TriggerProgramCache?
 
@@ -125,14 +127,13 @@ module Grant::SQLiteEngine::Query
                   else
                     (0...width).to_a
                   end
-      positions = StatementJournal.leave_out_repeats(positions, nil, statement) if statement.columns
       source = statement.source
       return unless source
       query = source
       if with_clause = statement.with_clause
         query = SQL::SelectStatement.new(with_clause, source.cores, source.operators, source.order_by, source.limit)
       end
-      compiled = Compiler.new(@session).compile_insert_source(query, positions)
+      compiled = Compiler.new(@session).compile(query)
       supplied = compiled.list_of_column_names.size
       if statement.columns.nil? && supplied != positions.size
         raise SQLError.new("table #{view.name} has #{positions.size} columns but #{supplied} values were supplied")
@@ -140,7 +141,7 @@ module Grant::SQLiteEngine::Query
       if statement.columns && supplied != positions.size
         raise SQLError.new("#{supplied} values for #{positions.size} columns")
       end
-      @list_of_positions = positions
+      @stored_sources = InsertPlan.stored_sources(positions, rowid: nil)
       @rows = compiled
     end
 
@@ -195,9 +196,7 @@ module Grant::SQLiteEngine::Query
         case @event
         when .insert?
           new = Array(Value).new(width, nil)
-          @list_of_positions.each_with_index do |position, index|
-            new[position] = values[index] if position >= 0
-          end
+          @stored_sources.each { |position, index| new[position] = values[index] }
           run.fire_triggers(@list_of_triggers, @target, @event, true, nil, nil, nil, new, @override)
         when .update?
           old = values[0, width]

@@ -9,12 +9,24 @@ module Grant::SQLiteEngine::Query
     @target_name : String
     # For each source column, the table position it fills (-1: the rowid).
     @list_of_source_positions : Array(Int32)
+    @stored_sources : Hash(Int32, UInt32)
     @source : CompiledSelect?
     @override : ConflictAction
     @upsert : UpsertPlan?
     @returning : RowProgram?
 
     @trigger_programs : TriggerProgramCache?
+
+    # The source column whose value each table position stores, when the
+    # source columns fill *list_of_positions*. A position named more than
+    # once stores its first value; the rowid, at position *rowid*, its last.
+    def self.stored_sources(list_of_positions : Array(Int32), rowid : Int32?) : Hash(Int32, UInt32)
+      stored = {} of Int32 => UInt32
+      list_of_positions.each_with_index do |position, index|
+        stored[position] = index.to_u32 if position == rowid || !stored.has_key?(position)
+      end
+      stored
+    end
 
     # *override* is the conflict policy of the statement whose trigger runs
     # this one: when it gave one, it replaces this statement's own.
@@ -55,14 +67,14 @@ module Grant::SQLiteEngine::Query
                   else
                     (0...info.list_of_column_names.size).reject { |position| generated.includes?(position) }
                   end
-      positions = StatementJournal.leave_out_repeats(positions, info.rowid_alias || -1, @statement) if @statement.columns
       @list_of_source_positions = @statement.source ? positions : [] of Int32
+      @stored_sources = InsertPlan.stored_sources(@list_of_source_positions, info.rowid_alias || -1)
       if source = @statement.source
         query = source
         if with_clause = @statement.with_clause
           query = SQL::SelectStatement.new(with_clause, source.cores, source.operators, source.order_by, source.limit)
         end
-        compiled = Compiler.new(@session).compile_insert_source(query, positions)
+        compiled = Compiler.new(@session).compile(query)
         width = compiled.list_of_column_names.size
         if @statement.columns.nil? && width != positions.size
           raise SQLError.new("table #{info.name} has #{positions.size} columns but #{width} values were supplied")
@@ -185,8 +197,7 @@ module Grant::SQLiteEngine::Query
           assigned.clear
           row.size.times { assigned << false }
           explicit_rowid = nil.as(Value)
-          @list_of_source_positions.each_with_index do |position, index|
-            next if position < -1
+          @stored_sources.each do |position, index|
             if position < 0
               explicit_rowid = values[index]
             else

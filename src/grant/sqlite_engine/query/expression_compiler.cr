@@ -172,8 +172,6 @@ module Grant::SQLiteEngine::Query
           ExpressionAffinity.from(Affinity.from_declared_type(type_text))), context)
       when SQL::Collate
         collated = compile_expression(expression.operand, context)
-        # C finds a row value under COLLATE only as it codes it.
-        return ConstantExpr.new(nil) if @resolving_ignored_insert_value && collated.is_a?(VectorExpr)
         raise SQLError.new("row value misused") if collated.is_a?(VectorExpr)
         name = expression.collation.value
         CollateExpr.new(collated, collation_named(name), unknown_collation_name(name))
@@ -491,9 +489,6 @@ module Grant::SQLiteEngine::Query
         left_elements = left_vector.try(&.elements) || [left]
         right_elements = right_vector.try(&.elements) || [right]
         unless left_elements.size == right_elements.size
-          # `x IS NULL` is no comparison to C's resolver.
-          null_test = (operator.is? || operator.is_not?) && right.is_a?(ConstantExpr) && right.value.nil?
-          return ConstantExpr.new(nil) if @resolving_ignored_insert_value && null_test
           raise SQLError.new("row value misused")
         end
         # Nested row values compare element by element, so a matching
@@ -592,7 +587,6 @@ module Grant::SQLiteEngine::Query
         return expression.negated ? NotExpr.new(either) : either
       end
       if values.any?(VectorExpr)
-        return ConstantExpr.new(nil) if @resolving_ignored_insert_value
         raise SQLError.new("row value misused")
       end
       note_collation_use(operand.unknown_collation) if operand.explicit_collate?
@@ -608,8 +602,6 @@ module Grant::SQLiteEngine::Query
       operands = operand.as?(VectorExpr).try(&.elements) || [operand]
       width = plan.list_of_column_names.size
       unless width == operands.size
-        # C counts them as it codes the IN, which it may never do.
-        return ConstantExpr.new(nil) if @resolving_ignored_insert_value
         raise SQLError.new("sub-select returns #{width} columns - expected #{operands.size}")
       end
       affinities = operands.map_with_index do |left, index|

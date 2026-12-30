@@ -44,39 +44,13 @@ module Grant::SQLiteEngine::Query
       coding.journal?
     end
 
-    # A source slot holds a column position, -1 for the hidden rowid, or
-    # one of these two actions for a value that does not reach the row.
-    NOT_READ     = -2
-    COMPUTE_ONLY = -3
-
-    # Keeps the first source for each ordinary column and the last for the
-    # rowid. Only a single VALUES row can skip computing the other sources.
-    # Retains every slot so the width check still counts repeated names.
-    def self.leave_out_repeats(list_of_positions : Array(Int32), rowid : Int32?, statement : SQL::Insert) : Array(Int32)
-      ignored = single_row(statement) ? NOT_READ : COMPUTE_ONLY
-      list_of_positions.map_with_index do |position, index|
-        winner = position == rowid ? list_of_positions.rindex(position) : list_of_positions.index(position)
-        winner == index ? position : ignored
-      end
-    end
-
-    # The values of the one VALUES row of *statement*, of which C computes only
-    # those it stores; nil for a SELECT or several rows.
-    def self.single_row(statement : SQL::Insert) : Array(SQL::Expression)?
-      cores = statement.source.try(&.cores)
-      return unless cores && cores.size == 1
-      core = cores[0]
-      core.rows[0] if core.is_a?(SQL::ValuesClause) && core.rows.size == 1
-    end
-
     # The position each source column of *statement* fills (-1: the rowid):
     # the columns it names, else every column that is not generated.
     def self.source_positions(table : WriteTable, statement : SQL::Insert) : Array(Int32)
       return [] of Int32 unless statement.source
       columns = statement.columns
       return table.list_of_columns.reject(&.generated?).map(&.position) unless columns
-      positions = columns.map { |column| table.table_info.column_index(column.value) || table.rowid_alias || -1 }
-      leave_out_repeats(positions, table.rowid_alias || -1, statement)
+      columns.map { |column| table.table_info.column_index(column.value) || table.rowid_alias || -1 }
     end
 
     # Whether *statement* inserts from a SELECT or more than one VALUES row
