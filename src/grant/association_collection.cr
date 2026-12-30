@@ -468,15 +468,15 @@ class Grant::AssociationCollection(Owner, Target)
   # raising for a missing one: read from the loaded records when the collection
   # is loaded, otherwise found with one `WHERE pk IN (...)` query scoped to the
   # owner. `accepts_nested_attributes_for` uses it to check submitted ids.
+  # collar: none, generated setters call it. nested_attributes_spec.cr and composite_nested_attributes_spec.cr cover it.
   def records_for_ids(keys : Array(Grant::Columns::Type)) : Array(Target)
     return [] of Target if keys.empty?
 
     if records = @loaded_records
-      wanted = keys.map(&.to_s)
-      return records.select { |record| wanted.includes?(record.primary_key_value.to_s) }
+      return Grant::NestedAttributes.named(records, keys)
     end
     ensure_lazy_loading_allowed
-    in_keys(association_relation, Target.primary_name, keys).select
+    Grant::NestedAttributes.find_named(association_relation, keys)
   end
 
   # For a collection of *join* rows (the `through:` association of another

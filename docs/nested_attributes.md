@@ -307,6 +307,42 @@ end
 book.save! # stores one new publisher, "Second"
 ```
 
+### Foreign keys of several columns
+
+`accepts_nested_attributes_for` works on a `has_many`, `has_one` and `belongs_to`
+whose foreign key has two or more columns, with every option:
+
+```crystal
+class Order < Grant::Base
+  column shop_id : Int64, primary: true, auto: false
+  column order_no : Int64, primary: true, auto: false
+  include Grant::CompositePrimaryKey
+  composite_primary_key shop_id, order_no
+
+  has_many :lines, class_name: Line, foreign_key: {:shop_id, :order_no}
+  accepts_nested_attributes_for lines : Line
+  enable_nested_saves
+end
+
+order = Order.new(shop_id: 1_i64, order_no: 7_i64)
+order.lines_attributes = [{sku: "A-1"}]
+order.save! # the line has shop_id 1 and order_no 7
+```
+
+- Every column of the foreign key is stored. A record belongs to the owner only
+  when all of its key columns match; the id of a record that shares some of them
+  raises `Grant::RecordNotFound`.
+- Declare the foreign key columns before `accepts_nested_attributes_for`.
+- A record whose own primary key has several columns is named by all of them,
+  joined by `-` as in `to_param`: `{id: "1-7", _destroy: true}`. Grant reads the
+  owner's records to find it. A text that fits two of them names neither.
+- `id` always names a stored record. A new record whose key has a column named
+  `id` gets that column from your code, not from the submitted attributes.
+- A new record waits while a column that its foreign key references is empty, and
+  the owner's errors say so.
+- A `belongs_to` with several key columns saves the parent that took submitted
+  attributes. It still does not save a parent that you assigned.
+
 ## Limitations
 
 - Associations must be defined before calling `accepts_nested_attributes_for`

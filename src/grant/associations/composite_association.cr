@@ -118,6 +118,18 @@ module Grant::CompositeAssociation
     relation.where_tuples(foreign_keys, [values]).first
   end
 
+  # The children of *owner* that the submitted ids *names* name.
+  # :nodoc:
+  # collar: none, a has_one that accepts nested attributes calls it. composite_nested_attributes_spec.cr covers it.
+  def self.children_named(owner : Grant::Base, target : T.class, foreign_keys : Array(String), primary_keys : Array(String),
+                          scope : Proc(Grant::Query::Builder(T), Grant::Query::Builder(T))?, names : Array(Grant::Columns::Type)) : Array(T) forall T
+    values = key_values(owner, primary_keys)
+    return [] of T unless values
+    relation = T.current_scope
+    relation = scope.call(relation) if scope
+    Grant::NestedAttributes.find_named(relation.where_tuples(foreign_keys, [values]), names)
+  end
+
   # Copies *parent*'s key columns into *record*'s foreign key columns; a nil
   # parent clears them.
   @[TypeOnce]
@@ -145,6 +157,19 @@ module Grant::CompositeAssociation
     columns.each_with_index do |column, index|
       record.write_attribute(column, values[index]) unless record.read_attribute(column) == values[index]
     end
+  end
+
+  # Gives *record* the key *values* in its foreign key *columns*. Numbers and
+  # UUIDs go as text, so mass assignment converts them to the column's type.
+  # False when a part is missing.
+  # :nodoc:
+  # collar: none, generated save callbacks call it. composite_nested_attributes_spec.cr covers it.
+  @[TypeOnce]
+  def self.give_key(record : Grant::Base, columns : Array(String), values : Array(Grant::Columns::Type)?) : Bool
+    return false unless values
+    ensure_same_size(columns, values)
+    record.set_attributes(columns.zip(values).to_h { |column, value| {column, value.is_a?(Int8 | Int16 | Int32 | Int64 | UUID) ? value.to_s : value} })
+    true
   end
 
   @[TypeOnce]

@@ -7,6 +7,11 @@ module Grant::NestedAttributes
   # :nodoc:
   NOTHING_TO_UPDATE = "Associated record not found for update_only nested attributes"
 
+  # Why a stored owner stored no new record: a column that the foreign key
+  # references is empty.
+  # :nodoc:
+  INCOMPLETE_KEY = "Nested record cannot be stored while the key of this record is incomplete"
+
   # Refuses an empty list only while the owner holds the live parent
   # that took the submission and that parent still has work to save.
   # :nodoc:
@@ -15,6 +20,45 @@ module Grant::NestedAttributes
     return false unless submitted && submitted.same?(held)
     return false if submitted.destroyed?
     submitted.new_record? || submitted.changed? || submitted.marked_for_destruction?
+  end
+
+  # The names of the primary key columns of *model*, in the order of `key_text`.
+  # :nodoc:
+  # collar: none, generated setters and the two lookups below call this helper. composite_nested_attributes_spec.cr covers it.
+  def self.key_names(model : T.class) : Array(String) forall T
+    {% begin %}
+      {% names = T.instance_vars.select { |ivar| (column = ivar.annotation(Grant::Column)) && column[:primary] }.map(&.name.stringify) %}
+      {{ names.empty? ? "[] of String".id : names }}
+    {% end %}
+  end
+
+  # The text a submission names *record* by: its key, as in `to_param`, with the
+  # columns of a key of several joined by `-`. Empty while a part is unset.
+  # :nodoc:
+  # collar: none, generated setters and the two lookups below call this helper. composite_nested_attributes_spec.cr covers it.
+  def self.key_text(record : Grant::Base) : String
+    record.to_key.try(&.join('-')) || ""
+  end
+
+  # The *records* that the submitted *keys* name. A text that fits two records
+  # with a key of several columns names neither.
+  # :nodoc:
+  # collar: none, the collections call this helper. composite_nested_attributes_spec.cr covers it.
+  def self.named(records : Array(T), keys : Array(Grant::Columns::Type)) : Array(T) forall T
+    wanted = keys.map(&.to_s).to_set
+    found = records.select { |record| wanted.includes?(key_text(record)) }
+    return found unless key_names(T).size > 1
+    records_by_text = found.group_by { |record| key_text(record) }
+    found.select { |record| records_by_text[key_text(record)].map(&.to_key).uniq!.size == 1 }
+  end
+
+  # The rows of *relation*, the owner's records, that the submitted *keys*
+  # name. Rows with a key of several columns are read and compared here.
+  # :nodoc:
+  # collar: none, the collections and the has_one lookup call this helper. composite_nested_attributes_spec.cr covers it.
+  def self.find_named(relation : Grant::Query::Builder(T), keys : Array(Grant::Columns::Type)) : Array(T) forall T
+    return named(relation.select, keys) if key_names(T).size > 1
+    Grant::AssociationLoader.where_in(relation, T.primary_name, keys).select
   end
 
   macro included
@@ -198,6 +242,18 @@ module Grant::NestedAttributes
         end
       end
       reject = options[:reject_if]
+
+      # The columns of the foreign key, and those it references when it has
+      # several.
+      composite = relationship && relationship[:composite]
+      foreign_keys = [] of StringLiteral
+      if composite
+        foreign_keys = relationship[:foreign_key].split(",")
+        referenced = assoc_type == :belongs_to ? target_class : "::#{@type}".id
+        primary_keys = relationship[:primary_key].empty? ? "Grant::CompositeAssociation.key_columns_of(#{referenced})".id : relationship[:primary_key].split(",")
+      elsif assoc_type == :belongs_to
+        foreign_keys = [relationship[:foreign_key].id.stringify]
+      end
     %}
 
     # Flag that this model has nested attributes
@@ -270,7 +326,12 @@ module Grant::NestedAttributes
     end
 
     {% if assoc_type == :belongs_to %}
-      {% foreign_key = relationship[:foreign_key].id.stringify %}
+      {% if composite && !@type.methods.any? { |candidate| candidate.name == "_autosave_off_#{assoc_name.id}?" } %}
+        # An association with several key columns has no autosave of its own.
+        # This one saves a parent that took submitted attributes, and no other.
+        setup_autosave({{assoc_name.id}}, :belongs_to, {{target_class}}, {{foreign_keys}}, {{primary_keys}}, false, nil, nil)
+      {% end %}
+      {% key_type = "Tuple(#{foreign_keys.map { "Grant::Columns::Type".id }.splat})".id %}
       {% setter = @type.methods.find { |candidate| candidate.name.stringify == "#{assoc_name.id}=" } %}
 
       # Why the submitted attributes of a missing parent changed nothing. Each
@@ -282,13 +343,13 @@ module Grant::NestedAttributes
       # The foreign key at the submission that found no parent.
       @[JSON::Field(ignore: true)]
       @[YAML::Field(ignore: true)]
-      @_{{assoc_name.id}}_nested_parent_key : Grant::Columns::Type = nil
+      @_{{assoc_name.id}}_nested_parent_key : {{key_type}}?
 
       # The foreign key that this record's own save left since: the key of a
       # parent it stored, or none after it destroyed one.
       @[JSON::Field(ignore: true)]
       @[YAML::Field(ignore: true)]
-      @_{{assoc_name.id}}_nested_parent_saved_key : Grant::Columns::Type = nil
+      @_{{assoc_name.id}}_nested_parent_saved_key : {{key_type}}?
 
       # The link that a submission changed, until the caller gives another one.
       @[JSON::Field(ignore: true)]
@@ -300,6 +361,11 @@ module Grant::NestedAttributes
       @[JSON::Field(ignore: true)]
       @[YAML::Field(ignore: true)]
       @_{{assoc_name.id}}_nested_parent : {{target_class.id}}?
+
+      # The values of the foreign key columns.
+      private def _nested_{{assoc_name.id}}_key : {{key_type}}
+        { {{ foreign_keys.map { |column| "read_attribute(#{column})".id }.splat }} }
+      end
 
       # A parent is built or updated in memory; the association's autosave
       # validates and saves it before this record. A parent that took no
@@ -324,16 +390,26 @@ module Grant::NestedAttributes
       # takes the place of one that submitted attributes did not find.
       def {{assoc_name.id}}=(parent : {{setter.args.first.restriction}}) : Nil
         @_{{assoc_name.id}}_nested_parent_error = nil
+        {% if composite %}
+          @_{{assoc_name.id}}_nested_link = nil
+        {% end %}
         previous_def
       end
 
-      {% for key_setter in @type.methods.select { |candidate| candidate.name.stringify == "#{foreign_key.id}=" && candidate.args.size == 1 } %}
-        # A key given this way, `nil` too, is the caller's own link. The parent
-        # setter gives its key this way as well.
-        def {{foreign_key.id}}=(value : {{key_setter.args.first.restriction}})
-          @_{{assoc_name.id}}_nested_link = nil
-          previous_def
-        end
+      {% for foreign_key in foreign_keys %}
+        {% for key_setter in @type.methods.select { |candidate| candidate.name.stringify == "#{foreign_key.id}=" && candidate.args.size == 1 } %}
+          # A key given this way, `nil` too, is the caller's own link. The parent
+          # setter gives its key this way as well. One of several key columns can
+          # belong to another association too, so there only a new value counts.
+          def {{foreign_key.id}}=(value : {{key_setter.args.first.restriction}})
+            {% if composite %}
+              @_{{assoc_name.id}}_nested_link = nil if read_attribute({{ foreign_key }}) != value
+            {% else %}
+              @_{{assoc_name.id}}_nested_link = nil
+            {% end %}
+            previous_def
+          end
+        {% end %}
       {% end %}
 
       # Forgets the loaded parent. A submitted one is dropped, and this record
@@ -369,8 +445,10 @@ module Grant::NestedAttributes
 
       private def _give_back_nested_{{assoc_name.id}}_link(record : Grant::Base) : Nil
         return unless link = @_{{assoc_name.id}}_nested_link
-        return unless Grant::NestedAttributes::Ownership.gives_back?(link.link, !read_attribute({{ foreign_key }}).nil?)
-        record.write_attribute({{ foreign_key }}, link.key_before) if record.has_attribute?({{ foreign_key }})
+        return unless link.gives_back?(_nested_{{assoc_name.id}}_key.to_a)
+        {% for foreign_key, index in foreign_keys %}
+          record.write_attribute({{ foreign_key }}, link.key_before[{{ index }}]) if record.has_attribute?({{ foreign_key }})
+        {% end %}
       end
 
       # :nodoc:
@@ -450,7 +528,9 @@ module Grant::NestedAttributes
           @_{{assoc_name.id}}_nested_link = before
         in .before?
           loaded_associations.delete({{ assoc_name.stringify }})
-          write_attribute({{ foreign_key }}, before.key_before)
+          {% for foreign_key, index in foreign_keys %}
+            write_attribute({{ foreign_key }}, before.key_before[{{ index }}])
+          {% end %}
           @_{{assoc_name.id}}_nested_link = before.with(:dropped)
         in .given?
           self.{{assoc_name.id}} = held
@@ -482,7 +562,7 @@ module Grant::NestedAttributes
         link = @_{{assoc_name.id}}_nested_link
         previous_def
         @_{{assoc_name.id}}_nested_link = link.with(Grant::NestedAttributes::Ownership.after_save(link.link)) if link
-        @_{{assoc_name.id}}_nested_parent_saved_key = read_attribute({{ relationship[:foreign_key].id.stringify }})
+        @_{{assoc_name.id}}_nested_parent_saved_key = _nested_{{assoc_name.id}}_key
       end
 
       # The key of a new owner ends the error of a missing parent. It can come
@@ -504,7 +584,7 @@ module Grant::NestedAttributes
       # another value.
       private def _forget_nested_{{assoc_name.id}}_error_if_replaced : Nil
         return unless @_{{assoc_name.id}}_nested_parent_error
-        foreign_key = read_attribute({{ relationship[:foreign_key].id.stringify }})
+        foreign_key = _nested_{{assoc_name.id}}_key
         return if foreign_key == @_{{assoc_name.id}}_nested_parent_key || foreign_key == @_{{assoc_name.id}}_nested_parent_saved_key
         @_{{assoc_name.id}}_nested_parent_error = nil
       end
@@ -519,8 +599,8 @@ module Grant::NestedAttributes
         assignable = {} of String => Grant::Columns::Type
         attrs.each { |key, value| assignable[key] = value unless key == "id" || key == "_destroy" }
         link = @_{{assoc_name.id}}_nested_link
-        key_before = read_attribute({{ foreign_key }})
-        key_before = link.key_before if link && Grant::NestedAttributes::Ownership.gives_back?(link.link, !key_before.nil?)
+        key_before = _nested_{{assoc_name.id}}_key.to_a
+        key_before = link.key_before if link && link.gives_back?(key_before)
         displaced = false
 
         current = self.{{assoc_name.id}}
@@ -528,9 +608,9 @@ module Grant::NestedAttributes
           # A parent that an earlier save destroyed is gone. The foreign key
           # may name another one by now.
           loaded_associations.delete({{ assoc_name.stringify }})
-          current = read_attribute({{ relationship[:foreign_key].id.stringify }}).nil? ? nil : self.{{assoc_name.id}}
+          current = _nested_{{assoc_name.id}}_key.any?(Nil) ? nil : self.{{assoc_name.id}}
         end
-        if current && (update_only || (id && current.primary_key_value.to_s == id.to_s))
+        if current && (update_only || (id && Grant::NestedAttributes.key_text(current) == id.to_s))
           self.{{assoc_name.id}} = current
           @_{{assoc_name.id}}_nested_parent = current
           if destroy_requested && current.new_record?
@@ -543,7 +623,7 @@ module Grant::NestedAttributes
             current._grant_submit(assignable)
           end
         elsif id
-          raise Grant::RecordNotFound.new("Couldn't find {{ target_class.id }} with #{{{ target_class.id }}.primary_name}=#{id} for #{self.class.name} with #{self.class.primary_name}=#{primary_key_value}")
+          raise Grant::RecordNotFound.new("Couldn't find {{ target_class.id }} with #{Grant::NestedAttributes.key_names({{ target_class.id }}).join('-')}=#{id} for #{self.class.name} with #{Grant::NestedAttributes.key_names(self.class).join('-')}=#{Grant::NestedAttributes.key_text(self)}")
         elsif !destroy_requested && !(update_only && persisted?)
           parent = {{target_class.id}}.new
           parent.set_attributes(assignable)
@@ -552,12 +632,12 @@ module Grant::NestedAttributes
           displaced = true
         elsif update_only || attrs.has_key?("id")
           @_{{assoc_name.id}}_nested_parent_error = destroy_requested ? "Nested record is not associated with this record" : Grant::NestedAttributes::NOTHING_TO_UPDATE
-          foreign_key = read_attribute({{ relationship[:foreign_key].id.stringify }})
+          foreign_key = _nested_{{assoc_name.id}}_key
           @_{{assoc_name.id}}_nested_parent_key = foreign_key
           @_{{assoc_name.id}}_nested_parent_saved_key = foreign_key
         end
         now = Grant::NestedAttributes::Ownership.after_submission(link.try(&.link) || Grant::NestedAttributes::Ownership::Link::Caller, displaced)
-        @_{{assoc_name.id}}_nested_link = now.caller? ? nil : Grant::NestedAttributes::SubmittedLink.new(now, key_before)
+        @_{{assoc_name.id}}_nested_link = now.caller? ? nil : Grant::NestedAttributes::SubmittedLink.new(now, key_before, _nested_{{assoc_name.id}}_key.to_a)
       end
     {% elsif assoc_type == :has_many || assoc_type == :has_one %}
       {% if options[:update_only] %}
@@ -585,13 +665,21 @@ module Grant::NestedAttributes
         {% if assoc_type == :has_many %}
           found = self.{{assoc_name.id}}.records_for_ids(keys)
         {% else %}
-          foreign_key = self.class._{{assoc_name.id}}_association_meta[:foreign_key]
+          {% unless composite %}
+            foreign_key = self.class._{{assoc_name.id}}_association_meta[:foreign_key]
+          {% end %}
           found = if association_loaded?({{ assoc_name.stringify }})
                     [self.{{ assoc_name.id }}].compact
+                  {% if composite %}
+                  else
+                    Grant::CompositeAssociation.children_named(self, {{ target_class }}, {{ foreign_keys }}, {{ primary_keys }},
+                      Grant::Associations.__composite_scope_proc({{ relationship[:scope] }}, {{ target_class }}), keys)
+                  {% else %}
                   elsif key = read_attribute(self.class.primary_name)
                     Grant::AssociationLoader.where_in({{target_class.id}}.where(foreign_key, :eq, key), {{target_class.id}}.primary_name, keys).select
                   else
                     [] of {{target_class.id}}
+                  {% end %}
                   end
         {% end %}
         by_id = {} of String => {{target_class.id}}
@@ -604,12 +692,12 @@ module Grant::NestedAttributes
             # Singular ID updates historically used the persisted fields.
             member.restore_attributes if isolated && member.changed?
           {% end %}
-          by_id[record.primary_key_value.to_s] = member
+          by_id[Grant::NestedAttributes.key_text(record)] = member
         end
         return by_id unless assigning
         missing = keys.reject { |key| by_id.has_key?(key.to_s) }
         unless missing.empty? || {{ options[:update_only] || false }}
-          raise Grant::RecordNotFound.new("Couldn't find {{ target_class.id }} with #{{{ target_class.id }}.primary_name}=#{missing.join(", ")} for #{self.class.name} with #{self.class.primary_name}=#{primary_key_value}")
+          raise Grant::RecordNotFound.new("Couldn't find {{ target_class.id }} with #{Grant::NestedAttributes.key_names({{ target_class.id }}).join('-')}=#{missing.join(", ")} for #{self.class.name} with #{Grant::NestedAttributes.key_names(self.class).join('-')}=#{Grant::NestedAttributes.key_text(self)}")
         end
         by_id
       end
@@ -644,12 +732,17 @@ module Grant::NestedAttributes
                           end
           nested_record.set_attributes(entry.assignable)
 
-          if !submitted_id && !owner.new_record? && owner.id
-            nested_record.set_attributes({owner.class._{{ assoc_name.id }}_association_meta[:foreign_key] => owner.id.to_s})
-          elsif owner.new_record? && owner._grant_nested_saves_enabled?
+          {% if composite %}
+            Grant::CompositeAssociation.give_key(nested_record, {{ foreign_keys }}, Grant::CompositeAssociation.key_values(owner, {{ primary_keys }})) unless submitted_id || owner.new_record?
+          {% else %}
+            if !submitted_id && !owner.new_record? && owner.id
+              nested_record.set_attributes({owner.class._{{ assoc_name.id }}_association_meta[:foreign_key] => owner.id.to_s})
+            end
+          {% end %}
+          if owner.new_record? && owner._grant_nested_saves_enabled?
             if association = Grant::AssociationRegistry.get(owner.class.name, {{assoc_name.stringify}})
               if association[:type] == :has_many || association[:type] == :has_one
-                nested_record._grant_skip_nested_owner_foreign_key_validation(association[:foreign_key])
+                association[:foreign_key].split(',') { |column| nested_record._grant_skip_nested_owner_foreign_key_validation(column) }
               end
             end
           end
@@ -715,9 +808,11 @@ module Grant::NestedAttributes
         update_only: {{ options[:update_only] || false }}
       }
 
-      # Get foreign key from association metadata
-      foreign_key_name = self.class._{{assoc_name.id}}_association_meta[:foreign_key]
-      assoc_type = self.class._{{assoc_name.id}}_association_meta[:type]
+      {% unless composite %}
+        # Get foreign key from association metadata
+        foreign_key_name = self.class._{{assoc_name.id}}_association_meta[:foreign_key]
+        assoc_type = self.class._{{assoc_name.id}}_association_meta[:type]
+      {% end %}
       indexed = Grant::AssociationRegistry.reflection(self.class.name, {{ assoc_name.stringify }}).try(&.options["index_errors"]?) == "true"
 
       left = 0_u32
@@ -764,10 +859,18 @@ module Grant::NestedAttributes
                      end
             if record
               record.set_attributes(entry.assignable)
-              if record.new_record? && (assoc_type == :has_many || assoc_type == :has_one) && self.id
-                record.set_attributes({foreign_key_name => self.id.to_s})
-              end
-              if record.new_record? || record.changed?
+              has_key = true
+              {% if composite %}
+                has_key = Grant::CompositeAssociation.give_key(record, {{ foreign_keys }}, Grant::CompositeAssociation.key_values(self, {{ primary_keys }})) if record.new_record?
+              {% else %}
+                if record.new_record? && (assoc_type == :has_many || assoc_type == :has_one) && self.id
+                  record.set_attributes({foreign_key_name => self.id.to_s})
+                end
+              {% end %}
+              if !has_key
+                self.errors << Grant::Error.new("{{ assoc_name.id }}", Grant::NestedAttributes::INCOMPLETE_KEY)
+                success = false
+              elsif record.new_record? || record.changed?
                 if record.save
                   changed_association = true
                 else
