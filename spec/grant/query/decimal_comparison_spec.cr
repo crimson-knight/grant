@@ -413,6 +413,19 @@ describe "#update_counters" do
     stored_fee.first.should eq({nil, nil})
   end
 
+  it "gives an empty balance its first currency inside a scope with OR" do
+    QuoteItem.create!(id: 3_i64)
+    either = QuoteItem.where(id: 3_i64).or(id: 99_i64)
+    either.scoping do
+      QuoteItem.update_counters(3_i64, {:fee => Grant::Money.new("1", "EUR")}).should eq(1)
+      expect_raises(ArgumentError, "cannot add USD to fee in EUR") do
+        QuoteItem.update_counters(3_i64, {:fee => Grant::Money.new("1", "USD")})
+      end
+    end
+    QuoteItem.find!(3_i64).fee.should eq(Grant::Money.new("1", "EUR"))
+    QuoteItem.find!(1_i64).fee.should eq(Grant::Money.new("5", "USD"))
+  end
+
   context "at the boundary of one id slice" do
     it "applies the delta once when exactly one row matches the first 10000 ids" do
       ids = Array(Int64).new(10_000_u16, 1_i64)

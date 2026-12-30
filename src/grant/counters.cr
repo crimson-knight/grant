@@ -110,9 +110,9 @@ module Grant::Counters
     # Runs every batch of one call. A later batch can still refuse a different
     # currency, so several batches with Money share a savepoint: the earlier
     # ones roll back even if the caller rescues inside a transaction.
-    private def __write_counter_batches(several : Bool, counters : Hash(K, T), &block : -> Int64) : Int64 forall K, T
-      return block.call unless several && counters.each_value.any?(Grant::Money)
-      transaction(requires_new: true) { block.call } || raise Grant::ErrorBase.new("Money update rolled back")
+    private def __write_counter_batches(several : Bool, counters : Hash(K, T), & : -> Int64) : Int64 forall K, T
+      return yield unless several && counters.each_value.any?(Grant::Money)
+      transaction(requires_new: true) { yield } || raise Grant::ErrorBase.new("Money update rolled back")
     end
 
     private def __counter_key_columns : Array(String)

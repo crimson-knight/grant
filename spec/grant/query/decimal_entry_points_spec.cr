@@ -52,7 +52,7 @@ private def road_shop : RoadShop
   RoadShop.find!(1_i64)
 end
 
-private def road_ids(query) : Array(Int64)
+private def road_ids(query : Grant::Query::Builder(RoadItem)) : Array(Int64)
   query.to_a.compact_map(&.id).sort!
 end
 
@@ -66,7 +66,7 @@ end
 private def walked(& : Proc(RoadItem, Nil) ->) : Array(Int64)
   seen = [] of Int64
   yield ->(item : RoadItem) do
-    seen << item.id.not_nil!
+    seen << item.id!
     raise "the walk repeats its rows: #{seen}" if seen.size > ROAD_AMOUNTS.size
   end
   seen
@@ -193,6 +193,8 @@ describe "an amount on every road to its column on #{CURRENT_ADAPTER}" do
   end
 
   it "gives the amounts as the keys of a group" do
-    RoadItem.group(:price).count.as(Hash).keys.map(&.to_s).sort!.should eq(["0.20", "1.50", "20.00", "2000.00"])
+    groups = RoadItem.group(:price).count
+    fail "expected a count for each price" unless groups.is_a?(Hash)
+    groups.keys.map(&.to_s).sort!.should eq(["0.20", "1.50", "20.00", "2000.00"])
   end
 end
