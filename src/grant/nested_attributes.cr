@@ -1,4 +1,5 @@
 require "./nested_attributes/entry"
+require "./nested_attributes/parent_choice"
 
 # Improved nested attributes implementation with explicit types
 module Grant::NestedAttributes
@@ -123,6 +124,8 @@ module Grant::NestedAttributes
   # as `posts.title`, or `posts[0].title` when the association has `index_errors:
   # true`. A `belongs_to` parent is built or updated in memory and saved before
   # this record, through the association's autosave.
+  # A `belongs_to` accepts one parent after filtering. A second hash raises
+  # `ArgumentError` before either hash replaces the current submission.
   macro accepts_nested_attributes_for(association, **options)
     {%
       # Extract association name and class from the declaration
@@ -162,7 +165,8 @@ module Grant::NestedAttributes
       {% end %}
     end
 
-    # Generate the attributes setter method
+    # Sets the submitted records. A second accepted belongs_to hash raises
+    # ArgumentError and preserves the previous submission.
     def {{ assoc_name.id }}_attributes=(attributes)
       @_has_nested_attributes = true
 
@@ -195,6 +199,11 @@ module Grant::NestedAttributes
         raise ArgumentError.new("Nested attributes must be an Array, Hash, or NamedTuple")
       end
 
+      {% if assoc_type == :belongs_to %}
+        if processed_attrs.size > 1
+          raise ArgumentError.new("Maximum 1 record is allowed. Got #{processed_attrs.size} records instead.")
+        end
+      {% end %}
       entries = Grant::NestedAttributes::Entry.submission(processed_attrs)
       {% if assoc_type == :belongs_to %}
         # A filtered parent leaves the current assignment in force. An
@@ -217,16 +226,9 @@ module Grant::NestedAttributes
       @[YAML::Field(ignore: true)]
       @_{{ assoc_name.id }}_nested_parent_error : Grant::NestedAttributes::MissingParent?
 
-      # The parent that took submitted attributes last. It is saved also when
-      # the association was declared with `autosave: false`.
       @[JSON::Field(ignore: true)]
       @[YAML::Field(ignore: true)]
-      @_{{ assoc_name.id }}_nested_parent : {{ target_class.id }}?
-
-      # An empty replacement gives autosave its original target back.
-      @[JSON::Field(ignore: true)]
-      @[YAML::Field(ignore: true)]
-      @_{{ assoc_name.id }}_before_submission : {{ target_class.id }}?
+      @_{{ assoc_name.id }}_parent_choice : Grant::NestedAttributes::ParentChoice({{ target_class.id }})?
 
       # A parent is built or updated in memory; the association's autosave
       # validates and saves it before this record. A parent that took no
@@ -238,7 +240,7 @@ module Grant::NestedAttributes
 
       private def _autosave_off_{{ assoc_name.id }}? : Bool
         return false unless previous_def
-        nested_parent = @_{{ assoc_name.id }}_nested_parent
+        nested_parent = @_{{ assoc_name.id }}_parent_choice.try(&.staged)
         nested_parent.nil? || !nested_parent.same?(_autosave_record_{{ assoc_name.id }})
       end
 
@@ -251,6 +253,7 @@ module Grant::NestedAttributes
       # takes the place of one that submitted attributes did not find.
       def {{ assoc_name.id }}=(parent : {{ setter.args.first.restriction }}) : Nil
         @_{{ assoc_name.id }}_nested_parent_error = nil
+        @_{{ assoc_name.id }}_parent_choice = nil
         previous_def
       end
 
@@ -265,41 +268,30 @@ module Grant::NestedAttributes
           super
         {% end %}
         @_nested_attributes_data.try(&.delete({{ assoc_name.stringify }}))
-        @_{{ assoc_name.id }}_nested_parent = nil
-        @_{{ assoc_name.id }}_before_submission = nil
+        @_{{ assoc_name.id }}_parent_choice = nil
         @_{{ assoc_name.id }}_nested_parent_error = nil
       end
 
-      # Only `previous_def` writes the foreign key for this record's own save.
-      # What is new before it came from the caller.
+      # A rollback restores columns before callbacks. Reapply only choices
+      # made after that snapshot, keeping the current form and its error.
       private def _autosave_before_save_{{ assoc_name.id }} : Nil
         _forget_nested_{{ assoc_name.id }}_error_if_replaced
-        staged = @_{{ assoc_name.id }}_nested_parent
-        original = @_{{ assoc_name.id }}_before_submission
-        if staged && staged.same?(_autosave_record_{{ assoc_name.id }}) && (original || staged.new_record?)
-          if state = Grant::Transaction.current_state_for?({{ target_class }}.transaction_adapter)
-            state.list_of_record_rollback_actions << Proc(Nil).new do
-              if staged.same?(@_{{ assoc_name.id }}_nested_parent) && staged.same?(_autosave_record_{{ assoc_name.id }})
-                @_{{ assoc_name.id }}_before_submission = original
-              end
+        choice = @_{{ assoc_name.id }}_parent_choice
+        loaded = association_loaded?({{ assoc_name.stringify }})
+        parent = _autosave_record_{{ assoc_name.id }}
+        previous_def
+        row = Grant::Transaction.current_state_for?({{ target_class }}.transaction_adapter)
+        owner = Grant::Transaction.current_state_for?(self.class.transaction_adapter)
+        Grant::NestedAttributes::ParentChoice({{ target_class.id }}).saved(choice, parent, row, owner) do
+          if association_loaded?({{ assoc_name.stringify }})
+            current = _autosave_record_{{ assoc_name.id }}
+            unless loaded && parent.same?(current) && row.same?(owner)
+              latest, error = @_{{ assoc_name.id }}_parent_choice, @_{{ assoc_name.id }}_nested_parent_error
+              self.{{ assoc_name.id }} = current
+              @_{{ assoc_name.id }}_parent_choice, @_{{ assoc_name.id }}_nested_parent_error = latest, error
             end
-
-            # Column snapshots run after the action above. Reapply a later
-            # assignment or cancellation only once the owner has its key back.
-            Grant::Transaction.enqueue_pending_callback(Proc(Nil).new { }, Proc(Nil).new do
-              if association_loaded?({{ assoc_name.stringify }})
-                current = _autosave_record_{{ assoc_name.id }}
-                if !staged.same?(current)
-                  self.{{ assoc_name.id }} = current
-                elsif !staged.same?(@_{{ assoc_name.id }}_nested_parent)
-                  self.{{ assoc_name.id }} = original
-                end
-              end
-            end)
           end
         end
-        previous_def
-        @_{{ assoc_name.id }}_before_submission = nil
         if (error = @_{{ assoc_name.id }}_nested_parent_error) && error.message
           saved_key, message = error.saved_key, error.message
           if state = Grant::Transaction.current_state_for?(self.class.transaction_adapter)
@@ -337,16 +329,12 @@ module Grant::NestedAttributes
 
       private def assign_nested_{{ assoc_name.id }}_parent(entry : Grant::NestedAttributes::Entry?) : Nil
         @_{{ assoc_name.id }}_nested_parent_error = nil
-        staged = @_{{ assoc_name.id }}_nested_parent
-        # Parent autosave can finish without the nested after_save callback.
-        original = @_{{ assoc_name.id }}_before_submission
-        replacing = staged && staged.same?(_autosave_record_{{ assoc_name.id }}) && (staged.new_record? || !original.nil?)
+        choice = @_{{ assoc_name.id }}_parent_choice
         unless entry
-          if replacing
-            self.{{ assoc_name.id }} = @_{{ assoc_name.id }}_before_submission
-            @_{{ assoc_name.id }}_before_submission = nil
+          if choice && association_loaded?({{ assoc_name.stringify }})
+            self.{{ assoc_name.id }} = choice.cancel
+            @_{{ assoc_name.id }}_parent_choice = choice
           end
-          @_{{ assoc_name.id }}_nested_parent = nil
           return
         end
         attrs = entry.attributes
@@ -362,12 +350,17 @@ module Grant::NestedAttributes
           reset_association({{ assoc_name.stringify }})
           current = read_attribute({{ relationship[:foreign_key].id.stringify }}).nil? ? nil : self.{{ assoc_name.id }}
         end
+        unless choice && current.same?(choice.staged)
+          choice = Grant::NestedAttributes::ParentChoice({{ target_class.id }}).new(current)
+        end
         if current && (update_only || (id && current.primary_key_value.to_s == id.to_s))
-          @_{{ assoc_name.id }}_before_submission = current unless replacing
-          current = original if replacing && original && !destroy_requested && !current.new_record?
+          original = choice.target
+          if original && !destroy_requested && !current.new_record? && original.primary_key_value == current.primary_key_value
+            current = original
+          end
           current = current.clone
-          self.{{ assoc_name.id }} = current
-          @_{{ assoc_name.id }}_nested_parent = current
+          self.{{ assoc_name.id }} = choice.stage(current)
+          @_{{ assoc_name.id }}_parent_choice = choice
           if destroy_requested && current.new_record?
             self.{{ assoc_name.id }} = nil
           elsif destroy_requested
@@ -379,11 +372,10 @@ module Grant::NestedAttributes
         elsif id
           raise Grant::RecordNotFound.new("Couldn't find {{ target_class.id }} with #{{{ target_class.id }}.primary_name}=#{id} for #{self.class.name} with #{self.class.primary_name}=#{primary_key_value}")
         elsif !destroy_requested && !(update_only && persisted?)
-          @_{{ assoc_name.id }}_before_submission = current unless replacing
           parent = {{ target_class.id }}.new
           parent.set_attributes(entry.assignable)
-          self.{{ assoc_name.id }} = parent
-          @_{{ assoc_name.id }}_nested_parent = parent
+          self.{{ assoc_name.id }} = choice.stage(parent)
+          @_{{ assoc_name.id }}_parent_choice = choice
         elsif update_only || attrs.has_key?("id")
           message = destroy_requested ? "Nested record is not associated with this record" : "Associated record not found for update_only nested attributes"
           foreign_key = read_attribute({{ relationship[:foreign_key].id.stringify }})
