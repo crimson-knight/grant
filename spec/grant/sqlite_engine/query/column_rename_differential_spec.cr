@@ -77,7 +77,6 @@ module ColumnRenameForms
     "view-right-join"      => "unsupported SQL: RIGHT JOIN in view v",
     "update-row-select"    => "unsupported SQL: row-value subquery in a SET clause in trigger x",
     "up-target-expr-index" => "error in trigger x: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint",
-    "rowid-upsert"         => "error in trigger x: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint",
   }
 
   # Forms Grant renames where C refuses or keeps the old name, with the one

@@ -196,6 +196,7 @@ module Grant::SQLiteEngine::Query
       @list_of_clauses.find(&.index_rule.same?(rule)) || @list_of_clauses.find(&.untargeted?)
     end
 
+    # collar: none, the INSERT compiler uses it in automatic_index_differential_spec.cr
     def self.compile(table : WriteTable, upserts : Array(SQL::Upsert), target_name : String) : UpsertPlan?
       return if upserts.empty?
       info = table.table_info
@@ -206,32 +207,23 @@ module Grant::SQLiteEngine::Query
           raise SQLError.new("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint")
         end
         rowid_target = false
-        rule = nil.as(IndexRule?)
+        rule = nil
         if targets
           names = targets.map do |term|
             expression = term.expression
-            collation = nil.as(String?)
-            while expression.is_a?(SQL::Collate)
-              collation ||= expression.collation.value
+            collation = nil
+            if expression.is_a?(SQL::Collate)
+              collation = expression.collation.value
               expression = expression.operand
             end
             unless expression.is_a?(SQL::ColumnReference)
               raise SQLError.new("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint")
             end
+            check_target_name(info, expression)
             {expression.column.value, collation}
           end
-          if names.size == 1 && (alias_index = info.rowid_alias) && upsert.target_where.nil? &&
-             info.list_of_column_names[alias_index].compare(names[0][0], case_insensitive: true) == 0
-            rowid_target = true
-          elsif table.without_rowid? && upsert.target_where.nil? && names.all? { |name| name[1].nil? } &&
-                names.map(&.[0].downcase).sort! == table.definition.list_of_primary_key_columns.map(&.downcase).sort!
-            # A WITHOUT ROWID table's PRIMARY KEY is its own key, checked as
-            # the rowid is.
-            rowid_target = true
-          else
-            rule = table.list_of_indexes.find { |candidate| UpsertPlan.matches?(candidate, info, names, upsert.target_where) }
-            raise SQLError.new("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint") unless rule
-          end
+          rule = find_conflict_target(table, names, upsert.target_where)
+          rowid_target = rule.nil?
         end
         assignments = upsert.assignments.try { |list| AssignmentList.compile(info, list, generated) }
         UpsertClause.new(targets.nil?, rowid_target, rule, assignments, upsert.where, target_name)
@@ -239,18 +231,73 @@ module Grant::SQLiteEngine::Query
       new(clauses)
     end
 
+    # SQLite resolves each name of a target before it looks for a key. A name
+    # in double quotes that names no column is a text there.
+    # collar: none, UpsertPlan.compile uses it in automatic_index_differential_spec.cr
+    private def self.check_target_name(table_info : TableInfo, reference : SQL::ColumnReference) : Nil
+      name = reference.column.value
+      return if reference.table || reference.column.text.starts_with?('"') || table_info.column_index(name)
+      return if !table_info.without_rowid? && RowidName.rowid?(table_info, name)
+      return if SQL::Name.same?(name, "true") || SQL::Name.same?(name, "false")
+      raise SQLError.new("no such column: #{name}")
+    end
+
+    # sqlite3UpsertAnalyzeTarget: the rowid by a bare name, else the first
+    # unique key whose terms match. Nil denotes the rowid or the primary tree
+    # of a WITHOUT ROWID table. The target's WHERE counts for a partial index
+    # and is left aside for every other key.
+    # collar: none, UpsertPlan.compile uses it in automatic_index_differential_spec.cr
+    private def self.find_conflict_target(table : WriteTable, names : Array({String, String?}), predicate : SQL::Expression?) : IndexRule?
+      table_info = table.table_info
+      return if names.size == 1 && names[0][1].nil? && names_rowid?(table_info, names[0][0])
+      table.list_of_rules_in_check_order.each do |candidate|
+        if candidate
+          return candidate if UpsertPlan.matches?(candidate, table_info, names, predicate)
+        elsif comparator = table.layout.comparator
+          return if target_terms_match?(table_info, names, table.layout.list_of_primary_key_positions, comparator)
+        end
+      end
+      raise SQLError.new("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint")
+    end
+
+    # collar: none, find_conflict_target uses it in automatic_index_differential_spec.cr
+    private def self.names_rowid?(table_info : TableInfo, name : String) : Bool
+      if position = table_info.rowid_alias
+        return true if SQL::Name.same?(table_info.list_of_column_names[position], name)
+      end
+      !table_info.without_rowid? && RowidName.rowid?(table_info, name)
+    end
+
+    # collar: none, find_conflict_target uses it in automatic_index_differential_spec.cr
     def self.matches?(rule : IndexRule, info : TableInfo, names : Array({String, String?}), where : SQL::Expression?) : Bool
       return false unless rule.unique?
       layout = rule.layout
       return false unless layout.key_count == names.size
-      return false unless (rule.where.nil? && where.nil?) || (where && rule.where.try(&.to_sql) == where.to_sql)
-      names.all? do |name, collation|
-        position = info.column_index(name)
-        next false unless position
-        offset = layout.list_of_key_positions.index(position)
-        next false unless offset
-        collation.nil? || layout.comparator.list_of_key_columns[offset].collation == Collation.named(collation)
+      index_where = rule.where
+      return false if index_where && index_where.to_sql != where.try(&.to_sql)
+      target_terms_match?(info, names, layout.list_of_key_positions, layout.comparator)
+    end
+
+    # sqlite3UpsertAnalyzeTarget checks both directions, including repeated
+    # columns. SQLite reads the column that aliases the rowid as the rowid, so
+    # a key that holds it matches no target.
+    # collar: none, find_conflict_target and matches? use it in automatic_index_differential_spec.cr
+    private def self.target_terms_match?(table_info : TableInfo, names : Array({String, String?}), positions : Array(Int32),
+                                         comparator : KeyComparator) : Bool
+      return false unless positions.size == names.size
+      return false if (rowid_alias = table_info.rowid_alias) && positions.includes?(rowid_alias)
+      covered = Set(UInt16).new
+      positions.each_with_index do |position, offset|
+        matched = false
+        names.each_with_index do |(name, collation), target|
+          next unless table_info.column_index(name) == position
+          next if collation && comparator.list_of_key_columns[offset].collation != Collation.named?(collation)
+          covered << target.to_u16
+          matched = true
+        end
+        return false unless matched
       end
+      covered.size == names.size
     end
   end
 

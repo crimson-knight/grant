@@ -1543,7 +1543,7 @@ module Grant::SQLiteEngine::Query
         return if position == IndexLayout::EXPRESSION
         return unless comparator.list_of_key_columns[term].collation == parent_info.list_of_collations[position]
         column_name = parent_info.list_of_column_names[position]
-        offset = names.index { |name| name.compare(column_name, case_insensitive: true) == 0 }
+        offset = names.index { |name| SQL::Name.same?(name, column_name) }
         return unless offset
         offsets << offset.to_u16
       end

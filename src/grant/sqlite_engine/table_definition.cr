@@ -15,6 +15,8 @@ module Grant::SQLiteEngine
     # as given (sqlite3EndTable sets SQLITE_AFF_BLOB for COLTYPE_ANY).
     property affinity : Affinity
     property? primary_key = false
+    # A column-level UNIQUE blocks DROP before table constraints are reparsed.
+    property? unique = false
     property? primary_key_descending = false
     property? not_null = false
     property generated = Generated::None
@@ -59,7 +61,9 @@ module Grant::SQLiteEngine
     # The key terms of each entry of `list_of_unique_constraints`, with the
     # COLLATE and DESC written for each column.
     getter list_of_unique_constraint_terms = [] of Array(IndexDefinition::KeyTerm)
-    @list_of_written_constraints = [] of {Array(String), Array(IndexDefinition::KeyTerm), Bool}
+    # One-based automatic index number, including a UNIQUE promoted to PRIMARY KEY.
+    getter primary_index_number : UInt32?
+    @list_of_written_constraints = [] of {Array(String), Array(IndexDefinition::KeyTerm), Bool, SQL::ConflictResolution?}
     # True when the INTEGER PRIMARY KEY is declared AUTOINCREMENT.
     getter? autoincrement = false
     getter? without_rowid = false
@@ -114,6 +118,7 @@ module Grant::SQLiteEngine
     # WITHOUT ROWID table drops a column repeated with the same collation
     # (convertToWithoutRowidTable, "PRIMARY KEY(a,b,a)" is "PRIMARY
     # KEY(a,b)").
+    # collar: none, the record layout uses it in automatic_index_spec.cr
     def primary_key_positions : Array(Int32)
       positions = (0...@list_of_primary_key_columns.size).to_a
       return positions unless @without_rowid
@@ -122,7 +127,7 @@ module Grant::SQLiteEngine
         name = @list_of_primary_key_columns[position]
         collation = primary_key_collation(position)
         repeated = kept.any? do |earlier|
-          @list_of_primary_key_columns[earlier].compare(name, case_insensitive: true) == 0 &&
+          SQL::Name.same?(@list_of_primary_key_columns[earlier], name) &&
             primary_key_collation(earlier).compare(collation, case_insensitive: true) == 0
         end
         kept << position unless repeated
@@ -132,7 +137,7 @@ module Grant::SQLiteEngine
 
     # Index of the column named *column_name* (case-insensitive), or nil.
     def column_index(column_name : String) : Int32?
-      @list_of_columns.index { |column| column.column_name.compare(column_name, case_insensitive: true) == 0 }
+      @list_of_columns.index { |column| SQL::Name.same?(column.column_name, column_name) }
     end
 
     private def column_definition : Nil
@@ -184,17 +189,18 @@ module Grant::SQLiteEngine
 
     # PRIMARY KEY, NOT NULL, NULL and UNIQUE. Returns false when the next
     # constraint is another kind.
+    # collar: none, column_constraint uses it in automatic_index_spec.cr
     private def key_or_null_constraint(column : ColumnDefinition) : Bool
       if skip_keyword("PRIMARY")
         expect_keyword("KEY")
         column.primary_key = true
         column.primary_key_descending = true if skip_keyword("DESC")
         skip_keyword("ASC")
-        conflict_clause
+        action = conflict_clause
         @autoincrement = true if skip_keyword("AUTOINCREMENT")
         @list_of_primary_key_columns = [column.column_name]
         @list_of_primary_key_collations = [nil] of String?
-        add_unique_constraint([column.column_name], [IndexDefinition::KeyTerm.new(column.column_name, nil, column.primary_key_descending?)], primary: true)
+        add_unique_constraint([column.column_name], [IndexDefinition::KeyTerm.new(column.column_name, nil, column.primary_key_descending?)], action, primary: true)
       elsif skip_keyword("NOT")
         expect_keyword("NULL")
         column.not_null = true
@@ -202,8 +208,8 @@ module Grant::SQLiteEngine
       elsif skip_keyword("NULL")
         conflict_clause
       elsif skip_keyword("UNIQUE")
-        conflict_clause
-        add_unique_constraint([column.column_name], [IndexDefinition::KeyTerm.new(column.column_name, nil)])
+        column.unique = true
+        add_unique_constraint([column.column_name], [IndexDefinition::KeyTerm.new(column.column_name, nil)], conflict_clause)
       else
         return false
       end
@@ -332,6 +338,7 @@ module Grant::SQLiteEngine
       end
     end
 
+    # collar: none, table_constraints uses it in automatic_index_spec.cr
     private def table_constraint : Nil
       if skip_keyword("CONSTRAINT")
         name_token
@@ -342,7 +349,7 @@ module Grant::SQLiteEngine
       if skip_keyword("PRIMARY")
         expect_keyword("KEY")
         columns, collations, terms = indexed_columns
-        conflict_clause
+        action = conflict_clause
         @list_of_primary_key_columns = columns
         @list_of_primary_key_collations = collations
         if columns.size == 1
@@ -350,11 +357,10 @@ module Grant::SQLiteEngine
             @list_of_columns[index].primary_key = true
           end
         end
-        add_unique_constraint(columns, terms, primary: true)
+        add_unique_constraint(columns, terms, action, primary: true)
       elsif skip_keyword("UNIQUE")
         columns, _collations, terms = indexed_columns
-        conflict_clause
-        add_unique_constraint(columns, terms)
+        add_unique_constraint(columns, terms, conflict_clause)
       elsif skip_keyword("CHECK")
         skip_parenthesized
       elsif skip_keyword("FOREIGN")
@@ -397,24 +403,32 @@ module Grant::SQLiteEngine
 
     # PRIMARY KEY and UNIQUE constraints in the order written; the automatic
     # indexes are settled once the whole statement is read.
-    private def add_unique_constraint(columns : Array(String), terms : Array(IndexDefinition::KeyTerm), *, primary : Bool = false) : Nil
-      @list_of_written_constraints << {columns, terms, primary}
+    private def add_unique_constraint(columns : Array(String), terms : Array(IndexDefinition::KeyTerm),
+                                      action : SQL::ConflictResolution?, *, primary : Bool = false) : Nil
+      @list_of_written_constraints << {columns, terms, primary, action}
     end
 
-    # SQLite skips an automatic index whose columns repeat an earlier one
-    # (sqlite3CreateIndex), and numbers the rest in order.
-    private def add_automatic_index(columns : Array(String), terms : Array(IndexDefinition::KeyTerm)) : Nil
-      lowered = columns.map(&.downcase)
-      return if @list_of_unique_constraints.any? { |existing| existing.map(&.downcase) == lowered }
+    # collar: none, resolve_rowid_alias uses it in automatic_index_spec.cr
+    private def add_automatic_index(list_of_keys : Array(SQL::AutomaticKey), columns : Array(String),
+                                    terms : Array(IndexDefinition::KeyTerm), primary : Bool, action : SQL::ConflictResolution?) : Nil
+      resolved = columns.map_with_index do |column, offset|
+        position = column_index(column)
+        declared = position ? @list_of_columns[position].collation : "BINARY"
+        SQL::AutomaticKey.term(column, terms[offset].collation, declared)
+      end
+      number = SQL::AutomaticKey.new(resolved, action).retain(list_of_keys) || raise SchemaError.new(SQL::AutomaticKey::CONFLICT)
+      @primary_index_number = number if primary
+      return if number <= @list_of_unique_constraints.size
       @list_of_unique_constraints << columns
       @list_of_unique_constraint_terms << terms
     end
 
-    private def conflict_clause : Nil
+    # collar: none, the constraint parser uses it in automatic_index_spec.cr
+    private def conflict_clause : SQL::ConflictResolution?
       return unless current_keyword?("ON") && peek_keyword?("CONFLICT")
       advance
       advance
-      advance
+      SQL::ConflictResolution.parse?(advance.text)
     end
 
     private def table_options : Nil
@@ -444,16 +458,25 @@ module Grant::SQLiteEngine
     # same column keeps its automatic index; in a WITHOUT ROWID table the
     # key's index is made only at the end of the statement
     # (convertToWithoutRowidTable), after every UNIQUE constraint.
+    # collar: none, TableDefinition.parse uses it in automatic_index_spec.cr
     private def resolve_rowid_alias : Nil
       written = @list_of_written_constraints
       candidate = integer_primary_key_candidate
       if candidate && !@without_rowid
         @rowid_alias_index = candidate
-        written = written.reject { |_columns, _terms, primary| primary }
+        written = written.reject(&.[2])
       elsif candidate
-        written = written.reject { |_columns, _terms, primary| primary } + written.select { |_columns, _terms, primary| primary }
+        written = written.reject(&.[2]) + written.select(&.[2])
       end
-      written.each { |columns, terms, _primary| add_automatic_index(columns, terms) }
+      list_of_keys = [] of SQL::AutomaticKey
+      written.each do |columns, terms, primary, action|
+        if candidate && primary
+          # convertToWithoutRowidTable rebuilds the alias from the column.
+          @list_of_primary_key_collations[0] = nil
+          terms = [IndexDefinition::KeyTerm.new(columns.first, nil, terms.first.descending)]
+        end
+        add_automatic_index(list_of_keys, columns, terms, primary, action)
+      end
     end
 
     # The position of the one column a PRIMARY KEY names when its declared
