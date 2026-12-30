@@ -22,7 +22,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # The column of *entry* that *expression* is, the rowid by its alias.
-    def self.column_of(expression : Expr, entry : Compiler::FromEntry) : Int32?
+    def self.column_of(expression : Expr, entry : FromEntry) : Int32?
       if expression.is_a?(ColumnExpr)
         expression.column if expression.slot == entry.slot
       elsif expression.is_a?(RowidExpr) && expression.slot == entry.slot
@@ -381,15 +381,15 @@ module Grant::SQLiteEngine::Query
       reader = context.reader
       while reader
         clause = reader.select_clause
-        return true if clause && (clause.where || clause.having || clause.from.try(&.items.any? { |item| joins_on_a_condition?(item) }))
+        return true if clause && (clause.where || clause.having || clause.from.try(&.items.any? { |source| joins_on_a_condition?(source) }))
         reader = reader.reader
       end
       false
     end
 
     # collar: none, only may_get_conditions? calls it; partial_index_hint_spec.cr covers ON, USING and NATURAL
-    private def joins_on_a_condition?(item : SQL::FromItem) : Bool
-      !!(item.on || item.using || item.join.try(&.keywords.includes?("NATURAL")))
+    private def joins_on_a_condition?(source : SQL::FromItem) : Bool
+      !!(source.on || source.using || source.join.try(&.keywords.includes?("NATURAL")))
     end
 
     # The index whose leading key columns the most equality terms fix. On a

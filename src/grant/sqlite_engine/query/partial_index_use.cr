@@ -54,7 +54,7 @@ module Grant::SQLiteEngine::Query
     # - `column IS NOT NULL` is not implied by IS, IS NOT or a NULL test.
     # - `column < 5` is implied by the same comparison with the same literal.
     #   Inside an OR any operator may do, since C joins `= 5 OR < 5` to `<= 5`.
-    def self.may_imply?(term : Expr, part : SQL::Expression, entry : FromEntry, table : TableInfo, inside_or : Bool = false) : Bool
+    private def self.may_imply?(term : Expr, part : SQL::Expression, entry : FromEntry, table : TableInfo, inside_or : Bool = false) : Bool
       return true if same?(term, part, entry, table)
       if term.is_a?(LogicalExpr) && !term.conjunction?
         return {term.left, term.right}.all? do |arm|
