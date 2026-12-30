@@ -11,6 +11,19 @@ class Grant::Adapter::Pg < Grant::Adapter::Base
     Grant::TextMatching.replace_postgres_scheme(url, "#{Grant::PG::Driver::GRANT_ONLY_SCHEME}:")
   end
 
+  # :nodoc:
+  # collar: none, driver_return_spec.cr exercises this through the adapter return path.
+  def unread_result?(connection : DB::Connection) : Bool
+    connection.is_a?(Grant::PG::Connection) && connection.awaiting_ready?
+  end
+
+  # :nodoc:
+  # collar: none, driver_return_spec.cr exercises this through the adapter return path.
+  def server_transaction_state(connection : DB::Connection) : Grant::Transaction::ServerState
+    return Grant::Transaction::ServerState::Unknown if connection.closed? || unread_result?(connection)
+    transaction_open?(connection) ? Grant::Transaction::ServerState::Open : Grant::Transaction::ServerState::None
+  end
+
   def postgres? : Bool
     true
   end

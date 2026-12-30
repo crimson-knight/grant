@@ -134,7 +134,8 @@ private def should_have_failed_once(statements : Array(String), end_name : Strin
   statements.count("RELEASE SAVEPOINT mark").should eq(commit ? 0 : 1)
   statements.count("ROLLBACK TO SAVEPOINT mark").should eq(commit ? 0 : 1)
   statements.count("COMMIT").should eq(commit ? 1 : 0)
-  statements.count("ROLLBACK").should eq(1)
+  # A failed RELEASE still needs the outer rollback. The spoiled COMMIT has no live transaction.
+  statements.count("ROLLBACK").should eq(commit ? 0 : 1)
   EarlyExitDatabase.stored.should be_empty
   EarlyExitNote.adapter.active_checkouts.should eq(0)
   EarlyExitDatabase.should_be_settled

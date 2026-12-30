@@ -7,6 +7,7 @@ require "./error_translator"
 require "./placeholder_scanner"
 require "./server_version"
 require "./pool_support"
+require "./driver_transaction"
 require "../grant/advisory_lock"
 
 # The Base Adapter specifies the interface that will be used by the model
@@ -156,6 +157,20 @@ abstract class Grant::Adapter::Base
   #
   # :nodoc:
   def transaction_open?(connection : DB::Connection) : Bool
+    false
+  end
+
+  # Returns the server's transaction state, including a BEGIN issued as SQL.
+  # :nodoc:
+  # collar: none, driver_return_spec.cr exercises this through each real adapter.
+  def server_transaction_state(connection : DB::Connection) : Grant::Transaction::ServerState
+    Grant::Transaction::ServerState::Unknown
+  end
+
+  # Whether a command would have to wait for an unfinished result.
+  # :nodoc:
+  # collar: none, driver_return_spec.cr exercises the unread result boundary.
+  def unread_result?(connection : DB::Connection) : Bool
     false
   end
 
@@ -315,6 +330,7 @@ abstract class Grant::Adapter::Base
   # Closes idle connections, keeping at least *keep* open. Returns how many it
   # closed. Each connection is taken from the pool and closed on its own, so
   # the pool is never locked across network I/O.
+  # collar: none, pool_reaper_spec.cr covers the idle and held boundaries through PoolReaper.sweep.
   def close_idle_connections(keep : Int32 = 0) : Int32
     return 0 unless opened = @_database
 
@@ -325,7 +341,7 @@ abstract class Grant::Adapter::Base
 
       connection = opened.checkout
       connection.close
-      connection.release
+      give_back(connection)
       closed += 1
     end
     closed
@@ -335,6 +351,7 @@ abstract class Grant::Adapter::Base
   # pool turns its connections over (for example ahead of a proxy that drops
   # old ones). A connection checked out when it passes `max_age` is closed as
   # it is returned. Returns how many idle connections it closed.
+  # collar: none, pool_reaper_spec.cr covers the idle and held boundaries through PoolReaper.sweep.
   def close_aged_connections : Int32
     return 0 unless opened = @_database
     return 0 unless @max_age
@@ -351,7 +368,7 @@ abstract class Grant::Adapter::Base
         connection.close
         closed += 1
       end
-      connection.release
+      give_back(connection)
     end
     closed
   end
@@ -359,6 +376,7 @@ abstract class Grant::Adapter::Base
   # Runs `SELECT 1` on every idle connection so a server or proxy that drops
   # idle sockets is noticed before a request needs one. Returns the number of
   # connections that answered.
+  # collar: none, pool_reaper_spec.cr covers the idle and held boundaries through PoolReaper.sweep.
   def keepalive_idle_connections : Int32
     return 0 unless opened = @_database
 
@@ -376,7 +394,7 @@ abstract class Grant::Adapter::Base
     rescue ::Exception
       connection.close
     ensure
-      connection.release
+      give_back(connection)
     end
     alive
   end
@@ -443,26 +461,36 @@ abstract class Grant::Adapter::Base
   #
   # The connection is held for the whole block, so keep slow non-database work
   # out of it: a fiber that idles while holding a connection starves the pool.
+  #
+  # A transaction opened with `begin_transaction` has to end before the block
+  # does: one that is still open is rolled back, and
+  # `Grant::Transaction::LeftOpenError` says so. The pool translates an
+  # escaping `IO::Error` to `Grant::ConnectionFailed`.
+  #
+  # Written without `return`, for the reason that `Grant::Transaction.run` gives.
   def with_connection(& : DB::Connection -> T) : T forall T
     owned = Grant::SchemaTenant.current_connection?(self) ||
             Grant::Transaction.current_connection?(self) ||
             pinned_connection?
-    return yield owned if owned
-
-    open_pool_connection do |conn|
-      pins = (Fiber.current.grant_pinned_connections ||= {} of UInt64 => DB::Connection)
-      pins[object_id] = conn
-      begin
-        yield conn
-      ensure
-        pins.delete(object_id)
+    if owned
+      yield owned
+    else
+      open_transaction_connection do |conn|
+        pins = (Fiber.current.grant_pinned_connections ||= {} of Grant::Adapter::Base => DB::Connection)
+        pins[self] = conn
+        conn.grant_lent = true
+        begin
+          Grant::Transaction.undoing_what_is_left_open(self, conn, Grant::Transaction::ConnectionRule::Move::EndLoan) { yield conn }
+        ensure
+          pins.delete(self)
+        end
       end
     end
   end
 
   # The connection `#with_connection` pinned for this fiber, if any.
   def pinned_connection? : DB::Connection?
-    Fiber.current.grant_pinned_connections.try(&.[object_id]?)
+    Fiber.current.grant_pinned_connections.try(&.[self]?)
   end
 
   # Always checks out a fresh connection from the pool, bypassing the
@@ -480,7 +508,10 @@ abstract class Grant::Adapter::Base
     attempt = 0
     translating_errors(sql, binds) do
       loop do
-        return checked_out(sql, binds) { |conn| yield conn }
+        return checked_out(sql, binds) do |conn|
+          conn.grant_lent = sql.nil? || !Grant::Adapter::PoolSupport.leaves_no_transaction?(sql)
+          yield conn
+        end
       rescue ex : ::DB::ConnectionLost
         raise ex if lost_retries == 0
         lost_retries -= 1
@@ -490,9 +521,9 @@ abstract class Grant::Adapter::Base
     end
   end
 
-  # Checks out a connection of its own for a transaction. Nothing is retried once
-  # the block has started, and there is no `return` around the block (see
-  # `Grant::Transaction.run`).
+  # Checks out a connection for a whole transaction or `#with_connection` block.
+  # Nothing is retried once the block has started, and there is no `return`
+  # around the block (see `Grant::Transaction.run`).
   #
   # :nodoc:
   def open_transaction_connection(& : DB::Connection -> T) : T forall T
@@ -513,14 +544,17 @@ abstract class Grant::Adapter::Base
   private def checked_out(sql : String? = nil, binds = nil, &)
     connection = checkout_connection
     returned = false
+    failed = false
     @active_checkouts.add(1)
     @last_used_ticks.set(Grant::Adapter::PoolSupport.ticks)
     begin
       yield connection
     rescue ex : IO::Error
+      failed = true
       raise ex if returned
       raise ::DB::ConnectionLost.new(connection)
     rescue ex : ::Exception
+      failed = true
       raise ex if returned
       if ex.message.try(&.includes?("client was disconnected"))
         raise ::DB::ConnectionLost.new(connection)
@@ -539,11 +573,26 @@ abstract class Grant::Adapter::Base
         unless connection.grant_had_tenant_path? && Grant::Transaction.keep_connection?(connection)
           connection.close if aged?(connection)
           connection.grant_last_used_ticks = Grant::Adapter::PoolSupport.ticks
-          Grant::SchemaTenant.reset_path_at_return(self, connection)
-          connection.release
+          give_back(connection, failed)
         end
       end
     end
+  end
+
+  # Releases only a settled session. A closed connection is discarded by
+  # crystal-db. Preserve an exception already leaving the checkout.
+  # :nodoc:
+  # collar: none, driver_return_spec.cr covers clean, abandoned and uncertain sessions.
+  def give_back(connection : DB::Connection, failed : Bool = false) : Nil
+    Grant::Transaction.check_return(self, connection) unless connection.closed?
+    Grant::SchemaTenant.reset_path_at_return(self, connection)
+  rescue error
+    raise error unless failed
+    Grant::Log.warn(exception: error) { "Preserving the first error while returning a connection" }
+  ensure
+    connection.grant_lent = false
+    connection.grant_needs_probe = false
+    connection.release if connection.closed? || !connection.grant_discarded?
   end
 
   # True when *connection* has been open longer than `max_age`.
@@ -592,7 +641,7 @@ abstract class Grant::Adapter::Base
       rescue close_error : ::Exception
         Grant::Log.debug(exception: close_error) { "Closing a dead idle connection to #{name} failed" }
       end
-      connection.release
+      give_back(connection)
       false
     end
   end

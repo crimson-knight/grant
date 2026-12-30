@@ -4,6 +4,8 @@ require "../../support/tenant_pool"
 private ACME = TenantPool::ACME
 private BETA = TenantPool::BETA
 
+private LEFT_OPEN = "begin_transaction was still open when the block that lent its connection ended"
+
 private class BlockError < Grant::ErrorBase
 end
 
@@ -527,6 +529,35 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
     end
 
     describe "a handle that nobody ended" do
+      it "goes on after the block when Grant opened it, and is rolled back there when crystal-db did" do
+        TenantPool.open(2_u8) do |pool|
+          list_of_kept = [] of Grant::Transaction::Handle
+          list_of_undone = [] of DB::Transaction
+          pool.in_tenant(ACME) do
+            list_of_kept << pool.begin_transaction
+            pool.store("of the handle")
+          end
+          pool.adapter.pool_stat.busy.should eq(1)
+
+          # The transaction on the fiber is Grant's, so another fiber takes the other connection.
+          error = in_a_fiber do
+            pool.in_tenant(ACME) do
+              list_of_undone << pool.connection.begin_transaction
+              pool.store("of the driver")
+            end
+          end.receive
+          error.should be_a(Grant::Transaction::LeftOpenError)
+          error.try(&.message).to_s.should contain(LEFT_OPEN)
+          list_of_undone.map(&.closed?).should eq([true])
+          pool.adapter.pool_stat.busy.should eq(1)
+
+          list_of_kept.map(&.open?).should eq([true])
+          list_of_kept.each(&.commit)
+          pool.stored(ACME).should eq(["of the handle"])
+          pool.should_have_default_paths
+        end
+      end
+
       it "keeps its connection out of the pool, and the others have the default path" do
         TenantPool.open(2_u8) do |pool|
           handle = pool.in_tenant(ACME) { pool.begin_transaction.tap { pool.store("not committed") } }
@@ -584,11 +615,14 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
       it "closes the connection for a transaction that is still open when it goes back to the pool" do
         TenantPool.open do |pool|
           used = nil.as(Grant::PG::Connection?)
-          pool.adapter.with_connection do
-            pool.transaction { pool.in_tenant(ACME) { pool.store("of acme") } }
-            used = pool.connection
-            pool.execute("BEGIN")
-            pool.store("undone")
+          # The tenant's block has ended. This BEGIN belongs to `with_connection`.
+          expect_raises(Grant::Transaction::LeftOpenError, "A SQL transaction was still open when the block ended. The connection was closed.") do
+            pool.adapter.with_connection do
+              pool.transaction { pool.in_tenant(ACME) { pool.store("of acme") } }
+              used = pool.connection
+              pool.execute("BEGIN")
+              pool.store("undone")
+            end
           end
           used.try(&.closed?).should be_true
           pool.stored(ACME).should eq(["of acme"])
@@ -721,14 +755,16 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
         end
       end
 
-      it "leaves the connection to a transaction that ends after it" do
+      it "rolls back a transaction that a tenant's block used and that is still open at its end" do
         TenantPool.open do |pool|
-          handle = pool.adapter.with_connection do
-            pool.begin_transaction.tap { pool.in_tenant(ACME) { pool.store("of acme") } }
+          expect_raises(Grant::Transaction::LeftOpenError, LEFT_OPEN) do
+            pool.adapter.with_connection do
+              pool.begin_transaction
+              pool.in_tenant(ACME) { pool.store("undone") }
+            end
           end
-          pool.adapter.pool_stat.busy.should eq(1)
-          handle.commit
-          pool.stored(ACME).should eq(["of acme"])
+          pool.adapter.pool_stat.busy.should eq(0)
+          pool.stored(ACME).should be_empty
           pool.should_have_default_paths
         end
       end
@@ -869,10 +905,10 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
     describe ".keep_connection?" do
       it "is true while a handle of this fiber is open on the connection, which its end gives back" do
         TenantPool.open do |pool|
-          handle = pool.adapter.with_connection do |connection|
+          handle = pool.in_tenant(ACME) do
             pool.begin_transaction.tap do
-              pool.in_tenant(ACME) { pool.store("undone") }
-              Grant::Transaction.keep_connection?(connection).should be_true
+              pool.store("undone")
+              Grant::Transaction.keep_connection?(pool.connection).should be_true
             end
           end
           pool.adapter.pool_stat.busy.should eq(1)
@@ -888,6 +924,22 @@ if {{ (env("CURRENT_ADAPTER") || "sqlite") == "pg" }}
               pool.begin_transaction.rollback
               Grant::Transaction.keep_connection?(connection).should be_false
             end
+            pool.should_have_default_paths
+          end
+        end
+      end
+
+      context "just past the boundary: crystal-db opened the transaction" do
+        it "is false, and the end of the block undoes it" do
+          TenantPool.open do |pool|
+            expect_raises(Grant::Transaction::LeftOpenError, LEFT_OPEN) do
+              pool.in_tenant(ACME) do
+                pool.connection.begin_transaction
+                pool.store("undone")
+                Grant::Transaction.keep_connection?(pool.connection).should be_false
+              end
+            end
+            pool.stored(ACME).should be_empty
             pool.should_have_default_paths
           end
         end

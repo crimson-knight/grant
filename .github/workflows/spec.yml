@@ -448,8 +448,8 @@ jobs:
     needs: selection
     name: mysql-spec (MySQL 9.7.4${{ needs.selection.outputs.mysql == 'true' && ' + 8.4.13' || '' }}, ${{ matrix.shard }}/6)
     runs-on: ubuntu-24.04
-    # Two 25-minute step budgets plus setup. One version keeps its old limit.
-    timeout-minutes: ${{ needs.selection.outputs.mysql == 'true' && 55 || 30 }}
+    # The two step budgets, 40 and 25 minutes, plus setup.
+    timeout-minutes: ${{ needs.selection.outputs.mysql == 'true' && 70 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -530,7 +530,8 @@ jobs:
       - name: Run the newest MySQL suite
         # The whole suite compiled as one program needs about 20 GB of RAM; a
         # runner has 16 GB. spec-groups.sh compiles one group at a time.
-        timeout-minutes: 25
+        # The slowest shard takes 25 minutes, most of it to compile.
+        timeout-minutes: 40
         run: scripts/spec-groups.sh --shard ${{ matrix.shard }}/6 mysql
         env:
           SPEC_GROUP_PROGRAM: ${{ needs.selection.outputs.mysql == 'true' && 'save' || '' }}
@@ -574,7 +575,7 @@ jobs:
     needs: selection
     name: psql-spec (PostgreSQL 19.0${{ needs.selection.outputs.pg == 'true' && ' + 17.12' || '' }}, ${{ matrix.shard }}/6)
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ needs.selection.outputs.pg == 'true' && 55 || 30 }}
+    timeout-minutes: ${{ needs.selection.outputs.pg == 'true' && 70 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -615,7 +616,8 @@ jobs:
         # The whole suite compiled as one program needs about 20 GB of RAM; a
         # runner has 16 GB. spec-groups.sh compiles one group at a time.
         # spec/grant/sharding and spec/grant/composite are among the groups.
-        timeout-minutes: 25
+        # The slowest shard takes 25 minutes, most of it to compile.
+        timeout-minutes: 40
         run: scripts/spec-groups.sh --shard ${{ matrix.shard }}/6 pg
         env:
           SPEC_GROUP_PROGRAM: ${{ needs.selection.outputs.pg == 'true' && 'save' || '' }}

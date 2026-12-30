@@ -107,6 +107,10 @@ end
 - A handle that is still open when its outer block ends keeps the connection. Its
   `commit` or `rollback` gives the connection back to the pool with the default
   path, so end every handle.
+- A transaction that you open on the raw connection, with crystal-db's
+  `raw.begin_transaction`, ends inside the block. One that is still open when the
+  outer block ends is rolled back, and the block raises
+  `Grant::Transaction::LeftOpenError`.
 - A transaction that began before the block owns the connection that the block
   uses. Ending it inside the block raises
   `Grant::Transaction::TenantBlockOpenError`, and the transaction stays open: end it

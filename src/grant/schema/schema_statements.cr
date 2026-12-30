@@ -310,6 +310,8 @@ module Grant::Schema
       return run_rebuild(statements) if rebuild
       begin
         @adapter.open(statements.first) do |db|
+          # A later statement of the list may begin a transaction.
+          db.grant_lent = true if statements.size > 1 && db.is_a?(DB::Connection)
           statements.each { |sql| db.exec sql }
         rescue ex
           if dialect.sqlite? && statements.includes?("BEGIN")

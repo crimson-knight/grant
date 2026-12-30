@@ -70,6 +70,15 @@ private def commit_by_hand : Nil
   end
 end
 
+# Runs the block in a transaction, which crystal-db opens when *by_driver*.
+private def in_a_transaction(by_driver : Bool, & : ->) : Nil
+  if by_driver
+    DeadlockRescueNote.with_connection { |raw| raw.transaction { yield } }
+  else
+    DeadlockRescueNote.transaction { yield }
+  end
+end
+
 private def should_have_stored_nothing : Nil
   DeadlockRescueDatabase.added.should be_empty
   DeadlockRescueNote.adapter.active_checkouts.should eq(0)
@@ -77,40 +86,45 @@ private def should_have_stored_nothing : Nil
 end
 
 # Runs the block in a transaction that holds one row and has rescued a deadlock,
-# where the block's statement has to be refused, and ends that transaction.
-# Returns the cause that the refusal names.
+# where the block's statement has to be refused, and ends that transaction: once
+# in Grant's and once in crystal-db's. Returns the cause that the refusal names.
 private def cause_of_refusal(& : ->) : String
   cause = ""
-  DeadlockRescueDatabase.prepare do
-    expect_raises(Grant::Transaction::AbortedError, "Deadlock found") do
-      DeadlockRescueNote.transaction do
-        add_then_rescue_deadlock
-        cause = expect_raises(Grant::StatementInvalid, "already rolled back") { yield }.cause.to_s
+  {false, true}.each do |by_driver|
+    DeadlockRescueDatabase.prepare do
+      expect_raises(Grant::Transaction::AbortedError, "Deadlock found") do
+        in_a_transaction(by_driver) do
+          add_then_rescue_deadlock
+          cause = expect_raises(Grant::StatementInvalid, "already rolled back") { yield }.cause.to_s
+        end
       end
+      DeadlockRescueNote.list_of_callbacks.should contain("rollback before")
+      DeadlockRescueNote.list_of_callbacks.any?(&.starts_with?("commit")).should be_false
+      should_have_stored_nothing
     end
-    DeadlockRescueNote.list_of_callbacks.should contain("rollback before")
-    DeadlockRescueNote.list_of_callbacks.any?(&.starts_with?("commit")).should be_false
-    should_have_stored_nothing
   end
   cause
 end
 
 # Runs the block in a transaction, where a deadlock at row 2 has to reach a
-# rescue outside the block. Returns the message of that error.
+# rescue outside the block: once in Grant's and once in crystal-db's. Returns the
+# message of that error.
 private def deadlock_outside(& : ->) : String
   message = ""
-  DeadlockRescueDatabase.prepare do
-    expect_raises(Grant::Transaction::AbortedError, "Deadlock found") do
-      DeadlockRescueNote.transaction do
-        DeadlockRescueNote.create!(body: "before")
-        DeadlockRescueDatabase.with_a_deadlock_at_row_2 do
-          message = expect_raises(Grant::Deadlocked, "Deadlock found") { yield }.message.to_s
+  {false, true}.each do |by_driver|
+    DeadlockRescueDatabase.prepare do
+      expect_raises(Grant::Transaction::AbortedError, "Deadlock found") do
+        in_a_transaction(by_driver) do
+          DeadlockRescueNote.create!(body: "before")
+          DeadlockRescueDatabase.with_a_deadlock_at_row_2 do
+            message = expect_raises(Grant::Deadlocked, "Deadlock found") { yield }.message.to_s
+          end
         end
       end
+      DeadlockRescueNote.list_of_callbacks.should contain("rollback before")
+      DeadlockRescueNote.list_of_callbacks.any?(&.starts_with?("commit")).should be_false
+      should_have_stored_nothing
     end
-    DeadlockRescueNote.list_of_callbacks.should contain("rollback before")
-    DeadlockRescueNote.list_of_callbacks.any?(&.starts_with?("commit")).should be_false
-    should_have_stored_nothing
   end
   message
 end
@@ -319,6 +333,19 @@ if CURRENT_ADAPTER == "mysql"
         adapter = DeadlockRescueNote.adapter
         adapter.with_connection do |connection|
           expect_raises(Grant::Transaction::AbortedError, "Deadlock found") { adapter.disable_referential_integrity { add_then_rescue_deadlock } }
+          connection.scalar("SELECT @@foreign_key_checks").to_s.should eq("1")
+        end
+        should_have_stored_nothing
+      end
+    end
+
+    it "switches the foreign key checks on again inside raw.transaction" do
+      DeadlockRescueDatabase.prepare do
+        adapter = DeadlockRescueNote.adapter
+        adapter.with_connection do |connection|
+          expect_raises(Grant::Transaction::AbortedError, "Deadlock found") do
+            connection.transaction { adapter.disable_referential_integrity { add_then_rescue_deadlock } }
+          end
           connection.scalar("SELECT @@foreign_key_checks").to_s.should eq("1")
         end
         should_have_stored_nothing
@@ -605,27 +632,29 @@ if CURRENT_ADAPTER == "mysql"
   # Whether a lock wait timeout ends the transaction is a server setting,
   # `innodb_rollback_on_timeout`; both kinds of server have to pass.
   describe "A rescued lock wait timeout" do
-    it "ends the transaction only when the server rolled it back" do
-      DeadlockRescueDatabase.prepare do
-        ends = rolls_back_on_timeout?
-        block = -> : Nil do
-          DeadlockRescueNote.transaction do
-            DeadlockRescueNote.create!(body: "before")
-            DeadlockRescueDatabase.limit_lock_waits(EarlyExitDatabase.open_connection, 1.second)
-            DeadlockRescueDatabase.while_row_2_is_locked do
-              expect_raises(Grant::LockWaitTimeout, "Lock wait timeout exceeded") { DeadlockRescueDatabase.lock_row(2) }
-            end
-            if ends
-              expect_raises(Grant::StatementInvalid, "already rolled back") { DeadlockRescueNote.create!(body: "later") }
-            else
-              DeadlockRescueNote.create!(body: "later")
+    {false, true}.each do |by_driver|
+      it "ends the transaction only when the server rolled it back, opened by crystal-db = #{by_driver}" do
+        DeadlockRescueDatabase.prepare do
+          ends = rolls_back_on_timeout?
+          block = -> : Nil do
+            in_a_transaction(by_driver) do
+              DeadlockRescueNote.create!(body: "before")
+              DeadlockRescueDatabase.limit_lock_waits(EarlyExitDatabase.open_connection, 1.second)
+              DeadlockRescueDatabase.while_row_2_is_locked do
+                expect_raises(Grant::LockWaitTimeout, "Lock wait timeout exceeded") { DeadlockRescueDatabase.lock_row(2) }
+              end
+              if ends
+                expect_raises(Grant::StatementInvalid, "already rolled back") { DeadlockRescueNote.create!(body: "later") }
+              else
+                DeadlockRescueNote.create!(body: "later")
+              end
             end
           end
+          ends ? expect_raises(Grant::Transaction::AbortedError, "Lock wait timeout exceeded", &block) : block.call
+          DeadlockRescueNote.list_of_callbacks.should eq(ends ? ["rollback before"] : ["commit before", "commit later"])
+          DeadlockRescueDatabase.added.should eq(ends ? [] of String : ["before", "later"])
+          EarlyExitDatabase.should_be_settled
         end
-        ends ? expect_raises(Grant::Transaction::AbortedError, "Lock wait timeout exceeded", &block) : block.call
-        DeadlockRescueNote.list_of_callbacks.should eq(ends ? ["rollback before"] : ["commit before", "commit later"])
-        DeadlockRescueDatabase.added.should eq(ends ? [] of String : ["before", "later"])
-        EarlyExitDatabase.should_be_settled
       end
     end
 

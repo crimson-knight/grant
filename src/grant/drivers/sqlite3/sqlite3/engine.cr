@@ -114,6 +114,9 @@ module Grant::SQLite3
       # Rows changed by the most recent INSERT, UPDATE or DELETE.
       abstract def changes : Int64
 
+      # Whether autocommit is off on this database handle.
+      abstract def in_transaction? : Bool
+
       abstract def last_insert_rowid : Int64
 
       # The result code of the most recent failed call.

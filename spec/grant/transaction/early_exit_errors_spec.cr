@@ -171,11 +171,14 @@ describe "An error in a transaction block that also has an early exit" do
         adapter.open(&.exec("CREATE TABLE early_exit_children (note_id BIGINT REFERENCES early_exit_notes (id) DEFERRABLE INITIALLY DEFERRED)"))
         begin
           statements = TransactionSqlRecorder.record do
-            error = expect_raises(Exception) { return_with_missing_parent }
-            error.message.to_s.downcase.should contain("foreign key")
+            message = CURRENT_ADAPTER == "pg" ? %(violates foreign key constraint "early_exit_children_note_id_fkey") : "FOREIGN KEY constraint failed"
+            expect_raises(Grant::InvalidForeignKey, message) { return_with_missing_parent }
           end
           statements.count("COMMIT").should eq(1)
-          statements.count("ROLLBACK").should eq(1)
+          # PostgreSQL rolls back as part of the refused COMMIT. SQLite
+          # keeps the transaction open for an explicit rollback.
+          statements.count("ROLLBACK").should eq(CURRENT_ADAPTER == "pg" ? 0 : 1)
+          adapter.open { |raw| adapter.server_transaction_state(raw).none?.should be_true }
           EarlyExitNote.transaction_open?.should be_false
           EarlyExitDatabase.with_second_connection(&.scalar("SELECT COUNT(*) FROM early_exit_children")).should eq(0)
           EarlyExitDatabase.should_be_settled

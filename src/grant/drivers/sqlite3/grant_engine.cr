@@ -132,6 +132,11 @@ module Grant::SQLite3
         @session.database.pager.start_busy_handler
       end
 
+      # Reports whether this session owns a transaction.
+      def in_transaction? : Bool
+        @session.in_transaction?
+      end
+
       def changes : Int64
         @session.changes
       end
@@ -476,6 +481,11 @@ module Grant::SQLite3
 
       def prepare(sql : String) : {Int32, Engine::PreparedStatement}
         {@error_code, FailedStatement.new.as(Engine::PreparedStatement)}
+      end
+
+      # Reports whether this session owns a transaction.
+      def in_transaction? : Bool
+        false
       end
 
       def changes : Int64
