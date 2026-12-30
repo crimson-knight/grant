@@ -311,6 +311,27 @@ abstract class DB::Connection
   # :nodoc:
   getter? grant_in_transaction : Bool = false
 
+  # Tracks the Grant state from creation through close. MySQL still needs
+  # grant_in_transaction? to describe only the server transaction.
+  # :nodoc:
+  property? grant_transaction_reserved : Bool = false
+
+  # Checks crystal-db 0.15.0's own flag before either manager sends SQL.
+  # :nodoc:
+  def grant_check_transaction!(start : Grant::Transaction::Start) : Nil
+    return unless start.conflicts_with?(@transaction, @grant_transaction_reserved)
+
+    owner = @transaction ? "crystal-db" : "Grant"
+    raise Grant::TransactionConflictError.new("A #{owner} transaction is already open on this connection. Use Model.transaction for the whole block.")
+  end
+
+  # Starts a crystal-db transaction unless Grant owns this connection.
+  # Check before crystal-db sets @transaction, which survives a failed BEGIN.
+  def begin_transaction : DB::Transaction
+    grant_check_transaction!(:driver)
+    previous_def
+  end
+
   # :nodoc:
   def grant_enter_transaction : Nil
     @grant_transaction_ended_by = nil
