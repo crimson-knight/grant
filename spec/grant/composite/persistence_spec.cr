@@ -29,8 +29,8 @@ class CkPersistSession < Grant::Base
   composite_primary_key user_id, session_id
 end
 
-# Key parts that change tracking keeps in another form than the attribute has:
-# a small integer as text, and one with `limit: 2` as an Int64.
+# A key part that change tracking keeps in another form than the attribute has:
+# a small integer as text.
 class CkSmallKeyRow < Grant::Base
   include Grant::CompositePrimaryKey
 
@@ -38,7 +38,7 @@ class CkSmallKeyRow < Grant::Base
   table ck_small_key_rows
 
   column region : Int16, primary: true, auto: false
-  column slot : Int32, primary: true, auto: false, limit: 2
+  column slot : Int32, primary: true, auto: false
   column views : Int32?
   column note : String?
   composite_primary_key region, slot
@@ -46,7 +46,8 @@ class CkSmallKeyRow < Grant::Base
   timestamps
 end
 
-# The same for the columns that `query_constraints` adds: a UUID kept as text and an Int16.
+# The same for the columns that `query_constraints` adds: a UUID kept as text,
+# an Int16, and an Int32 with `limit: 2`.
 class CkSmallConstraintRow < Grant::Base
   connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
   table ck_small_constraint_rows
@@ -54,9 +55,10 @@ class CkSmallConstraintRow < Grant::Base
   column id : Int64, primary: true
   column owner : UUID, column_type: "VARCHAR(36)", converter: Grant::Converters::Uuid(String)
   column region : Int16
+  column slot : Int32, limit: 2
   column views : Int32?
   column note : String?
-  query_constraints :owner, :region, :id
+  query_constraints :owner, :region, :slot, :id
 
   timestamps
 end
@@ -214,21 +216,23 @@ describe "composite primary key persistence" do
   end
 
   describe "a key part that change tracking keeps in another form" do
-    it "finds only its own row by an Int16 part and a part with limit: 2" do
+    it "finds only its own row by an Int16 part" do
       CkSmallKeyRow.migrator.drop_and_create
       others = [{5_i16, 8}, {6_i16, 7}].map { |region, slot| CkSmallKeyRow.create!(region: region, slot: slot, views: 1, note: "other") }
       row = CkSmallKeyRow.create!(region: 5_i16, slot: 7, views: 1, note: "own")
-      {row.attribute_in_database("region"), row.attribute_in_database("slot")}.should eq({"5", 7_i64})
+      {row.attribute_in_database("region"), row.attribute_in_database("slot")}.should eq({"5", 7})
       key_writes(row, others).should eq(KEY_WRITES)
     end
 
-    it "finds only its own row by a UUID kept as text and an Int16 constraint" do
+    it "finds only its own row by a UUID kept as text, an Int16 and a limit: 2 constraint" do
       CkSmallConstraintRow.migrator.drop_and_create
       first, second = UUID.new("00000000-0000-4000-8000-000000000001"), UUID.new("00000000-0000-4000-8000-000000000002")
-      others = [{second, 5_i16}, {first, 6_i16}].map { |owner, region| CkSmallConstraintRow.create!(owner: owner, region: region, views: 1, note: "other") }
-      row = CkSmallConstraintRow.create!(owner: first, region: 5_i16, views: 1, note: "own")
-      {row.attribute_in_database("owner"), row.attribute_in_database("region")}.should eq({first.to_s, 5_i64})
-      key_writes(row, others).should eq(KEY_WRITES)
+      others = [{second, 5_i16, 7}, {first, 6_i16, 7}, {first, 5_i16, 8}].map do |owner, region, slot|
+        CkSmallConstraintRow.create!(owner: owner, region: region, slot: slot, views: 1, note: "other")
+      end
+      row = CkSmallConstraintRow.create!(owner: first, region: 5_i16, slot: 7, views: 1, note: "own")
+      {row.attribute_in_database("owner"), row.attribute_in_database("region"), row.attribute_in_database("slot")}.should eq({first.to_s, 5_i64, 7_i64})
+      key_writes(row, others).should eq(KEY_WRITES[0..-2] + ["the other rows: [1, 1, 1]"])
     end
   end
 
