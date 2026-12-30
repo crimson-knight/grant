@@ -82,6 +82,12 @@ module Grant::SQLiteEngine
 
     abstract def open(path : String) : DatabaseFile
 
+    # Opens the main database. Native macOS files can need a stable inode
+    # before their first page is written. Sidecars keep their exact bytes.
+    def open_database(path : String) : DatabaseFile
+      open(path)
+    end
+
     # The one name every connection gives the database *path*
     # (sqlite3_vfs.xFullPathname): its journal, log and wal-index lie beside
     # that name. A file system the engine provides knows each file by one
@@ -127,6 +133,12 @@ module Grant::SQLiteEngine
   # file at the same time. Windows uses `WindowsFileSystem` instead
   # (`FileSystem.native` picks the one for the platform).
   class PosixFileSystem < FileSystem
+    {% if flag?(:darwin) %}
+      def open_database(path : String) : DatabaseFile
+        PosixFile.new(path, database: true)
+      end
+    {% end %}
+
     def open(path : String) : DatabaseFile
       {% if flag?(:win32) %}
         raise UnsupportedPlatform.new("PosixFileSystem", "Windows", "WindowsFileSystem")
@@ -224,6 +236,33 @@ module Grant::SQLiteEngine
   end
 
   {% unless flag?(:win32) %}
+  # Preserve dev_t and ino_t exactly, including the sign bit of Darwin's dev_t.
+  alias FileIdentity = {LibC::DevT, LibC::InoT}
+
+  {% if flag?(:darwin) %}
+    # Darwin sys/mount.h, __DARWIN_STRUCT_STATFS64. The type name sits
+    # between the volume statistics and the two MAXPATHLEN mount names.
+    lib LibVolume
+      struct StatFS
+        block_size : UInt32
+        io_size : Int32
+        counts : UInt64[5]
+        fsid : Int32[2]
+        owner : UInt32
+        type : UInt32
+        flags : UInt32
+        subtype : UInt32
+        type_name : UInt8[16]
+        mount_point : UInt8[1024]
+        mounted_from : UInt8[1024]
+        flags_ext : UInt32
+        reserved : UInt32[7]
+      end
+
+      fun fstatfs64(fd : Int32, info : StatFS*) : Int32
+    end
+  {% end %}
+
   # fcntl(2) byte-range locks, bound from the C library Crystal already
   # links. The `flock` layout and command numbers differ between macOS and
   # Linux.
@@ -391,6 +430,15 @@ module Grant::SQLiteEngine
   # A number has no finalizer: the garbage collector never closes one, and
   # so never drops the POSIX locks the process holds on its file.
   module PosixDescriptor
+    {% if flag?(:darwin) %}
+      # :nodoc:
+      def self.fat?(descriptor : Int32) : Bool
+        raise IO::Error.from_errno("Error identifying the volume") if LibVolume.fstatfs64(descriptor, out volume) != 0
+        kind = volume.type_name
+        LibC.memcmp(kind.to_unsafe, "msdos".to_unsafe, 6) == 0 || LibC.memcmp(kind.to_unsafe, "exfat".to_unsafe, 6) == 0
+      end
+    {% end %}
+
     # One open(2), read-write, that creates the file (0644, masked by the
     # umask) when it does not exist and leaves the bytes of one that does.
     # Asking first whether the file exists would leave a moment in which
@@ -415,11 +463,21 @@ module Grant::SQLiteEngine
       File.join(File.realpath(File.dirname(path)), File.basename(path))
     end
 
+    # Matches a live descriptor to a name by the same key as ProcessLockTable.
+    # A closed descriptor or a missing name has no identity.
+    def self.same_file?(held : FileIdentity?, named : FileIdentity?) : Bool
+      !held.nil? && held == named
+    end
+
     # Whether *descriptor* is still the file at *path*, by device and inode.
     def self.open_on?(descriptor : Int32, path : String) : Bool
-      return false if LibC.fstat(descriptor, out opened) != 0
-      return false if LibC.stat(path, out there) != 0
-      opened.st_dev == there.st_dev && opened.st_ino == there.st_ino
+      held = if LibC.fstat(descriptor, out opened) == 0
+               {opened.st_dev, opened.st_ino}
+             end
+      named = if held && LibC.stat(path, out there) == 0
+                {there.st_dev, there.st_ino}
+              end
+      same_file?(held, named)
     end
 
     def self.size(descriptor : Int32, path : String) : Int64
@@ -448,18 +506,61 @@ module Grant::SQLiteEngine
     # never block each other); the table orders them as C's unixInodeInfo
     # does.
     @shared_locks : ProcessLockTable::FileLocks
+    # :nodoc:
+    getter identity : FileIdentity
 
     @descriptor : Int32
 
+    @has_empty_marker = false
+
     # *folder_sync_due*: the first sync also syncs the folder that holds the
-    # file (C's UNIXFILE_DIRSYNC), as for a write-ahead log.
-    def initialize(@path : String, @folder_sync_due : Bool = false)
-      @shared_locks = ProcessLockTable.for(PosixDescriptor.real_path_of(@path))
-      @descriptor = @shared_locks.take_unused(@path) || PosixDescriptor.open(@path)
+    # file (C's UNIXFILE_DIRSYNC), as for a write-ahead log. *database*: the
+    # file is a main database, which needs a stable inode before its first page.
+    def initialize(@path : String, @folder_sync_due : Bool = false, *, database : Bool = false)
+      waiting = ProcessLockTable.for(@path)
+      @descriptor = (waiting && waiting.take_unused(@path)) || PosixDescriptor.open(@path)
+      status = begin
+        identify(@descriptor, @path, database)
+      rescue error
+        LibC.close(@descriptor)
+        raise error
+      end
+      @identity = {status.st_dev, status.st_ino}
+      @shared_locks = ProcessLockTable.acquire(@identity)
     end
 
+    private def identify(descriptor : Int32, path : String, database : Bool) : LibC::Stat
+      raise IO::Error.from_errno("Error identifying #{path}") if LibC.fstat(descriptor, out status) != 0
+      {% if flag?(:darwin) %}
+        if database && status.st_size <= 1 && PosixDescriptor.fat?(descriptor)
+          @has_empty_marker = true
+          if status.st_size == 0
+            stabilize_inode(descriptor, path)
+            raise IO::Error.from_errno("Error identifying #{path}") if LibC.fstat(descriptor, pointerof(status)) != 0
+          end
+        end
+      {% end %}
+      status
+    end
+
+    {% if flag?(:darwin) %}
+      # findInodeInfo, ticket 3260. Allocation can change the inode. Use the
+      # first byte of SQLite's header in case another writer just filled it.
+      private def stabilize_inode(descriptor : Int32, path : String) : Nil
+        loop do
+          written = LibPositionedWrite.pwrite(descriptor, "S".to_unsafe, 1, 0)
+          break if written == 1
+          next if written < 0 && Errno.value == Errno::EINTR
+          raise IO::Error.new("Short write initializing #{path}") if written == 0
+          raise IO::Error.from_errno("Error initializing #{path}")
+        end
+        raise IO::Error.from_errno("Error syncing #{path}") if LibC.fsync(descriptor) != 0
+      end
+    {% end %}
+
     def size : Int64
-      PosixDescriptor.size(@descriptor, @path)
+      bytes = PosixDescriptor.size(@descriptor, @path)
+      @has_empty_marker && bytes == 1 ? 0_i64 : bytes
     end
 
     def read_at(offset : Int64, buffer : Bytes) : Int32
@@ -529,7 +630,7 @@ module Grant::SQLiteEngine
     def close : Nil
       unlock(LockLevel::None)
       return if @descriptor < 0
-      @shared_locks.release(self, @descriptor)
+      ProcessLockTable.release(@identity) { @shared_locks.release(self, @descriptor) }
       @descriptor = -1
     end
 
@@ -710,8 +811,8 @@ module Grant::SQLiteEngine
   {% end %}
 
   # The lock each connection of this process holds on each database file
-  # (by real path), so that connections of one process exclude each other
-  # as connections of different processes do.
+  # (by device and inode on POSIX, real path on Windows). Connections
+  # exclude each other as connections of different processes do.
   module ProcessLockTable
     class FileLocks
       @levels = {} of UInt64 => LockLevel
@@ -813,11 +914,52 @@ module Grant::SQLiteEngine
       end
     end
 
-    @@table = {} of String => FileLocks
     @@mutex = Mutex.new
 
-    def self.for(path : String) : FileLocks
-      @@mutex.synchronize { @@table[path] ||= FileLocks.new }
-    end
+    {% if flag?(:win32) %}
+      @@table = {} of String => FileLocks
+
+      def self.for(path : String) : FileLocks
+        @@mutex.synchronize { @@table[path] ||= FileLocks.new }
+      end
+    {% else %}
+      # Count open sources as well as connections, including those which have
+      # yet to take a lock. A recycled inode must start with a fresh record.
+      @@table = {} of FileIdentity => {FileLocks, UInt32}
+
+      # The path is a hint for finding a reusable descriptor. Only fstat on
+      # the descriptor actually opened decides which locks the caller owns.
+      def self.for(path : String) : FileLocks?
+        return unless LibC.stat(path, out status) == 0
+        @@mutex.synchronize do
+          entry = @@table[{status.st_dev, status.st_ino}]?
+          entry[0] if entry
+        end
+      end
+
+      # :nodoc:
+      def self.acquire(identity : FileIdentity) : FileLocks
+        @@mutex.synchronize do
+          locks, count = @@table[identity]? || {FileLocks.new, 0_u32}
+          @@table[identity] = {locks, count + 1}
+          locks
+        end
+      end
+
+      # :nodoc:
+      # Serialize the final close with registration. Otherwise an opener
+      # could establish new process locks just before close drops them.
+      def self.release(identity : FileIdentity, &) : Nil
+        @@mutex.synchronize do
+          locks, count = @@table[identity]
+          if count == 1
+            @@table.delete(identity)
+          else
+            @@table[identity] = {locks, count - 1}
+          end
+          yield
+        end
+      end
+    {% end %}
   end
 end

@@ -139,6 +139,10 @@ module Grant::SQLiteEngine
 
     @log : DatabaseFile
     @index : SharedMemory
+    # :nodoc:
+    # The first opener owns the shared index, but each hard link has a
+    # separate WAL. Only the matching log can checkpoint those frames.
+    getter? different_log = false
     @log_path : String
     # The latest frame of each page among the WAL's committed frames, for
     # frames up to `@indexed_frames` of the WAL whose salts are
@@ -162,11 +166,11 @@ module Grant::SQLiteEngine
 
     # Opens (creating) the `-wal` and `-shm` files of the database at
     # *database_path*.
-    def initialize(@file_system : FileSystem, database_path : String, @synchronous : Synchronous)
+    def initialize(@file_system : FileSystem, database_path : String, @synchronous : Synchronous, database : DatabaseFile? = nil)
       @log_path = WriteAheadLog.path_for(database_path)
       @log = @file_system.open_write_ahead_log(@log_path)
       @index = begin
-        open_index(WriteAheadLog.index_path_for(database_path))
+        open_index(WriteAheadLog.index_path_for(database_path), database)
       rescue error
         @log.close
         raise error
@@ -177,9 +181,16 @@ module Grant::SQLiteEngine
     # exclusively (it is truncating the file a crash left), C's first read
     # gets SQLITE_BUSY from xShmMap and tries again (WAL_RETRY in
     # walTryBeginRead); the open tries again on the same schedule.
-    private def open_index(index_path : String) : SharedMemory
+    private def open_index(index_path : String, database : DatabaseFile?) : SharedMemory
       attempt = 1
       loop do
+        {% unless flag?(:win32) %}
+          if database.is_a?(PosixFile) && @file_system.is_a?(PosixFileSystem)
+            index = MappedSharedMemory.new(index_path, database.identity)
+            @different_log = index.different_log?
+            return index
+          end
+        {% end %}
         return @file_system.open_shared_memory(index_path)
       rescue Busy
         attempt += 1
@@ -256,6 +267,10 @@ module Grant::SQLiteEngine
       page_size = @header.page_size
       offset = frame_offset(frame, page_size) + FRAME_HEADER_SIZE
       if @log.read_at(offset, buffer[0, page_size]) < page_size
+        # A hard link has its own log, but in this process SQLite uses
+        # the first opener's wal-index. A frame missing from the other
+        # log returns SQLITE_IOERR_SHORT_READ.
+        raise IO::Error.new("disk I/O error") if different_log?
         raise CorruptDatabase.new("WAL frame #{frame} for page #{page_number} is truncated", page_number)
       end
       true
@@ -853,7 +868,7 @@ module Grant::SQLiteEngine
       end_read
       delete = false
       begin
-        if exclusive
+        if exclusive && !different_log?
           result = checkpoint(CheckpointMode::Passive, database, nil)
           delete = !result.busy && backfilled_frames_after_close_check
         end

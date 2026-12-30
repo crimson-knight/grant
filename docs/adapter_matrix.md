@@ -153,6 +153,11 @@ An explicit URL parameter wins (`sqlite3:./app.db?foreign_keys=0`), and
 overrides the defaults for one connection. The driver also accepts
 `cache_size` and `wal_autocheckpoint`.
 
+Use one name for a SQLite database. On macOS and Linux, hard links share
+the database locks, but each name can have its own rollback journal or WAL.
+Programs using different names can miss each other's committed writes in
+WAL mode. See [the two-name example](limits.md#one-sqlite-file-with-multiple-names-582).
+
 With `journal_mode=delete`, leave a `-journal` file in place after a crash.
 One connection restores the committed pages before reading them. If several
 programs open the database together, a statement can return

@@ -25,14 +25,49 @@ module Grant::SQLiteEngine
     # leave open (see `#close`), so that a program that opens and closes
     # sources beside a connection holds no more descriptors each time
     # (findReusableFd).
-    def initialize(path : String | Path)
-      path = File.realpath(path)
-      @shared_locks = ProcessLockTable.for(path)
-      @file = @shared_locks.take_waiting_file(path) || File.open(path, "rb")
-      @file.close_on_finalize = false
-      @file.read_buffering = false
-      @size = @file.size.to_i64
-    end
+    {% if flag?(:win32) %}
+      def initialize(path : String | Path)
+        path = File.realpath(path)
+        @shared_locks = ProcessLockTable.for(path)
+        @file = @shared_locks.take_waiting_file(path) || File.open(path, "rb")
+        @file.close_on_finalize = false
+        @file.read_buffering = false
+        @size = @file.size.to_i64
+      end
+    {% else %}
+      @identity : FileIdentity
+
+      def initialize(path : String | Path)
+        path = path.to_s
+        waiting = ProcessLockTable.for(path)
+        @file = (waiting && waiting.take_waiting_file(path)) || File.open(path, "rb")
+        # Use the same fstat for size and identity, even if a name changes.
+        if LibC.fstat(@file.fd, out status) != 0
+          error = IO::Error.from_errno("Error identifying #{path}")
+          @file.close
+          raise error
+        end
+        @size = begin
+          logical_size(@file.fd, status.st_size.to_i64)
+        rescue error
+          @file.close
+          raise error
+        end
+        @identity = {status.st_dev, status.st_ino}
+        @shared_locks = ProcessLockTable.acquire(@identity)
+        @file.close_on_finalize = false
+        @file.read_buffering = false
+      end
+
+      # A writable open can leave SQLite's FAT marker as the whole file.
+      # The read-only opener sees the same empty database and writes nothing.
+      private def logical_size(descriptor : Int32, bytes : Int64) : Int64
+        {% if flag?(:darwin) %}
+          return 0_i64 if bytes == 1 && PosixDescriptor.fat?(descriptor)
+        {% end %}
+        bytes
+      end
+    {% end %}
 
     def read_at(offset : Int64, buffer : Bytes) : Int32
       raise IO::Error.new("Closed stream") if @closed
@@ -57,7 +92,7 @@ module Grant::SQLiteEngine
       {% if flag?(:win32) %}
         @file.close
       {% else %}
-        @shared_locks.close_with_the_last(@file)
+        ProcessLockTable.release(@identity) { @shared_locks.close_with_the_last(@file) }
       {% end %}
     end
   end
