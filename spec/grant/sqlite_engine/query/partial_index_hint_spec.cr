@@ -282,7 +282,7 @@ describe "INDEXED BY a partial index, next to C" do
     "k = 0x9"                 => "k = 9",
     "k > -5"                  => "k > -5",
     "k = TRUE"                => "k = TRUE",
-    "k < 9999999999999999999" => "k < 9999999999999999999",
+    "k < 9223372036854775808" => "k < 9223372036854775808",
     "k > b"                   => "k > b",
     "k = 1 OR k = 9"          => "k = 1 OR k = 9",
     "k = 'a'"                 => "k = 'a'",
@@ -298,16 +298,18 @@ describe "INDEXED BY a partial index, next to C" do
   end
 
   {
-    "k IN (1, 9)"     => "b = 1",
-    "k > -5"          => "b = 1",
-    "b = TRUE"        => "k = 9",
-    "k"               => "k = 9",
-    "k IS NULL"       => "k = 9",
-    "k = 'a'"         => "k = 'b'",
-    "k > 1.5"         => "k > 1",
-    "k = 9"           => "k IN (9)",
-    "k = 1 OR b = 1"  => "k = 9",
-    "k > 1 AND b = 1" => "k > 1",
+    "k IN (1, 9)"             => "b = 1",
+    "k > -5"                  => "b = 1",
+    "b = TRUE"                => "k = 9",
+    "k"                       => "k = 9",
+    "k IS NULL"               => "k = 9",
+    "k = 'a'"                 => "k = 'b'",
+    "k > 1.5"                 => "k > 1",
+    "k = 9"                   => "k IN (9)",
+    "k > 0"                   => "k > 1",
+    "k < 9223372036854775807" => "k < 10",
+    "k = 1 OR b = 1"          => "k = 9",
+    "k > 1 AND b = 1"         => "k > 1",
   }.each do |index_where, condition|
     it "refuses an index WHERE #{index_where} for #{condition}" do
       setup = ["CREATE TABLE t(k, b)", "CREATE INDEX i ON t(k) WHERE #{index_where}", Fixture::ISSUE_ROWS]
