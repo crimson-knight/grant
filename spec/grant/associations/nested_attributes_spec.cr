@@ -1329,6 +1329,127 @@ describe "nested attributes" do
     end
   end
 
+  describe "replacing a parent before its transaction ends" do
+    {% for model in [NatMagazine, NatAutoMagazine] %}
+      {:new, :update, :partial}.each do |form|
+        {:outer, :twice, :released, :savepoint, :commit, :caller}.each do |ending|
+          it "cancels the second form on {{ model }} after #{form} #{ending}", tags: "panel700" do
+            original = NatPublisher.create!(name: "Original")
+            owner = {{ model }}.create!(title: "Weekly", nat_publisher_id: original.id)
+            held = owner.reload_nat_publisher.should_not be_nil
+            caller = NatPublisher.create!(name: "Caller") if ending == :caller
+            first = nil
+            second = nil
+            submit = -> {
+              if form == :new
+                owner.nat_publisher_attributes = {name: "First"}
+              else
+                owner.nat_publisher_attributes = {id: original.id, name: "Discarded"}
+              end
+              if form == :partial
+                owner.nat_cover_attributes = {color: "Blue"}
+                NatCover.refusing = true
+              end
+              first = owner.nat_publisher.should_not be_nil
+              owner.save.should be_true
+              if form == :partial
+                nat_errors(owner).should eq([{"nat_cover.base", "refused"}])
+                owner.nat_cover_nested_attributes.should eq([{"color" => "Blue"}])
+              else
+                owner.errors.should be_empty
+              end
+              linked = {{ model }}.find!(owner.id).nat_publisher_id
+              NatPublisher.find!(linked).name.should eq(form == :new ? "First" : "Discarded")
+            }
+            replace = -> {
+              owner.nat_publisher = caller if caller
+              owner.nat_publisher_attributes = {name: "Second"}
+              second = owner.nat_publisher.should_not be_nil
+              if ending == :twice
+                owner.save.should be_true
+                NatPublisher.find!({{ model }}.find!(owner.id).nat_publisher_id).name.should eq("Second")
+              end
+              raise Grant::Transaction::Rollback.new unless ending == :commit
+            }
+            {{ model }}.transaction do
+              if ending == :savepoint
+                {{ model }}.transaction(requires_new: true) do
+                  submit.call
+                  replace.call
+                end
+              else
+                if ending == :released
+                  {{ model }}.transaction(requires_new: true) { submit.call }
+                else
+                  submit.call
+                end
+                replace.call
+              end
+            end
+
+            owner.nat_publisher.should be(second)
+            owner.nat_publisher.should_not(be_nil).name.should eq("Second")
+            unless ending == :commit
+              NatPublisher.find!(original.id).name.should eq("Original")
+              {{ model }}.find!(owner.id).nat_publisher_id.should eq(original.id)
+            end
+            owner.nat_publisher_attributes = [] of Hash(String, String)
+            target = ending == :commit ? first : (caller || held)
+            restored = owner.nat_publisher
+            restored_name = restored.try(&.name)
+            NatCover.refusing = false
+            owner.save.should be_true
+            owner.errors.should be_empty
+            linked = {{ model }}.find!(owner.id).nat_publisher_id
+            wanted = [{original.id, ending == :commit && form != :new ? "Discarded" : "Original"}]
+            wanted << {caller.id, "Caller"} if caller
+            wanted << {first.try(&.id), "First"} if form == :new && ending == :commit
+            {restored_name, nat_publishers, linked}.should eq({target.try(&.name), wanted, target.try(&.id)})
+            restored.should be(target)
+            if form == :partial
+              NatCover.all.map { |cover| {cover.nat_magazine_id, cover.color} }.should eq([{owner.id, "Blue"}])
+            end
+          ensure
+            NatCover.refusing = false
+          end
+        end
+      end
+    {% end %}
+
+    it "accepts one parent and refuses two distinct hashes before replacing either reader", tags: "panel700" do
+      original = NatPublisher.create!(name: "Original")
+      owner = NatMagazine.create!(title: "Weekly", nat_publisher_id: original.id)
+      owner.nat_publisher_nested_attributes.should be_nil
+      owner.nested_attributes_data.should be_empty
+      owner.nat_publisher_attributes = [{name: "Kept"}]
+      staged = owner.nat_publisher.should_not be_nil
+      message = "Maximum 1 record is allowed. Got 2 records instead."
+      error = expect_raises(ArgumentError, "Maximum 1 record is allowed. Got 2 records instead.") do
+        owner.nat_publisher_attributes = [{name: "First"}, {name: "Second"}]
+      end
+      error.message.should eq(message)
+      owner.nat_publisher.should be(staged)
+      owner.nat_publisher_nested_attributes.should eq([{"name" => "Kept"}])
+      owner.nested_attributes_data.should eq({"nat_publisher" => [{"name" => "Kept"}]})
+      NatMagazine.find!(owner.id).nat_publisher_id.should eq(original.id)
+      nat_publishers.should eq([{original.id, "Original"}])
+      owner.save.should be_true
+      owner.nat_publisher_nested_attributes.should be_nil
+      owner.nested_attributes_data.should be_empty
+      NatMagazine.find!(owner.id).nat_publisher_id.should eq(staged.id)
+      nat_publishers.should eq([{original.id, "Original"}, {staged.id, "Kept"}])
+    end
+
+    it "counts accepted parent hashes after filtering", tags: "panel700" do
+      owner = NatBook.new(title: "Daily")
+      owner.nat_publisher_attributes = [{name: ""}, {name: "Only"}]
+      owner.nat_publisher_nested_attributes.should eq([{"name" => "Only"}])
+      owner.nested_attributes_data.should eq({"nat_publisher" => [{"name" => "Only"}]})
+      owner.save.should be_true
+      nat_publishers.should eq([{NatBook.find!(owner.id).nat_publisher_id, "Only"}])
+    end
+  end
+
   describe "parent cancellation across a save" do
     {% for model in [NatMagazine, NatAutoMagazine] %}
       {:update, :replacement, :mixed}.each do |form|

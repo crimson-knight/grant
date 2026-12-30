@@ -496,6 +496,197 @@ module NestedParentWalk
     end
   end
 
+  # This walk separates a write from the end of its transaction. The larger
+  # walk checks declaration options. Here a stored owner starts with Original.
+  class History
+    alias Book = Book16WithNestedSaves
+
+    enum Action : UInt8
+      Stage
+      Save
+      Edit
+      Caller
+      Build
+      Clear
+      Cancel
+      Destroy
+    end
+
+    enum Ending : UInt8
+      Rollback
+      Commit
+      ReleaseThenRollback
+      RollbackThenCommit
+
+      def savepoint? : Bool
+        release_then_rollback? || rollback_then_commit?
+      end
+    end
+
+    RULE_STAGE    = "a second form inherits the first form's cancellation target"
+    RULE_CALLER   = "a caller assignment replaces the cancellation target"
+    RULE_SAVE     = "a save leaves the target alone while its transaction is open"
+    RULE_RELEASE  = "a released savepoint still answers to the outer rollback"
+    RULE_INNER    = "a rolled-back savepoint contributes nothing to the outer commit"
+    RULE_COMMIT   = "commit promotes the last saved parent under a later form"
+    RULE_ROLLBACK = "rollback preserves the latest choice and restores its link"
+    RULE_EMPTY    = "an empty list gives back the caller or committed parent"
+
+    # Only the caller or a durable write changes the answer. The candidate
+    # comes from the row actually linked by SQLite, independently of Grant.
+    class Expected
+      getter held : String? = "Original"
+      @target : String? = "Original"
+      @written : Tuple(String?)?
+      @destroy = false
+
+      def assign(name : String?) : Nil
+        @target = name
+        @written = nil
+        stage(name)
+      end
+
+      def stage(@held : String?, @destroy : Bool = false) : Nil
+      end
+
+      def save(linked : String?) : Nil
+        @held = nil if @destroy
+        @written = {linked}
+      end
+
+      def finish(ending : Ending) : Nil
+        if ending.commit? && (written = @written)
+          @target = written.first
+        end
+      end
+
+      def cancel : Nil
+        stage(@target)
+      end
+    end
+
+    getter cases = 0_u16
+    getter failures = [] of String
+    @book = Book.new
+    @expected = Expected.new
+    @path = ""
+
+    def initialize(@connection : DB::Connection)
+    end
+
+    def run : Nil
+      actions = Action.values
+      Ending.each do |ending|
+        {nil, Action::Stage, Action::Edit}.each do |start|
+          Indexable.each_cartesian([actions, actions, actions]) do |steps|
+            raise "parent history exceeds 6144 paths" if @cases >= 6_144
+            raise "parent history exceeds 2 GB" if GC.stats.heap_size > 2_000_000_000_u64
+            @cases += 1
+            check(start, steps, ending)
+          end
+        end
+      end
+    end
+
+    private def check(start : Action?, steps : Array(Action), ending : Ending) : Nil
+      @connection.exec("DELETE FROM walk_books")
+      @connection.exec("DELETE FROM walk_publishers")
+      @connection.exec("INSERT INTO walk_publishers(id, name) VALUES (1, 'Original'), (2, 'Caller')")
+      @connection.exec("INSERT INTO walk_books(id, publisher_id) VALUES (1, 1)")
+      @book = Book.find!(1_i64)
+      @expected = Expected.new
+      @path = "#{start || "Original"} / #{steps.join(", ")} / #{ending} / Cancel, Save"
+      move(start, "First") if start
+      attempt = -> {
+        steps.each_with_index { |action, index| move(action, {"First", "Next", "Second"}[index]) }
+        raise Grant::Transaction::Rollback.new if ending.rollback_then_commit?
+      }
+      Book.transaction do
+        if ending.savepoint?
+          Book.transaction(requires_new: true) { attempt.call }
+          compare(ending.release_then_rollback? ? RULE_RELEASE : RULE_INNER)
+        else
+          attempt.call
+        end
+        raise Grant::Transaction::Rollback.new if ending.rollback? || ending.release_then_rollback?
+      end
+      @expected.finish(ending)
+      compare(RULE_ROLLBACK)
+      cancel
+      rule = case ending
+             in .release_then_rollback? then RULE_RELEASE
+             in .rollback_then_commit?  then RULE_INNER
+             in .commit?                then RULE_COMMIT
+             in .rollback?              then RULE_STAGE
+             end
+      compare(rule)
+      @book.save.should be_true
+      verify(RULE_EMPTY, linked_name, @expected.held)
+    end
+
+    private def move(action : Action, name : String) : Nil
+      case action
+      in .save?
+        @book.save.should be_true
+        @expected.save(linked_name)
+      in .stage?
+        @book.publisher_attributes = {name: name}
+        @expected.stage(name)
+      in .edit?, .destroy?
+        if (parent = @book.publisher) && parent.persisted? && (id = parent.id)
+          @book.publisher_attributes = {id: id, name: name, _destroy: action.destroy?}
+          @expected.stage(action.destroy? ? @expected.held : name, action.destroy?)
+        end
+      in .caller?
+        @book.publisher = Publisher.find!(2_i64)
+        @expected.assign("Caller")
+      in .build?
+        @book.publisher = Publisher.new(name: name)
+        @expected.assign(name)
+      in .clear?
+        @book.publisher = nil
+        @expected.assign(nil)
+      in .cancel?
+        cancel
+      end
+      compare(action.cancel? ? RULE_SAVE : RULE_CALLER)
+    end
+
+    private def cancel : Nil
+      @book.publisher_attributes = [] of Hash(String, String)
+      @expected.cancel
+    end
+
+    private def linked_name : String?
+      @connection.query_all("SELECT p.name FROM walk_books b LEFT JOIN walk_publishers p ON b.publisher_id = p.id", as: String?).first
+    end
+
+    private def compare(rule : String) : Nil
+      parent = @book.publisher
+      verify(rule, parent.try { |value| value.name unless value.destroyed? }, @expected.held)
+    end
+
+    private def verify(rule : String, actual : String?, wanted : String?) : Nil
+      return if actual == wanted || failures.size >= 10
+      failures << "#{rule} (#{@path}) expected #{wanted.inspect}, got #{actual.inspect}"
+    end
+  end
+
+  # Two physical in-memory databases give each side an independent commit.
+  class OtherBook < Grant::Base
+    connection "nested_other_book"
+    table walk_books
+    column id : Int64, primary: true
+    belongs_to :publisher, class_name: Publisher, foreign_key: publisher_id : Int64?, optional: true
+    accepts_nested_attributes_for publisher : Publisher
+    enable_nested_saves
+  end
+
+  def self.open_database(database : String) : Nil
+    Grant::ConnectionRegistry.establish_connection(database: database, adapter: Grant::Adapter::Sqlite,
+      url: "sqlite3::memory:", pool_size: 1, initial_pool_size: 1, max_idle_pool_size: 1)
+  end
+
   # Finds every state and checks every move from it, for both models of one
   # combination.
   class Walk
@@ -810,6 +1001,55 @@ end
 
 describe Grant::NestedAttributes do
   describe "a belongs_to parent, in every state" do
+    it "checks each parent move inside an open transaction or savepoint", tags: "history700" do
+      NestedParentWalk.open_database(NestedParentWalk::DATABASE)
+      NestedParentWalk::Publisher.adapter.with_connection do |connection|
+        connection.exec("CREATE TABLE walk_publishers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")
+        connection.exec("CREATE TABLE walk_books(id INTEGER PRIMARY KEY, publisher_id INTEGER)")
+        history = NestedParentWalk::History.new(connection)
+        history.run
+        history.failures.should be_empty
+        history.cases.should eq(6_144_u16)
+      end
+    ensure
+      Grant::ConnectionRegistry.remove_connection(NestedParentWalk::DATABASE, :primary)
+    end
+
+    {true, false}.each do |undo_parent|
+      it "follows the publisher database when parent rollback is #{undo_parent}", tags: "panel700" do
+        NestedParentWalk.open_database(NestedParentWalk::DATABASE)
+        NestedParentWalk.open_database("nested_other_book")
+        NestedParentWalk::Publisher.adapter.with_connection do |connection|
+          connection.exec("CREATE TABLE walk_publishers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")
+        end
+        NestedParentWalk::OtherBook.adapter.with_connection do |connection|
+          connection.exec("CREATE TABLE walk_books(id INTEGER PRIMARY KEY, publisher_id INTEGER)")
+        end
+        original = NestedParentWalk::Publisher.create!(name: "Original")
+        owner = NestedParentWalk::OtherBook.create!(publisher_id: original.id)
+        NestedParentWalk::Publisher.transaction do
+          NestedParentWalk::OtherBook.transaction do
+            owner.publisher_attributes = {name: "First"}
+            owner.save.should be_true
+            owner.publisher_attributes = {name: "Second"}
+            raise Grant::Transaction::Rollback.new unless undo_parent
+          end
+          owner.publisher.should_not(be_nil).name.should eq("Second")
+          raise Grant::Transaction::Rollback.new if undo_parent
+        end
+        owner.publisher_attributes = [] of Hash(String, String)
+        wanted = undo_parent ? "Original" : "First"
+        owner.publisher.should_not(be_nil).name.should eq(wanted)
+        owner.save.should be_true
+        linked = NestedParentWalk::OtherBook.find!(owner.id).publisher_id
+        NestedParentWalk::Publisher.find!(linked).name.should eq(wanted)
+        NestedParentWalk::Publisher.count.should eq(undo_parent ? 1 : 2)
+      ensure
+        Grant::ConnectionRegistry.remove_connection("nested_other_book", :primary)
+        Grant::ConnectionRegistry.remove_connection(NestedParentWalk::DATABASE, :primary)
+      end
+    end
+
     it "takes back a rolled-back parent with an empty list", tags: "cancel700" do
       walk = NestedParentWalk::Walk.run(forms: true)
       walk.failures.should be_empty
