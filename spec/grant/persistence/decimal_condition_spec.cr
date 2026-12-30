@@ -87,6 +87,18 @@ end
       {% end %}
     end
 
+    # 38 nines fit a Decimal128 only without decimals, so scaling to the
+    # column's two decimals overflows before the precision is compared.
+    it "finds nothing for an amount that overflows while it is scaled" do
+      huge = Grant::Decimal128.parse("9" * 38)
+      expect_raises(Grant::Decimal128::OverflowError) { huge.rescale(2) }
+
+      {{ parent }}.find(huge).should be_nil
+      expect_raises(Grant::Querying::NotFound, "No {{ parent }} found where code = #{huge}") { {{ parent }}.find!(huge) }
+      {{ parent }}.where(code: huge).to_a.should be_empty
+      {{ parent }}.where(code: [huge, Grant::Decimal128.new(20)]).map(&.code).should eq([Grant::Decimal128.parse("20.00")])
+    end
+
     it "keeps NULL unknown through inequality, a negated group, double negation and inversion" do
       rejected = Grant::Decimal128.parse("1.011")
       fit = Grant::Decimal128.new(20)
@@ -292,7 +304,83 @@ describe "an amount that only the owner's column can hold" do
       CoarseChild.order(:id).ids.should eq([1, 2, 3])
     end
   {% end %}
+
+  # A money column refuses the amount in the condition itself. A decimal column
+  # reads it as a value no row holds, so the creation has to refuse it.
+  {% for column in %w[owner_code price] %}
+    {% for road in ["where(#{column.id}: money).create(id: 92_i64)", "where(id: 92_i64).find_or_create_by(#{column.id}: money)", "find_or_create_by(id: 92_i64, #{column.id}: money)"] %}
+      it "refuses to round money given to {{ road.id }}" do
+        money = Grant::Money.new("1.011", "USD")
+        expect_raises(Grant::Decimal128::InexactError, "rounding would drop a nonzero digit") { CoarseChild.{{ road.id }} }
+        CoarseChild.order(:id).ids.should eq([1, 2, 3])
+      end
+    {% end %}
+  {% end %}
 end
+
+# The first owner is found by its decimal key. The second one is found by an
+# integer, and its children name its decimal column.
+{% for shape in [[18, "code"], [20, "id"]] %}
+  {% digits = shape[0]; key = shape[1]; owner = "NestedKeyOwner#{digits}".id; item = "NestedKeyItem#{digits}".id %}
+  class {{ owner }} < Grant::Base
+    connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+    table nested_key_owners_{{ digits }}
+    {% if key == "id" %}
+      column id : Int64, primary: true, auto: false
+      column code : Grant::Decimal128, precision: {{ digits }}, scale: 2
+    {% else %}
+      column code : Grant::Decimal128, primary: true, auto: false, precision: {{ digits }}, scale: 2
+    {% end %}
+    has_many :items, class_name: {{ item }}, primary_key: :code, foreign_key: :owner_code
+    accepts_nested_attributes_for items : {{ item }}
+    enable_nested_saves
+  end
+
+  class {{ item }} < Grant::Base
+    class_getter validated_keys = [] of Grant::Decimal128?
+    connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+    table nested_key_items_{{ digits }}
+    column id : Int64, primary: true
+    column owner_code : Grant::Decimal128?, precision: {{ digits }}, scale: 2
+    column label : String?
+    validate "the key is recorded" do |item|
+      validated_keys << item.owner_code
+      true
+    end
+  end
+
+  describe "a new child in the nested attributes of a decimal key at precision {{ digits }}" do
+    before_each do
+      {{ owner }}.migrator.drop_and_create
+      {{ item }}.migrator.drop_and_create
+      {{ owner }}.create!({% if key == "id" %}id: 7_i64, {% end %}code: Grant::Decimal128.new(20))
+      {{ item }}.validated_keys.clear
+    end
+
+    after_each do
+      {{ item }}.migrator.drop
+      {{ owner }}.migrator.drop
+    end
+
+    it "is validated with the key of its owner" do
+      parent = {{ owner }}.first!
+      parent.items_attributes = [{label: "new"}]
+      parent.valid?.should be_true
+      {{ item }}.validated_keys.should eq([Grant::Decimal128.parse("20.00")])
+    end
+
+    it "is stored with the key of its owner in the form of its column" do
+      parent = {{ owner }}.first!
+      parent.items_attributes = [{label: "new"}]
+      parent.save!
+      stored = {{ item }}.adapter.with_connection do |db|
+        db.query_one("SELECT CAST(owner_code AS {{ (env("CURRENT_ADAPTER") == "mysql" ? "CHAR" : "TEXT").id }}) FROM nested_key_items_{{ digits }}", as: String)
+      end
+      stored.should eq(CURRENT_ADAPTER == "sqlite" && {{ digits }} == 18 ? "2000" : "20.00")
+      {{ owner }}.first!.items.to_a.map(&.label).should eq(["new"])
+    end
+  end
+{% end %}
 
 class MixedPricePair < Grant::Base
   include Grant::CompositePrimaryKey
