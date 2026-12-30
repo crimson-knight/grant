@@ -43,6 +43,22 @@ private module PartialIndexHintFixture
     Grant::SQLiteEngine::Query::ExpressionWalk.column_of(Grant::SQLiteEngine::Query::RowidExpr.new(slot), entry)
   end
 
+  # Whether the rowid read from *slot* is the column `k` that index `i` of
+  # *table* names; the entry of the table has slot 2.
+  def self.rowid_is_k?(table : Grant::SQLiteEngine::Query::TableInfo, slot : Int32) : Bool
+    entry = Grant::SQLiteEngine::Query::FromEntry.new("t", 2, table.list_of_source_columns, table)
+    layout = table.index_named("i") || raise "no index i"
+    part = Grant::SQLiteEngine::Query::PartialIndexUse.where_of(layout) || raise "no WHERE"
+    Grant::SQLiteEngine::Query::PartialIndexUse.same?(Grant::SQLiteEngine::Query::RowidExpr.new(slot), part, entry, table)
+  end
+
+  # Whether `rowid IS NOT NULL`, or `rowid IS NULL`, on *slot* drops the
+  # NULL row of a LEFT JOIN whose table has slot 2.
+  def self.drops_null_row?(slot : Int32, negated : Bool = true) : Bool
+    term = Grant::SQLiteEngine::Query::NullTestExpr.new(Grant::SQLiteEngine::Query::RowidExpr.new(slot), negated: negated)
+    Grant::SQLiteEngine::Query::ExpressionWalk.implies_non_null_row?(term, 2)
+  end
+
   def self.first_row(session : Grant::SQLiteEngine::Query::Session, sql : String) : Array(Grant::SQLiteEngine::Value)
     query = session.prepare(sql)
     query.step ? query.row.dup : [] of Grant::SQLiteEngine::Value
@@ -100,6 +116,46 @@ describe Grant::SQLiteEngine::Query::ExpressionWalk do
     context "just past the boundary: the rowid of the next entry" do
       it "names no column" do
         Fixture.with_table(with_rowid_alias) { |table| Fixture.column_of_rowid(table, slot: 3).should be_nil }
+      end
+    end
+  end
+
+  describe ".implies_non_null_row?" do
+    it "is true for IS NOT NULL on the joined table" do
+      Fixture.drops_null_row?(slot: 2).should be_true
+    end
+
+    context "at the boundary: another table" do
+      it "is false" do
+        Fixture.drops_null_row?(slot: 3).should be_false
+      end
+    end
+
+    context "just past the boundary: IS NULL" do
+      it "is false" do
+        Fixture.drops_null_row?(slot: 2, negated: false).should be_false
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::PartialIndexUse do
+  describe ".same?" do
+    by_alias = ["CREATE TABLE t(k INTEGER PRIMARY KEY, b)", "CREATE INDEX i ON t(b) WHERE k"]
+
+    it "knows the rowid by the column that is its alias" do
+      Fixture.with_table(by_alias) { |table| Fixture.rowid_is_k?(table, slot: 2).should be_true }
+    end
+
+    context "at the boundary: a column that is no alias" do
+      it "is false" do
+        Fixture.with_table(["CREATE TABLE t(k, b)", "CREATE INDEX i ON t(b) WHERE k"]) { |table| Fixture.rowid_is_k?(table, slot: 2).should be_false }
+      end
+    end
+
+    context "just past the boundary: the rowid of the next entry" do
+      it "is false" do
+        Fixture.with_table(by_alias) { |table| Fixture.rowid_is_k?(table, slot: 3).should be_false }
       end
     end
   end
@@ -164,6 +220,10 @@ describe "INDEXED BY a partial index, next to C" do
     setup = ["CREATE TABLE t(k INTEGER PRIMARY KEY, b)", "CREATE INDEX i ON t(b) WHERE k > 5",
              "CREATE INDEX by_rowid ON t(b) WHERE rowid > 5", Fixture::ISSUE_ROWS]
     Fixture.differences(setup, ["SELECT b FROM t INDEXED BY i WHERE rowid > 5", "SELECT b FROM t INDEXED BY by_rowid WHERE k > 5"], Fixture::RUNS).should be_empty
+    ["k IS NOT NULL", "k IS NULL", "k"].each do |condition|
+      by_alias = ["CREATE TABLE t(k INTEGER PRIMARY KEY, b)", "CREATE INDEX i ON t(b) WHERE #{condition}", Fixture::ISSUE_ROWS]
+      Fixture.differences(by_alias, Fixture.three_statements("WHERE #{condition}"), Fixture::RUNS).should be_empty
+    end
     Fixture.differences(setup, ["SELECT b FROM t INDEXED BY i WHERE rowid", "SELECT b FROM t INDEXED BY i WHERE rowid = 9", "SELECT b FROM t INDEXED BY by_rowid WHERE b = 2"], Fixture::REFUSED).should be_empty
   end
 
@@ -200,6 +260,8 @@ describe "INDEXED BY a partial index, next to C" do
     setup = Fixture::ABOVE_FIVE + ["CREATE TABLE u(k)", "INSERT INTO u VALUES (9)"]
     Fixture.differences(setup, ["SELECT t.b FROM u LEFT JOIN t INDEXED BY i ON t.k > 5", "SELECT t.b FROM u LEFT JOIN t INDEXED BY i ON 1 WHERE t.k > 5"], Fixture::RUNS).should be_empty
     Fixture.differences(setup, ["SELECT t.b FROM u LEFT JOIN t INDEXED BY i ON t.b = 2", "SELECT t.b FROM t INDEXED BY i LEFT JOIN u ON t.k > 5"], Fixture::REFUSED).should be_empty
+    not_empty = Fixture::NOT_EMPTY + ["CREATE TABLE u(k)", "INSERT INTO u VALUES (9)"]
+    Fixture.differences(not_empty, ["SELECT t.b FROM u LEFT JOIN t INDEXED BY i ON 1 WHERE t.k IS NOT NULL", "SELECT t.b FROM u LEFT JOIN t INDEXED BY i ON 1 WHERE t.k NOTNULL"], Fixture::RUNS).should be_empty
   end
 
   # Terms whose proof Grant leaves to C keep running.

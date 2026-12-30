@@ -227,7 +227,7 @@ module Grant::SQLiteEngine::Query
         end
         position = table.column_index(part.column.value)
         if position
-          return term.is_a?(ColumnExpr) && term.slot == entry.slot && term.column == position
+          return ExpressionWalk.column_of(term, entry) == position
         end
         term.is_a?(RowidExpr) && term.slot == entry.slot && RowidName.rowid?(table, part.column.value)
       when SQL::Literal

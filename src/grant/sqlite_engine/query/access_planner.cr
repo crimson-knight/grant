@@ -67,14 +67,22 @@ module Grant::SQLiteEngine::Query
       while expression.is_a?(CollateExpr) || expression.is_a?(PassThroughExpr)
         expression = expression.children.first
       end
-      if expression.is_a?(NullTestExpr) && expression.negated?
-        return walk_non_null(expression.operand, slot)
+      if operand = not_null_operand(expression)
+        return walk_non_null(operand, slot)
       end
       while expression.is_a?(LogicalExpr) && expression.conjunction? && !expression.between?
         return true if implies_non_null_row?(expression.left, slot)
         expression = expression.right
       end
       walk_non_null(expression, slot)
+    end
+
+    # The operand of `x NOTNULL`, or of `x IS NOT NULL`, which is parsed as IS NOT.
+    private def self.not_null_operand(expression : Expr) : Expr?
+      return (expression.operand if expression.negated?) if expression.is_a?(NullTestExpr)
+      return unless expression.is_a?(ComparisonExpr) && expression.operator.is_not?
+      right = expression.right
+      expression.left if right.is_a?(ConstantExpr) && right.value.nil?
     end
 
     private def self.walk_non_null(expression : Expr, slot : Int32) : Bool
