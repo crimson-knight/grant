@@ -275,20 +275,17 @@ module Grant::CompositePrimaryKey::Transactions
       raise Grant::ReadOnlyRecordError.new("#{self.class.name}##{attribute_name} is read only")
     end
 
-    current_value = read_attribute(attribute_name)
-    raise "Cannot increment non-numeric attribute #{field}" unless current_value.is_a?(Number) || current_value.nil?
-
     scope = __key_scope
-    updated_value = (current_value.nil? ? 0 : current_value) + by
-    write_attribute(attribute_name, updated_value.as(Grant::Columns::Type))
-
     touch_time = Grant::Timestamps.current_time
     touched_columns = self.class.__counter_touch_columns(touch)
-    self.class.mark_write_operation
-    affected = self.class.__apply_counter_update(scope, {attribute_name => by}, touch, touch_time)
-    if affected == 0 && self.class.__multitenant? && !self.class._unscoped?
-      unless __key_scope.exists?
-        raise Grant::TenantMismatchError.new("#{self.class.name} row #{__key_description} is outside the current tenant.")
+    __keep_decimal_when_step_fails(attribute_name) do
+      delta = __add_to_attribute(attribute_name, by)
+      self.class.mark_write_operation
+      affected = self.class.__apply_counter_update(scope, {attribute_name => delta}, touch, touch_time, from_record: true)
+      if affected == 0 && self.class.__multitenant? && !self.class._unscoped?
+        unless __key_scope.exists?
+          raise Grant::TenantMismatchError.new("#{self.class.name} row #{__key_description} is outside the current tenant.")
+        end
       end
     end
 

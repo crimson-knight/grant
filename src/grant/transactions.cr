@@ -560,6 +560,11 @@ module Grant::Transactions
   # user.save(validate: false) # write regardless of validation state
   # ```
   def save(*, validate : Bool = true, skip_timestamps : Bool = false, context : (Symbol | Array(Symbol))? = nil) : Bool
+    previous = @_autosave_operation
+    operation = previous && previous.take_over?(object_id) ? previous : Grant::Autosave::Operation.new
+    @_autosave_operation = operation
+    operation.saving << object_id
+    _autosave_arrive(operation)
     guard_writes!
     guard_not_destroyed!("save")
     return true if self.class.suppressed?
@@ -588,7 +593,7 @@ module Grant::Transactions
       begin
         if validate
           save_context = context || ((@{{primary_key.name.id}} && !new_record?) ? :update : :create)
-          unless valid?(context: save_context)
+          unless _autosave_valid?(operation, save_context)
             @last_save_failed_validation = true
             save_succeeded = false
             return
@@ -612,7 +617,11 @@ module Grant::Transactions
               queue_commit_callback(:after_create_commit) if responds_to?(:queue_commit_callback)
             end
           end
-          __after_save unless around_halted?
+          unless around_halted?
+            operation.stored << object_id
+            __after_save
+            operation.finish(object_id)
+          end
           queue_commit_callback(:after_commit) if responds_to?(:queue_commit_callback) && !around_halted?
           run_commit_callbacks if responds_to?(:run_commit_callbacks) && !around_halted?
         end
@@ -658,6 +667,13 @@ module Grant::Transactions
 
     save_succeeded
   {% end %}
+  rescue error : Grant::RecordInvalid
+    raise error unless operation && operation.refusal == error
+    @last_save_failed_validation = true
+    false
+  ensure
+    operation.try(&.saving.delete(object_id))
+    @_autosave_operation = previous
   end
 
   # Persists the record like `#save`, but **raises** `Grant::RecordNotSaved`
@@ -898,7 +914,10 @@ module Grant::Transactions
 
   # Increments the in-memory value of a numeric *field* by *by* (default `1`)
   # **without persisting**. Returns `self` so calls can be chained. A `nil`
-  # current value is treated as `0`. Raises if the field is non-numeric.
+  # current value is treated as the zero of the column's own type, so the sum
+  # has that type. Raises if the field is non-numeric. A
+  # `BigDecimal` column takes an integer, a float or a `BigDecimal` and holds
+  # the exact sum, rounded to its `scale:` as on assignment.
   #
   # ```
   # class User < Grant::Base
@@ -911,11 +930,61 @@ module Grant::Transactions
   # user.save                           # persist the change
   # ```
   def increment(field : Symbol | String, by = 1) : self
-    current = read_attribute(field.to_s)
-    raise "Cannot increment non-numeric attribute #{field}" unless current.is_a?(Number) || current.nil?
-    new_value = (current.nil? ? 0 : current) + by
-    write_attribute(field.to_s, new_value.as(Grant::Columns::Type))
+    __add_to_attribute(field.to_s, by)
     self
+  end
+
+  # Returns the amount for the row. A pending edit of a decimal is read before
+  # the assignment, which can clear it, and becomes part of that amount.
+  private def __add_to_attribute(attribute_name : String, by)
+    self.class.__check_counter_name(attribute_name)
+    current = read_attribute(attribute_name)
+    raise ArgumentError.new("Cannot increment non-numeric attribute #{attribute_name}") unless current.is_a?(Number) || current.nil?
+    {% if Grant::BIG_DECIMAL_SUPPORT %}
+      if self.class.__decimal_declaration(attribute_name).kind.big?
+        decimal = self.class.__decimal_column(attribute_name)
+        amount = Grant::Counters::DecimalColumn.amount(attribute_name, by)
+        decimal.checked(amount) if decimal
+        value = current.as?(BigDecimal)
+        change = attribute_change_to_be_saved(attribute_name)
+        stored = change ? Grant::Converters::Decimal.from_db(change[0]) : value
+        edit = Grant::Counters::DecimalStep::Edit.new(value) if change
+        step = Grant::Counters::DecimalStep.decide(self.class.__decimal_scale(attribute_name), stored, edit, amount)
+        write_attribute(attribute_name, step.remembered)
+        return step.difference || by
+      end
+      raise ArgumentError.new("Cannot add the BigDecimal #{by} to #{attribute_name}, which is not a BigDecimal column") if by.is_a?(BigDecimal)
+    {% end %}
+    write_attribute(attribute_name, (current.nil? ? __zero_of(attribute_name) : current) + by)
+    by
+  end
+
+  # The number that an empty *column* counts from: the zero of its own type, so
+  # that the sum has this type too. Every other column counts from an `Int32`.
+  private def __zero_of(column : String) : Int8 | Int16 | Int32 | Int64 | Float32 | Float64
+    {% for number in [Int8, Int16, Int64, Float32, Float64] %}
+      {% columns = @type.instance_vars.select { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:setter_type].resolve == number.resolve } %}
+      {% unless columns.empty? %}
+        return {{number}}.zero if { {{columns.map(&.name.stringify).splat}} }.includes?(column)
+      {% end %}
+    {% end %}
+    0
+  end
+
+  # Runs one counter step. When it fails, a record whose counter is a decimal
+  # column gets back what it held before: the next step writes a pending change
+  # too, so a repeated call would add the amount of the failed one as well.
+  private def __keep_decimal_when_step_fails(attribute_name : String, & : -> Nil) : Nil
+    undo = nil
+    {% if Grant::BIG_DECIMAL_SUPPORT %}
+      undo = __transaction_rollback_action if self.class.__decimal_declaration(attribute_name).kind.big?
+    {% end %}
+    begin
+      yield
+    rescue error
+      undo.try &.call
+      raise error
+    end
   end
 
   # Increments a numeric *field* by *by* (default `1`) and persists only that
@@ -958,11 +1027,6 @@ module Grant::Transactions
       raise Grant::ReadOnlyRecordError.new("#{self.class.name}##{attribute_name} is read only")
     end
 
-    current_value = read_attribute(attribute_name)
-    raise "Cannot increment non-numeric attribute #{field}" unless current_value.is_a?(Number) || current_value.nil?
-
-    updated_value = (current_value.nil? ? 0 : current_value) + by
-    write_attribute(attribute_name, updated_value.as(Grant::Columns::Type))
     primary_key_value = self.primary_key_value.as(Grant::Columns::Type)
 
     query = if self.class.__multitenant?
@@ -972,18 +1036,22 @@ module Grant::Transactions
             end
     touch_time = Grant::Timestamps.current_time
     touched_columns = self.class.__counter_touch_columns(touch)
-    affected = self.class.__apply_counter_update(
-      query.where(self.class.primary_name, :eq, primary_key_value),
-      {attribute_name => by},
-      touch,
-      touch_time
-    )
-    if affected == 0 && self.class.__multitenant? && !self.class._unscoped?
-      row_is_in_scope = self.class.__tenant_write_scope
-        .where(self.class.primary_name, :eq, primary_key_value)
-        .exists?
-      unless row_is_in_scope
-        raise Grant::TenantMismatchError.new("#{self.class.name} row #{primary_key_value} is outside the current tenant.")
+    __keep_decimal_when_step_fails(attribute_name) do
+      delta = __add_to_attribute(attribute_name, by)
+      affected = self.class.__apply_counter_update(
+        query.where(self.class.primary_name, :eq, primary_key_value),
+        {attribute_name => delta},
+        touch,
+        touch_time,
+        from_record: true
+      )
+      if affected == 0 && self.class.__multitenant? && !self.class._unscoped?
+        row_is_in_scope = self.class.__tenant_write_scope
+          .where(self.class.primary_name, :eq, primary_key_value)
+          .exists?
+        unless row_is_in_scope
+          raise Grant::TenantMismatchError.new("#{self.class.name} row #{primary_key_value} is outside the current tenant.")
+        end
       end
     end
 
