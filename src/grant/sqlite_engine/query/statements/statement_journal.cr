@@ -112,29 +112,6 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    # Whether C visits an UPDATE's rows in rowid order: unless it runs
-    # one-pass over its scan (ONEPASS_MULTI), it collects the rowids in an
-    # ephemeral table first. One-pass needs no RETURNING (a trigger), no
-    # FROM, no foreign key work, no rowid change, no REPLACE, no subquery
-    # in WHERE, and a scan index the statement does not change.
-    def self.update_in_rowid_order?(session : Session, table : WriteTable, statement : SQL::Update,
-                                    override : ConflictAction, list_of_changed : Array(Int32), scan_index_root : UInt32?) : Bool
-      return true unless statement.returning.nil? && statement.from.nil?
-      return true if list_of_changed.includes?(-1) || table.rowid_alias.try { |position| list_of_changed.includes?(position) }
-      return true if override.replace? || table.rowid_conflict.replace? || table.list_of_indexes.any?(&.conflict.replace?)
-      if session.foreign_keys?
-        child = table.list_of_foreign_keys.any? { |rule| rule.list_of_child_positions.any? { |position| list_of_changed.includes?(position) } }
-        return true if child || !session.list_of_child_tables(table).empty?
-      end
-      where = statement.where
-      return true if where && TextScan.contains_word?(where.to_sql, "SELECT")
-      return false unless scan_index_root
-      table.list_of_indexes.any? do |rule|
-        rule.layout.entry.root_page == scan_index_root &&
-          rule.layout.list_of_key_positions.any? { |position| list_of_changed.includes?(position) }
-      end
-    end
-
     # Whether C visits a DELETE's rows in rowid order (a RowSet) rather
     # than one-pass over its scan: triggers (RETURNING), foreign key work
     # and subqueries in WHERE take the two-pass path.

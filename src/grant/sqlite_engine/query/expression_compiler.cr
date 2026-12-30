@@ -134,6 +134,8 @@ module Grant::SQLiteEngine::Query
         operand = compile_expression(expression.operand, context)
         low = compile_comparison(ComparisonOperator::GreaterOrEqual, operand, compile_expression(expression.low, context))
         high = compile_comparison(ComparisonOperator::LessOrEqual, operand, compile_expression(expression.high, context))
+        low.computes_left_first if low.is_a?(ComparisonExpr)
+        high.computes_left_first if high.is_a?(ComparisonExpr)
         both = LogicalExpr.new(true, low, high)
         both.between = true
         expression.negated ? NotExpr.new(both) : both
@@ -625,9 +627,10 @@ module Grant::SQLiteEngine::Query
       collations = operands.map_with_index do |left, index|
         Query.binary_collation(left, plan.list_of_first_core_columns[index]?)
       end
-      descending = operands.size == 1 && descending_index_for_in?(query, plan, operands[0], context)
+      live_keys = live_keys_of(query, plan, affinities[0], collations[0], context)
+      descending = !live_keys && operands.size == 1 && descending_index_for_in?(query, plan, operands[0], context)
       InSelectExpr.new(plan.producer, plan.outer_slots, operands, affinities, collations, negated,
-        nulls_from_first_entry_only: descending)
+        nulls_from_first_entry_only: descending, live_keys: live_keys)
     end
 
     # sqlite3FindInIndex: `x IN (SELECT col FROM table)` (one table, no

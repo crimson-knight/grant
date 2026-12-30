@@ -252,7 +252,7 @@ module Grant::SQLiteEngine::Query
       ordered = upsert ? upsert.list_of_rules_in_check_order(table) : table.list_of_rules_in_check_order
       ordered.each do |rule|
         if rule
-          next if changes && !visits_index?(table, rule, changes)
+          next if changes && !changes.visits_index?(@session, rule)
           index_expressions(table, rule)
           next unless rule.unique?
           conflict(table, StatementJournal.resolved(override, rule.conflict), upsert.try(&.clause_for(rule)), rule, fires_programs)
@@ -321,7 +321,7 @@ module Grant::SQLiteEngine::Query
     private def check_constraints(table : WriteTable, override : ConflictAction, changes : UpdateChanges?) : Nil
       action = StatementJournal.resolved(override, nil)
       table.list_of_checks.each do |check|
-        next if changes && !reads_changed?(table, check.expression, changes)
+        next if changes && !changes.reads_changed?(check.expression)
         with_readable(table, nil) { expression(check.expression) }
         # REPLACE is ABORT for a CHECK.
         @may_abort = true if action.abort? || action.replace?
@@ -556,15 +556,6 @@ module Grant::SQLiteEngine::Query
 
     # ------------------------------------------------------------ indexes
 
-    # aRegIdx: whether update.c makes a new entry for *rule*'s index.
-    private def visits_index?(table : WriteTable, rule : IndexRule, changes : UpdateChanges) : Bool
-      return true if changes.deletes_old_row_first?(changes.foreign_key_requirement(@session))
-      list_of_changed = changes.list_of_changed
-      return true if rule.layout.list_of_key_positions.any? { |position| position >= 0 && list_of_changed.includes?(position) }
-      return true if rule.list_of_key_expressions.any? { |key| reads_changed?(table, key, changes) }
-      rule.where.try { |where| reads_changed?(table, where, changes) } || false
-    end
-
     # sqlite3GenerateRowIndexDelete: the key of every index entry.
     private def index_deletes(table : WriteTable) : Nil
       table.list_of_indexes.each { |rule| index_expressions(table, rule) }
@@ -638,17 +629,6 @@ module Grant::SQLiteEngine::Query
         collation = comparator.list_of_key_columns[offset].collation
         list_of_terms.any? { |term| term.position == named && term.serves?(collation) && (takes_is || !term.is?) }
       end
-    end
-
-    # sqlite3ExprReferencesUpdatedColumn.
-    private def reads_changed?(table : WriteTable, value : SQL::Expression, changes : UpdateChanges) : Bool
-      if value.is_a?(SQL::ColumnReference)
-        name = value.column.value
-        position = table.table_info.column_index(name)
-        return changes.changes_rowid? if position.nil? || position == table.rowid_alias
-        return changes.list_of_changed.includes?(position)
-      end
-      ParameterScan::Walker.children(value).any? { |child| reads_changed?(table, child, changes) }
     end
 
     # ------------------------------------------------------------ expressions

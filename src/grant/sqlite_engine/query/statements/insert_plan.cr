@@ -15,6 +15,11 @@ module Grant::SQLiteEngine::Query
     @returning : RowProgram?
 
     @trigger_programs : TriggerProgramCache?
+    # Whether the source reads the table written (readsTable).
+    @source_reads_target = false
+    # When the source is read, for one setting of PRAGMA foreign_keys.
+    @timing : InsertTiming? = nil
+    @timing_foreign_keys = false
 
     # *override* is the conflict policy of the statement whose trigger runs
     # this one: when it gave one, it replaces this statement's own.
@@ -62,7 +67,13 @@ module Grant::SQLiteEngine::Query
         if with_clause = @statement.with_clause
           query = SQL::SelectStatement.new(with_clause, source.cores, source.operators, source.order_by, source.limit)
         end
-        compiled = Compiler.new(@session).compile_insert_source(query, positions)
+        compiler = Compiler.new(@session)
+        compiler.written_table = info
+        # A foreign key action or a trigger of the insert can change a table
+        # the source still reads.
+        compiler.looks_keys_up_live = true
+        compiled = compiler.compile_insert_source(query, positions)
+        @source_reads_target = compiler.reads_written_table?
         width = compiled.list_of_column_names.size
         if @statement.columns.nil? && width != positions.size
           raise SQLError.new("table #{info.name} has #{positions.size} columns but #{width} values were supplied")
@@ -71,9 +82,9 @@ module Grant::SQLiteEngine::Query
           raise SQLError.new("#{width} values for #{positions.size} columns")
         end
         @source = compiled
-        # One VALUES row is copied into the table row before anything is
-        # written, so its values can be evaluated into one reused array.
-        compiled.producer.lend_rows unless StatementJournal.several_rows?(@statement)
+        # A row that is inserted before the next is read can be evaluated
+        # into one reused array.
+        compiled.producer.lend_rows unless timing_of_source.stores_source_first?
       end
       @upsert = UpsertPlan.compile(@table, @statement.upserts, @target_name)
       if (upsert = @upsert) && (scope = @session.trigger_scope)
@@ -228,42 +239,50 @@ module Grant::SQLiteEngine::Query
       @row_buffer = row
     end
 
-    # The source rows, read in full before the first write so a SELECT
-    # from the table itself does not see its own inserts.
+    # Yields the source rows, each valid until the block returns, while the
+    # source is read or after it was read to its end (`InsertTiming`).
     private def each_source_row(list_of_parameters : Array(Value), & : Array(Value) ->) : Nil
       compiled = @source
       unless compiled
         yield [] of Value
         return
       end
-      first, second, rows = Frame.reuse(@frame_keeper, compiled.slot_count, compiled.aggregate_count, list_of_parameters, @session) do |frame|
-        read_source_rows(compiled.producer, frame)
+      timing = timing_of_source
+      producer = compiled.producer
+      stored = Frame.reuse(@frame_keeper, compiled.slot_count, compiled.aggregate_count, list_of_parameters, @session) do |frame|
+        producer.open(frame)
+        next stored_rows(producer, frame) if timing.stores_source_first?
+        while row = producer.next_row(frame)
+          if timing.keeps_place?
+            frame.save_positions
+            yield row
+            frame.restore_rows
+          else
+            yield row
+          end
+        end
+        nil
       end
-      return unless first
-      unless second && rows
-        # One row (a VALUES row): read in full already, no list needed.
-        yield first
-        return
-      end
-      rows.each { |each_row| yield each_row }
+      stored.try &.each { |row| yield row }
+    end
+
+    private def timing_of_source : InsertTiming
+      timing = @timing
+      foreign_keys = @session.foreign_keys?
+      return timing if timing && @timing_foreign_keys == foreign_keys
+      @timing_foreign_keys = foreign_keys
+      @timing = InsertTiming.for(RowTimingFacts.of_insert(@session, @table, @statement, @source_reads_target))
     end
 
     # The frame the source rows are read in, kept for the next run.
     @frame_keeper = FrameKeeper.new
 
-    # Every source row: the first, the second and, when there is a second,
-    # the list of them all.
-    private def read_source_rows(producer : Producer, frame : Frame) : {Array(Value)?, Array(Value)?, Array(Array(Value))?}
-      producer.open(frame)
-      first = producer.next_row(frame)
-      return {nil, nil, nil} unless first
-      second = producer.next_row(frame)
-      return {first, nil, nil} unless second
-      rows = [first, second]
+    private def stored_rows(producer : Producer, frame : Frame) : Array(Array(Value))
+      rows = [] of Array(Value)
       while row = producer.next_row(frame)
         rows << row
       end
-      {first, second, rows}
+      rows
     end
   end
 end

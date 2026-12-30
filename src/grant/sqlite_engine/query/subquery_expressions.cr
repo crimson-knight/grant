@@ -148,12 +148,19 @@ module Grant::SQLiteEngine::Query
 
     def initialize(producer : Producer, outer_slots : Set(Int32), @list_of_operands : Array(Expr),
                    @list_of_affinities : Array(ExpressionAffinity), @list_of_collations : Array(Collation), @negated : Bool,
-                   @nulls_from_first_entry_only : Bool = false)
+                   @nulls_from_first_entry_only : Bool = false, @live_keys : LiveKeyLookup? = nil)
       super(producer, outer_slots)
       mark_collate_from(@list_of_operands)
     end
 
+    # With *live_keys* the values are looked up there instead of in a set of
+    # the subquery's rows.
+    # collar: none, update_current_row_differential_spec.cr covers it against C
     def evaluate(frame : Frame) : Value
+      if live_keys = @live_keys
+        found = found_live(live_keys, frame)
+        return found.nil? ? nil : (found == @negated ? 0_i64 : 1_i64)
+      end
       load(frame) unless cached?(frame)
       return (@negated ? 1_i64 : 0_i64) if @empty
       values = @list_of_operands.map_with_index do |operand, index|
@@ -162,6 +169,22 @@ module Grant::SQLiteEngine::Query
       found = values.size == 1 ? single(values[0]) : vector(values)
       return if found.nil?
       found == @negated ? 0_i64 : 1_i64
+    end
+
+    # Whether the left operand is one of *live_keys*, as sqlite3ExprCodeIN
+    # tests it against an index: whether there is a NULL among them is looked
+    # up at the first test of a run (sqlite3SetHasNullFlag), and a test that
+    # finds no equal value then checks the first index entry again.
+    # collar: none, only #evaluate calls it; update_current_row_differential_spec.cr covers it against C
+    private def found_live(live_keys : LiveKeyLookup, frame : Frame) : Bool?
+      unless cached?(frame)
+        @has_null_row = live_keys.holds_null?
+        remember(frame)
+      end
+      value = live_keys.convert(@list_of_operands[0].evaluate(frame))
+      return live_keys.empty? ? false : nil if value.nil?
+      return true if live_keys.includes?(value)
+      @has_null_row && live_keys.holds_null? ? nil : false
     end
 
     private def single(value : Value) : Bool?

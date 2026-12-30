@@ -35,13 +35,6 @@ private module ForeignKeyJournalFixture
     raise "expected UPDATE" unless statement.is_a?(SQL::Update)
     Query::StatementJournal.for_update(session, parent, statement, Query::ConflictAction::Ignore, [0])
   end
-
-  # Returns the visit order decision for a non-key update.
-  def self.orders_update?(session : Query::Session, parent : Query::WriteTable) : Bool
-    statement = SQL::Parser.parse("UPDATE main.p SET v = 3")
-    raise "expected UPDATE" unless statement.is_a?(SQL::Update)
-    Query::StatementJournal.update_in_rowid_order?(session, parent, statement, Query::ConflictAction::Default, [1], nil)
-  end
 end
 
 describe Grant::SQLiteEngine::Query::StatementJournal do
@@ -90,58 +83,6 @@ describe Grant::SQLiteEngine::Query::StatementJournal do
       it "ignores the relationship to temp.p" do
         ForeignKeyJournalFixture.with_parent("temp") do |session, parent|
           ForeignKeyJournalFixture.journals_update?(session, parent).should be_false
-        end
-      end
-    end
-  end
-
-  describe ".update_in_rowid_order?" do
-    it "uses rowid order for a local child" do
-      ForeignKeyJournalFixture.with_parent("main") do |session, parent|
-        ForeignKeyJournalFixture.orders_update?(session, parent).should be_true
-      end
-    end
-
-    context "at the boundary: a second schema also has the child" do
-      it "keeps the local relationship" do
-        ForeignKeyJournalFixture.with_parent("main") do |session, parent|
-          session.prepare("CREATE TEMP TABLE c(y)").step
-          ForeignKeyJournalFixture.orders_update?(session, parent).should be_true
-        end
-      end
-    end
-
-    context "just past the boundary: only temp has the child" do
-      it "ignores the relationship to temp.p" do
-        ForeignKeyJournalFixture.with_parent("temp") do |session, parent|
-          ForeignKeyJournalFixture.orders_update?(session, parent).should be_false
-        end
-      end
-    end
-  end
-end
-
-describe Grant::SQLiteEngine::Query::WriteTable do
-  describe "#has_writing_foreign_key_actions?" do
-    it "uses the DELETE action for a local child" do
-      ForeignKeyJournalFixture.with_parent("main") do |session, parent|
-        parent.has_writing_foreign_key_actions?(session).should be_true
-      end
-    end
-
-    context "at the boundary: a second schema also has the child" do
-      it "keeps the local relationship" do
-        ForeignKeyJournalFixture.with_parent("main") do |session, parent|
-          session.prepare("CREATE TEMP TABLE c(y)").step
-          parent.has_writing_foreign_key_actions?(session).should be_true
-        end
-      end
-    end
-
-    context "just past the boundary: only temp has the child" do
-      it "ignores the relationship to temp.p" do
-        ForeignKeyJournalFixture.with_parent("temp") do |session, parent|
-          parent.has_writing_foreign_key_actions?(session).should be_false
         end
       end
     end

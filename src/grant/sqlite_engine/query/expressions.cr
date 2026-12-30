@@ -459,13 +459,67 @@ module Grant::SQLiteEngine::Query
     end
   end
 
+  # The order a binary operator computes its operands in (exprComputeOperands).
+  enum OperandOrder : UInt8
+    Undecided
+    # Both, the left one first.
+    LeftThenRight
+    # The left one; the right one, which holds a subquery, unless that is NULL.
+    RightUnlessLeftIsNull
+    # The right one; the left one, which holds a subquery, unless that is NULL.
+    LeftUnlessRightIsNull
+  end
+
+  # The operands of an arithmetic, bitwise, `||` or comparison operator. One
+  # that holds a subquery is computed after one that holds none, and not at
+  # all when the other operand is NULL, which makes the result NULL. An
+  # uncorrelated subquery is computed once per statement, so the row that
+  # first needs it decides which rows it reads.
+  module OperandsBesideSubquery
+    @operand_order = OperandOrder::Undecided
+
+    # collar: none, only the operators' #evaluate and #jump? call it; update_current_row_differential_spec.cr covers it against C
+    private def operand_order : OperandOrder
+      order = @operand_order
+      return order unless order.undecided?
+      @operand_order = if @right.has_subquery?
+                         OperandOrder::RightUnlessLeftIsNull
+                       elsif @left.has_subquery?
+                         OperandOrder::LeftUnlessRightIsNull
+                       else
+                         OperandOrder::LeftThenRight
+                       end
+    end
+
+    # The left and the right value, or nil when a NULL left the other operand
+    # uncomputed.
+    # collar: none, only the operators' #evaluate and #jump? call it; update_current_row_differential_spec.cr covers it against C
+    private def operands_in(order : OperandOrder, frame : Frame) : {Value, Value}?
+      if order.left_unless_right_is_null?
+        right = @right.evaluate(frame)
+        return if right.nil?
+        return {@left.evaluate(frame), right}
+      end
+      left = @left.evaluate(frame)
+      return if left.nil? && order.right_unless_left_is_null?
+      {left, @right.evaluate(frame)}
+    end
+  end
+
   class ArithmeticExpr < Expr
+    include OperandsBesideSubquery
+
     def initialize(@operator : ValueSemantics::Arithmetic, @left : Expr, @right : Expr)
       mark_collate_from({@left, @right})
     end
 
+    # collar: none, update_current_row_differential_spec.cr covers it against C
     def evaluate(frame : Frame) : Value
-      ValueSemantics.arithmetic(@operator, @left.evaluate(frame), @right.evaluate(frame))
+      order = operand_order
+      if order.left_then_right?
+        return ValueSemantics.arithmetic(@operator, @left.evaluate(frame), @right.evaluate(frame))
+      end
+      operands_in(order, frame).try { |left, right| ValueSemantics.arithmetic(@operator, left, right) }
     end
 
     def collation_children : Array(Expr)
@@ -478,12 +532,19 @@ module Grant::SQLiteEngine::Query
   end
 
   class BitwiseExpr < Expr
+    include OperandsBesideSubquery
+
     def initialize(@operator : ValueSemantics::Bitwise, @left : Expr, @right : Expr)
       mark_collate_from({@left, @right})
     end
 
+    # collar: none, update_current_row_differential_spec.cr covers it against C
     def evaluate(frame : Frame) : Value
-      ValueSemantics.bitwise(@operator, @left.evaluate(frame), @right.evaluate(frame))
+      order = operand_order
+      if order.left_then_right?
+        return ValueSemantics.bitwise(@operator, @left.evaluate(frame), @right.evaluate(frame))
+      end
+      operands_in(order, frame).try { |left, right| ValueSemantics.bitwise(@operator, left, right) }
     end
 
     def collation_children : Array(Expr)
@@ -496,15 +557,18 @@ module Grant::SQLiteEngine::Query
   end
 
   class ConcatExpr < Expr
+    include OperandsBesideSubquery
+
     def initialize(@left : Expr, @right : Expr)
       mark_collate_from({@left, @right})
     end
 
+    # collar: none, update_current_row_differential_spec.cr covers it against C
     def evaluate(frame : Frame) : Value
-      left = @left.evaluate(frame)
-      return if left.nil?
-      right = @right.evaluate(frame)
-      return if right.nil?
+      operands = operands_in(operand_order, frame)
+      return unless operands
+      left, right = operands
+      return if left.nil? || right.nil?
       "#{ValueSemantics.text(left)}#{ValueSemantics.text(right)}"
     end
 
@@ -618,6 +682,7 @@ module Grant::SQLiteEngine::Query
     # exprCodeTargetAndOr: as a value, both operands are evaluated, except
     # that an operand holding a subquery is skipped once the other one
     # settles the result (and the simplified form of a constant operand).
+    # collar: none, update_current_row_differential_spec.cr covers it against C
     def evaluate(frame : Frame) : Value
       alternative = simplified
       unless alternative.same?(self)
@@ -631,7 +696,7 @@ module Grant::SQLiteEngine::Query
         left = ValueSemantics.truth(@left.evaluate(frame))
       else
         left = ValueSemantics.truth(@left.evaluate(frame))
-        return (settled ? 1_i64 : 0_i64) if left == settled && @right.has_subquery?
+        return (settled ? 1_i64 : 0_i64) if left == settled && !between? && @right.has_subquery?
         right = ValueSemantics.truth(@right.evaluate(frame))
       end
       combine(left, right)
@@ -696,6 +761,8 @@ module Grant::SQLiteEngine::Query
   # A comparison of two values with the affinity and collation SQLite
   # chooses for the pair (codeCompare).
   class ComparisonExpr < Expr
+    include OperandsBesideSubquery
+
     getter operator : ComparisonOperator
     getter left : Expr
     getter right : Expr
@@ -708,8 +775,28 @@ module Grant::SQLiteEngine::Query
       @collation = Query.binary_collation(@left, @right)
     end
 
+    # collar: none, update_current_row_differential_spec.cr covers it against C
     def evaluate(frame : Frame) : Value
-      ComparisonExpr.compare_values(@operator, @left.evaluate(frame), @right.evaluate(frame), @comparison_affinity, @collation)
+      order = operand_order
+      if order.left_then_right?
+        return ComparisonExpr.compare_values(@operator, @left.evaluate(frame), @right.evaluate(frame), @comparison_affinity, @collation)
+      end
+      operands_in(order, frame).try do |left, right|
+        ComparisonExpr.compare_values(@operator, left, right, @comparison_affinity, @collation)
+      end
+    end
+
+    # IS and IS NOT always need both operands.
+    # collar: none, only the operators' #evaluate and #jump? call it; update_current_row_differential_spec.cr covers it against C
+    private def operand_order : OperandOrder
+      @operator.null_safe? ? OperandOrder::LeftThenRight : super
+    end
+
+    # One half of `x BETWEEN low AND high`: x is computed before both bounds,
+    # with a subquery or without.
+    # collar: none, only the compiler's BETWEEN calls it; update_current_row_differential_spec.cr covers it against C
+    def computes_left_first : Nil
+      @operand_order = @right.has_subquery? ? OperandOrder::RightUnlessLeftIsNull : OperandOrder::LeftThenRight
     end
 
     def self.compare_values(operator : ComparisonOperator, left : Value, right : Value,

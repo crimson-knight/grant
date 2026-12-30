@@ -70,6 +70,7 @@ module Grant::SQLiteEngine::Query
         return {entry, PseudoRowSource.new(slot, pseudo).as(RowSource)}
       end
       result = previous_def
+      note_written_table(result[0].table)
       if (name = @capture_name) && @captured_slot.nil? && context.parent.nil? &&
          reference.name.value.compare(name, case_insensitive: true) == 0
         @captured_slot = result[0].slot
@@ -82,6 +83,18 @@ module Grant::SQLiteEngine::Query
         end
       end
       result
+    end
+
+    # The table a write statement changes, for `reads_written_table?`.
+    property written_table : TableInfo? = nil
+    # Whether the query opens `written_table`, in its FROM or in a query
+    # inside it, a view or a WITH (readsTable).
+    getter? reads_written_table = false
+
+    private def note_written_table(table : TableInfo?) : Nil
+      written = @written_table
+      return unless table && written
+      @reads_written_table = true if table.name.compare(written.name, case_insensitive: true) == 0 && table.database.same?(written.database)
     end
 
     # The table a RETURNING list belongs to, and the slot of its row: a
@@ -175,9 +188,15 @@ module Grant::SQLiteEngine::Query
       compiler.returning_table = @list_of_pseudo_tables.first?.try(&.table) if returning
       compiler.refuses_aggregates = refuses_aggregates || returning
       compiler.plain_json = plain_json
+      compiler.looks_keys_up_live = true
       @compiled = compiler.compile(statement)
+      @holds_rows_open = compiler.holds_rows_open?
       @list_of_column_names = @compiled.list_of_column_names
     end
+
+    # Whether a subquery can wait half read from one evaluation in a frame to
+    # the next, while the statement writes rows in between.
+    @holds_rows_open : Bool
 
     # Expressions as result columns.
     def self.columns(list_of_expressions : Array(SQL::Expression)) : Array(SQL::ResultColumn)
@@ -197,8 +216,31 @@ module Grant::SQLiteEngine::Query
       Frame.new(@compiled.slot_count, @compiled.aggregate_count, list_of_parameters, @session)
     end
 
-    # `evaluate` in *frame*, from `frame_for_run`.
+    # Tells the program that its caller reads each evaluation's values before
+    # it asks for the next (`Producer#lend_rows`).
+    def lend_rows : Nil
+      @compiled.producer.lend_rows
+    end
+
+    # Yields a frame for one run of the statement, as `frame_for_run` makes
+    # it, and keeps it for the next run.
+    def run_in_frame(list_of_parameters : Array(Value), & : Frame -> T) : T forall T
+      Frame.reuse(@frame_keeper, @compiled.slot_count, @compiled.aggregate_count, list_of_parameters, @session) { |frame| yield frame }
+    end
+
+    @frame_keeper = FrameKeeper.new
+
+    # `evaluate` in *frame*, from `frame_for_run` or `run_in_frame`.
     def evaluate_in(frame : Frame) : Array(Value)?
+      return first_row(frame) unless @holds_rows_open
+      frame.restore_rows
+      values = first_row(frame)
+      frame.save_positions
+      values
+    end
+
+    # collar: none, only #evaluate and #evaluate_in call it; row_program_spec.cr covers it there
+    private def first_row(frame : Frame) : Array(Value)?
       producer = @compiled.producer
       context = @deterministic_context
       unless context

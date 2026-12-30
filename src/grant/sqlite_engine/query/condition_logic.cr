@@ -51,9 +51,17 @@ module Grant::SQLiteEngine::Query
     # Two numbers compare without conversion (no comparison affinity
     # changes a number beside a number), so the truth comes straight from
     # sqlite3MemCompare; anything else takes `evaluate`'s path.
+    # collar: none, update_current_row_differential_spec.cr covers it against C
     def jump?(frame : Frame, if_true : Bool, jump_if_null : Bool) : Bool
-      left = Expr.value_of(@left, frame)
-      right = Expr.value_of(@right, frame)
+      order = operand_order
+      if order.left_then_right?
+        left = Expr.value_of(@left, frame)
+        right = Expr.value_of(@right, frame)
+      else
+        operands = operands_in(order, frame)
+        return jump_if_null unless operands
+        left, right = operands
+      end
       if (left.is_a?(Int64) || left.is_a?(Float64)) && (right.is_a?(Int64) || right.is_a?(Float64))
         return @operator.holds?(ValueSemantics.compare(left, right)) == if_true
       end
@@ -93,11 +101,13 @@ module Grant::SQLiteEngine::Query
     end
 
     # exprEvalRhsFirst: the right operand first when only the left one
-    # holds a subquery.
+    # holds a subquery. exprCodeBetween's AND goes from low to high whatever
+    # its bounds hold.
+    # collar: none, only #evaluate and #jump? call it; update_current_row_differential_spec.cr covers it against C
     def right_first? : Bool
       known = @right_first
       return known unless known.nil?
-      @right_first = @left.has_subquery? && !@right.has_subquery?
+      @right_first = !between? && @left.has_subquery? && !@right.has_subquery?
     end
 
     def jump?(frame : Frame, if_true : Bool, jump_if_null : Bool) : Bool
