@@ -232,20 +232,23 @@ module Grant
           (ids_by_type[type_name] ||= [] of Grant::Columns::Type) << target_id
         end
       end
-      # Keys are compared as text so a String (or UUID) foreign key column can
-      # point at targets whose primary key is numeric or a UUID.
-      lookup = {} of Tuple(String, String) => Grant::Base
+      # A String foreign key can name a UUID, integer or decimal. Use the
+      # target's declaration for both sides of each lookup.
+      models = {} of String => Grant::Base.class
+      lookup = {} of Tuple(String, Grant::Columns::Type) => Grant::Base
       ids_by_type.each do |type_name, ids|
         Grant::Polymorphic.load_polymorphic_batch(type_name, primary_key, ids.uniq).each do |target|
-          key = primary_key ? target.__read_key(primary_key) : Grant::Polymorphic.primary_key_of(target)
-          lookup[{type_name, key.to_s}] = target
+          models[type_name] = target.class
+          column = primary_key || target.class.primary_name || next
+          key = target.__read_key(column)
+          lookup[{type_name, polymorphic_key(target.class, primary_key, key)}] = target
         end
       end
       records.each do |record|
         type_name = record.read_attribute(type_column)
         target_id = record.__read_key(foreign_key)
-        target = if type_name.is_a?(String) && !target_id.nil?
-                   lookup[{type_name, target_id.to_s}]?
+        target = if type_name.is_a?(String) && !target_id.nil? && (model = models[type_name]?)
+                   lookup[{type_name, polymorphic_key(model, primary_key, target_id)}]?
                  end
         record.set_loaded_association(name, target)
         record._adopt_strict_loading(target, false)
@@ -265,6 +268,11 @@ module Grant
       else
         relation.where("1 = 0")
       end
+    end
+
+    # collar: none, preload_polymorphic_belongs_to calls it. decimal_primary_key_spec.cr checks a string ID against a decimal.
+    private def self.polymorphic_key(model : Grant::Base.class, column : String?, key : Grant::Columns::Type) : Grant::Columns::Type
+      column ? model.__stored_key(column, key) : model.__key_identity(key)
     end
 
     @[TypeOnce]

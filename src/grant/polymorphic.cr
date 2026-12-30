@@ -110,6 +110,7 @@ module Grant::Polymorphic
 
     # Touches a polymorphic target through concrete model dispatch so its
     # timestamp columns and primary key are resolved at compile time.
+    # collar: none, the polymorphic touch API calls it. decimal_primary_key_spec.cr checks the neighboring timestamps.
     def self.touch_target(type_name : String, id : Int64, fields : Array(String)) : Nil
       case type_name
       {% for name, klass in REGISTERED_TYPES %}
@@ -124,8 +125,11 @@ module Grant::Polymorphic
             field_names = ["updated_at"] + fields
             parameters = [] of DB::Any
             field_names.each { parameters << time }
-            parameters << id
-            quoted_primary_key = {{klass}}.quote({{klass}}.primary_name)
+            column = {{ klass }}.primary_name || return
+            bound = {{ klass }}.__stored_key(column, id)
+            return unless bound.is_a?(Int64) || bound.is_a?(String)
+            parameters << bound
+            quoted_primary_key = {{ klass }}.quote(column)
             where_clause = "#{quoted_primary_key} = ?"
             {{klass}}.adapter.update_with_where({{klass}}.table_name, field_names, parameters, where_clause)
           end

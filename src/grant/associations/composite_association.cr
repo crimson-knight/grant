@@ -68,7 +68,7 @@ module Grant::CompositeAssociation
   @[TypeOnce]
   # collar: none, the association preloaders call it. decimal_key_lookup_spec.cr checks typed foreign keys.
   def self.key_values(record : Grant::Base, columns : Array(String)) : Array(Grant::Columns::Type)?
-    values = columns.map { |column| record.__read_key(column) }
+    values = Array(Grant::Columns::Type).new(columns.size) { |index| record.__read_key(columns[index]) }
     values.any?(Nil) ? nil : values
   end
 
@@ -156,7 +156,7 @@ module Grant::CompositeAssociation
     lookup = {} of Array(Grant::Columns::Type) => Grant::Base
     tuples.each_slice(Grant.settings.positive_in_clause_limit) do |chunk|
       loader.call(chunk).each do |target|
-        lookup[primary_keys.map { |column| target.__read_key(column) }] = target
+        key_values(target, primary_keys).try { |key| lookup[key] = target }
       end
     end
 
@@ -178,7 +178,7 @@ module Grant::CompositeAssociation
     grouped = {} of Array(Grant::Columns::Type) => Array(Grant::Base)
     tuples.each_slice(Grant.settings.positive_in_clause_limit) do |chunk|
       loader.call(chunk).each do |target|
-        (grouped[foreign_keys.map { |column| target.__read_key(column) }] ||= [] of Grant::Base) << target
+        key_values(target, foreign_keys).try { |key| (grouped[key] ||= [] of Grant::Base) << target }
       end
     end
 

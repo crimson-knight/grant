@@ -231,7 +231,10 @@ module Grant::AssociationOptions
             {column => delta})
           if association_loaded?({{association_name.id.stringify}})
             if parent = get_loaded_association({{association_name.id.stringify}}).as?({{model_class.id}})
-              parent.__counter_adjust_in_memory(column, delta) if {{model_class.id}}.__matches_key?({{model_class.id}}.primary_name, parent.read_attribute({{model_class.id}}.primary_name), parent_key)
+              key_column = {{ model_class.id }}.primary_name
+              if {{ model_class.id }}.__matches_key?(key_column, parent.read_attribute(key_column), parent_key)
+                parent.__counter_adjust_in_memory(column, delta)
+              end
             end
           end
         end

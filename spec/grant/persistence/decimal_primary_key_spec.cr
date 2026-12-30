@@ -63,6 +63,13 @@ DECIMAL_KEY_CASES = [[12, 0, "2 15 20 150"], [12, 4, "0.0020 1.5000 20.0000 1500
   class ChangedKeyEntry < KeyEntry
   end
 
+  class KeyPointer < Grant::Base
+    connection {{ adapter }}
+    table key_pointers
+    column id : Int64, primary: true
+    belongs_to :subject, polymorphic: true, foreign_key: subject_id : String?, optional: true
+  end
+
   class KeyPair < Grant::Base
     include Grant::CompositePrimaryKey
 
@@ -369,6 +376,37 @@ describe "a decimal primary key on #{CURRENT_ADAPTER}" do
     before = GC.stats.total_bytes
     calls.times { KeyEnd18s2.__stored_key("id", 1_i64) }
     (GC.stats.total_bytes - before).should be < calls
+  end
+
+  it "touches only the requested decimal key through polymorphic dispatch" do
+    KeyOwner18s2.migrator.drop_and_create
+    begin
+      %w[0.20 20.00].each do |text|
+        KeyOwner18s2.create!(code: Grant::Decimal128.parse(text), label: text)
+      end
+      KeyOwner18s2.all.update_all(updated_at: Time.utc(2001, 1, 1))
+      Grant::Polymorphic.touch_target(KeyOwner18s2.polymorphic_name, 20_i64, [] of String)
+      KeyOwner18s2.order(:label).to_a.map { |row| row.updated_at.try { |time| time.year > 2001 } }.should eq([false, true])
+    ensure
+      KeyOwner18s2.migrator.drop
+    end
+  end
+
+  it "matches a polymorphic String key against a decimal target on preload" do
+    KeyPointer.migrator.drop_and_create
+    KeyOwner19s2.migrator.drop_and_create
+    begin
+      KeyOwner19s2.create!(code: Grant::Decimal128.new(20), label: "large")
+      KeyOwner19s2.create!(code: Grant::Decimal128.parse("0.20"), label: "small")
+      %w[20 0.200 bad].each do |text|
+        KeyPointer.create!(subject_type: KeyOwner19s2.polymorphic_name, subject_id: text)
+      end
+      pointers = KeyPointer.preload(:subject).order(:id).to_a
+      pointers.map { |pointer| pointer.subject.try(&.read_attribute("label")) }.should eq(["large", "small", nil])
+    ensure
+      KeyPointer.migrator.drop
+      KeyOwner19s2.migrator.drop
+    end
   end
 
   describe "#becomes!" do

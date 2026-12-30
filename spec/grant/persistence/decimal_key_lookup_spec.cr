@@ -5,8 +5,9 @@ require "../../support/statement_recorder"
 # declaration always means (18, 4). Each pair of declarations gets the same
 # amounts, with expected coefficients calculated in last-place units.
 module DecimalKeyWalk
-  PRECISIONS = [18, 19]
-  SCALES     = [0, 2, 4]
+  PRECISIONS     = [18, 19]
+  SCALES         = [0, 2, 4]
+  FOREIGN_SCALES = [0, 2, 4, 6]
   alias Key = Int32 | Int64 | String | Grant::Decimal128
   record Input, spelling : Key, units : Int128?
 
@@ -113,6 +114,20 @@ module DecimalKeyWalk
       end
       rows(model).should eq(before)
     end
+    model.transaction do
+      updated = model.update(["2000", "20.000"], [{"label" => "first"}, {"label" => "second"}])
+      updated.map(&.label).should eq(["first", "second"])
+      rows(model).should eq(before.map do |row|
+        label = case row[0]
+                when Grant::Decimal128.new(2000) then "first"
+                when Grant::Decimal128.new(20)   then "second"
+                else                                  row[1]
+                end
+        {row[0], label, row[2]}
+      end)
+      raise Grant::Transaction::Rollback.new
+    end
+    rows(model).should eq(before)
     model.find(["2000", "20.000", "abc", "20"]).map(&.code).should eq([2000, 20, 20].map { |whole| Grant::Decimal128.new(whole) })
   end
 end
@@ -158,7 +173,7 @@ end
   {% end %}
 {% end %}
 
-# Each owner has seven foreign columns. The unqualified one exercises
+# Each owner has nine foreign columns. The unqualified one exercises
 # the implicit declaration. A second hop uses a plain integer equality.
 {% for precision in DecimalKeyWalk::PRECISIONS %}
   {% for scale in DecimalKeyWalk::SCALES %}
@@ -173,13 +188,15 @@ end
       {% if precision == 18 && scale == 2 %}
         accepts_nested_attributes_for notes : WalkNote18s2, allow_destroy: true
         enable_nested_saves
+        has_many :linked_owners, class_name: WalkOwner18s2, through: :notes, source: :owner
+        has_many :linked_notes, class_name: WalkNote18s2, through: :linked_owners, source: :notes
       {% end %}
       has_one :single_note, class_name: {{ note }}, foreign_key: :owner_code, primary_key: :code
       has_many :ends, class_name: {{ endpoint }}, through: :notes, source: :endpoint
       has_many :back_notes, class_name: {{ note }}, through: :ends, source: :back
       has_one :first_end, class_name: {{ endpoint }}, through: :walk_notes_{{ tag }}, source: :endpoint, foreign_key: :owner_code, primary_key: :code
       {% for digits in DecimalKeyWalk::PRECISIONS %}
-        {% for places in DecimalKeyWalk::SCALES %}
+        {% for places in DecimalKeyWalk::FOREIGN_SCALES %}
           has_many :links_{{ digits }}s{{ places }}, class_name: {{ note }}, foreign_key: :fk_{{ digits }}s{{ places }}, primary_key: :code
         {% end %}
       {% end %}
@@ -195,7 +212,7 @@ end
       belongs_to :owner, class_name: {{ owner }}, foreign_key: :owner_code, primary_key: :code, optional: true, counter_cache: :notes_count, touch: true
       belongs_to :endpoint, class_name: {{ endpoint }}, foreign_key: :endpoint_id, optional: true
       {% for digits in DecimalKeyWalk::PRECISIONS %}
-        {% for places in DecimalKeyWalk::SCALES %}
+        {% for places in DecimalKeyWalk::FOREIGN_SCALES %}
           column fk_{{ digits }}s{{ places }} : Grant::Decimal128?, precision: {{ digits }}, scale: {{ places }}
         {% end %}
       {% end %}
@@ -219,7 +236,7 @@ end
           {{ endpoint }}.create!(id: index.to_i64 + 1)
           row = {{ note }}.new(id: amount, owner_code: amount, endpoint_id: index.to_i64 + 1)
           {% for digits in DecimalKeyWalk::PRECISIONS %}
-            {% for places in DecimalKeyWalk::SCALES %}
+            {% for places in DecimalKeyWalk::FOREIGN_SCALES %}
               row.fk_{{ digits }}s{{ places }} = amount unless index.zero? && {{ places }} == 0
             {% end %}
           {% end %}
@@ -260,7 +277,7 @@ end
           {{ note }}.where(owner: parent).to_a.map(&.endpoint_id).should eq([expected])
           {{ note }}.find!(input.spelling).owner.try(&.code).should eq(parent.code)
           {% for digits in DecimalKeyWalk::PRECISIONS %}
-            {% for places in DecimalKeyWalk::SCALES %}
+            {% for places in DecimalKeyWalk::FOREIGN_SCALES %}
               {% field = "links_#{digits}s#{places}".id %}
               matches = expected == 1 && {{ places }} == 0 ? [] of Int64 : [expected]
               parent.{{ field }}.to_a.map(&.endpoint_id).should eq(matches)
@@ -304,6 +321,34 @@ end
       end
 
       {% if precision == 18 && scale == 2 %}
+        it "checks the column pair at the closing and inner hops of a through query" do
+          parent = WalkOwner18s2.find!(20)
+          if CURRENT_ADAPTER == "sqlite"
+            message = "SQLite cannot compare WalkOwner18s2.code (precision 18, scale 2) with WalkNote18s2.owner_code (precision 18, scale 4). Give both columns the same declaration."
+            expect_raises(Grant::DecimalKeyMismatch, message) { parent.linked_owners.to_a }
+            reverse = "SQLite cannot compare WalkNote18s2.owner_code (precision 18, scale 4) with WalkOwner18s2.code (precision 18, scale 2). Give both columns the same declaration."
+            expect_raises(Grant::DecimalKeyMismatch, reverse) { parent.linked_notes.to_a }
+            expect_raises(Grant::DecimalKeyMismatch, message) { WalkNote18s2.joins(:owner).to_a }
+            expect_raises(Grant::DecimalKeyMismatch, message) { WalkNote18s2.where.associated(:owner).to_a }
+          else
+            parent.linked_owners.to_a.map(&.code).should eq([parent.code])
+            parent.linked_notes.to_a.map(&.endpoint_id).should eq([2])
+          end
+        end
+
+        it "matches loaded IDs without accepting a missing sibling" do
+          parent = WalkOwner18s2.find!(20)
+          notes = parent.notes
+          snapshot = Grant::LoadedAssociationCollection(WalkOwner18s2, WalkNote18s2).new(notes.to_a)
+          snapshot.find("20").try(&.endpoint_id).should eq(2)
+          snapshot.where(id: 20).to_a.map(&.endpoint_id).should eq([2])
+          snapshot.find_by(id: "20.000").try(&.endpoint_id).should eq(2)
+          notes.find_by(id: "20").try(&.endpoint_id).should eq(2)
+          notes.find!(["20", "20.000"]).map(&.endpoint_id).should eq([2, 2])
+          message = "Couldn't find all WalkNote18s2 with 'id': (20, 0.200) (found 1 results, but was looking for 2; missing: 0.200)"
+          expect_raises(Grant::Querying::NotFound, message) { notes.find!(["20", "0.200"]) }
+        end
+
         it "resolves a submitted ID before validation, update and destruction" do
           WalkOwner18s2.transaction do
             parent = WalkOwner18s2.find!(20)
@@ -328,6 +373,10 @@ end
             WalkNote18s2.where(owner_code: "bad").to_a.should be_empty
             WalkNote18s2.where(owner_code: ["bad", nil]).to_a.map(&.endpoint_id).should eq([2])
             WalkNote18s2.where(owner: "bad").to_a.should be_empty
+            WalkNote18s2.where(owner: "2000").to_a.map(&.endpoint_id).should eq([3])
+            WalkNote18s2.where(:id, :in, ["bad", "20"]).to_a.map(&.endpoint_id).should eq([2])
+            WalkNote18s2.where(:id, :nin, ["20", "bad"]).order(:endpoint_id).to_a.map(&.endpoint_id).should eq([1, 3])
+            WalkNote18s2.where(endpoint_id: 1_i64).or(:id, :in, ["20"]).order(:endpoint_id).to_a.map(&.endpoint_id).should eq([1, 2])
             WalkNote18s2.find_by(owner_code: "bad").should be_nil
             WalkNote18s2.where(id: "20").or(:id, :eq, "abc").to_a.map(&.endpoint_id).should eq([2])
             message = "WalkNote18s2#owner_code has scale 4, and 20.00001 has more fractional digits; round it first (Grant never rounds)"

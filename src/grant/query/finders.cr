@@ -360,11 +360,11 @@ module Grant::Query::Finders(Model)
   end
 
   @[TypeOnce]
-  private def found_records_by_key(ids : Array) : {Array(Model), Array(String)}
+  private def found_records_by_key(ids : Array, *, unique_binds : Bool = false) : {Array(Model), Array(String)}
     return {[] of Model, [] of String} if ids.empty?
 
     by_key = Hash(Grant::Columns::Type, Model).new
-    chain_copy.where!({Model.primary_name => ids}).select.each do |record|
+    chain_copy.where!({Model.primary_name => unique_binds ? ids.uniq : ids}).select.each do |record|
       by_key[Model.__key_identity(record.primary_key_value)] = record
     end
 

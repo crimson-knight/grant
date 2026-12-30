@@ -86,7 +86,7 @@ module Grant::Query::Batches(Model)
     end
     return [] of Model if ids.empty?
 
-    records, missing = found_records_by_key(ids)
+    records, missing = found_records_by_key(ids, unique_binds: true)
     raise Grant::Querying::NotFound.new("No #{Model.name} found for #{Model.primary_name} in (#{missing.uniq.join(", ")})") unless missing.empty?
 
     updated = [] of Model
