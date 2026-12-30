@@ -22,9 +22,10 @@ end
 # Whether, for the ON CONFLICT clauses *upserts*, the rowid is checked after
 # the index of each clause.
 private def rowid_follows(upserts : String) : Array(Bool)
-  table = table_of(session_with("CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE)"))
+  session = session_with("CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE)")
+  table = table_of(session)
   statement = Grant::SQLiteEngine::SQL::Parser.parse("INSERT INTO t VALUES (1, 2, 3) #{upserts}").as?(Grant::SQLiteEngine::SQL::Insert)
-  plan = Query::UpsertPlan.compile(table, statement.try(&.upserts) || raise("no INSERT"), "t") || raise "no upsert"
+  plan = Query::UpsertPlan.compile(session, table, statement.try(&.upserts) || raise("no INSERT"), "t") || raise "no upsert"
   plan.list_of_clauses.map { |clause| plan.rowid_follows?(clause) }
 end
 

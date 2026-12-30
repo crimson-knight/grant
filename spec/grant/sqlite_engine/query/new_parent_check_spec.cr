@@ -82,7 +82,7 @@ private module NewParentFixture
   def self.upsert_order(table : Grant::SQLiteEngine::Query::WriteTable, clauses : String) : Array(Grant::SQLiteEngine::Query::IndexRule?)
     statement = Grant::SQLiteEngine::SQL::Parser.parse("INSERT INTO p VALUES (1, 1, 1) #{clauses}")
     raise "not an INSERT" unless statement.is_a?(Grant::SQLiteEngine::SQL::Insert)
-    plan = Grant::SQLiteEngine::Query::UpsertPlan.compile(table, statement.upserts, "p") || raise "no upsert"
+    plan = Grant::SQLiteEngine::Query::UpsertPlan.compile(Grant::SQLiteEngine::Query::Session.new(table.database), table, statement.upserts, "p") || raise "no upsert"
     plan.list_of_rules_in_check_order(table)
   end
 
