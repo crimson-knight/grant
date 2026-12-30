@@ -825,12 +825,12 @@ describe "nested attributes" do
       {% for read_again in ["reload_nat_publisher", "reload_association(:nat_publisher)", "reset_nat_publisher"] %}
         leaflet = NatLeaflet.create!(title: "Small")
         leaflet.nat_publisher_attributes = {name: "Acme"}
-        leaflet.{{ read_again.id }}
+        leaflet.{{read_again.id}}
         leaflet.save.should be_true
         nat_errors(leaflet).should eq([{"nat_publisher", NAT_NOT_FOUND}])
 
         leaflet.nat_publisher_id = publisher.id
-        leaflet.{{ read_again.id }}
+        leaflet.{{read_again.id}}
         leaflet.save.should be_true
         leaflet.errors.should be_empty
         NatLeaflet.find!(leaflet.id).nat_publisher_id.should eq(publisher.id)
