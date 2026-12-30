@@ -159,7 +159,10 @@ module Grant::Normalization
     # collar: none, list and collection finders call it. decimal_key_lookup_spec.cr checks spelling and order.
     def __key_identity(value : Grant::Columns::Type, column : String? = primary_name) : String
       return value.to_s unless column && __decimal_declaration(column, decimal_only: true).kind.fixed?
-      __stored_key(column, value).to_s
+      stored = __stored_key(column, value)
+      # An unsaved record has no key, and no row holds this amount: two different things.
+      return "no row: #{value}" if stored.nil? && !value.nil?
+      stored.to_s
     end
 
     # Keeps the strict comparison contract of ordinary narrow amount columns.

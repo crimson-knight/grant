@@ -131,11 +131,12 @@ module Grant::Query::DecimalReading
   end
 
   # A rejected amount compares false with a set column and unknown with NULL.
-  # Comparing the column to itself preserves that third truth value under NOT.
+  # `IS NULL AND NULL` keeps that third truth value under NOT, and unlike
+  # `column <> column` it lets every database answer without reading a row.
   # collar: none, statement renderers call it. decimal_condition_spec.cr checks both signs and NULL.
   def self.misfit_sql(field : String, operator : Symbol) : String?
     case operator
-    when :misfit_eq, :misfit_in   then "#{field} <> #{field}"
+    when :misfit_eq, :misfit_in   then "(#{field} IS NULL AND NULL)"
     when :misfit_not, :misfit_nin then "#{field} = #{field}"
     end
   end

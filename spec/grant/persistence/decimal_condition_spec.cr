@@ -70,6 +70,23 @@ end
       {{ parent }}.migrator.drop
     end
 
+    it "answers an amount no row can hold without reading a row" do
+      query = {{ kid }}.where(owner_code: "1.011").to_sql
+      {% if env("CURRENT_ADAPTER") == "pg" || env("CURRENT_ADAPTER") == "mysql" %}
+        plan = [] of String
+        {{ kid }}.adapter.with_connection do |db|
+          db.query("EXPLAIN #{ {{ env("CURRENT_ADAPTER") == "mysql" ? "FORMAT=TREE " : "" }} }#{query}") do |rows|
+            rows.each { plan << rows.read(String) }
+          end
+        end
+        plan.join('\n').should contain({{ env("CURRENT_ADAPTER") == "mysql" ? "Impossible WHERE" : "One-Time Filter: false" }})
+      {% else %}
+        # SQLite's plan names the table even when the constant NULL ends the
+        # statement before the first row, so the form itself is checked here.
+        query.should contain(%("owner_code" IS NULL AND NULL))
+      {% end %}
+    end
+
     it "keeps NULL unknown through inequality, a negated group, double negation and inversion" do
       rejected = Grant::Decimal128.parse("1.011")
       fit = Grant::Decimal128.new(20)
@@ -101,6 +118,11 @@ end
       {{ sub }}.where(owner_code: "1.011").to_a.should be_empty
       {{ sub }}.where(owner_code: [fit, rejected]).ids.should eq([2])
       {{ kid }}.exists?(owner_code: [fit, rejected]).should be_true
+      # Beside another condition: false gives way to it, unknown stays unknown.
+      {{ kid }}.where(id: 3_i64).or(owner_code: rejected).order(:id).ids.should eq([3])
+      {{ kid }}.where(id: [1_i64, 2_i64]).where(owner_code: rejected).ids.should be_empty
+      {{ kid }}.all.not { |scope| scope.where(id: 3_i64).or(owner_code: rejected) }.order(:id).ids.should eq([2])
+      {{ kid }}.all.not { |scope| scope.where(id: 1_i64).where(owner_code: rejected) }.order(:id).ids.should eq([2, 3])
       {{ parent }}.find([rejected, fit]).map(&.code).should eq([fit])
       {{ kid }}.transaction do
         {{ kid }}.where.not(owner_code: rejected).delete_all

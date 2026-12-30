@@ -349,6 +349,57 @@ end
           expect_raises(Grant::Querying::NotFound, message) { notes.find!(["20", "0.200"]) }
         end
 
+        it "keeps an unsaved member apart from an amount no row can hold" do
+          WalkOwner18s2.transaction do
+            parent = WalkOwner18s2.find!(20)
+            built = parent.notes.build(label: "draft")
+            ["1.011", "bad", "20.001"].each do |key|
+              parent.notes.find(key).should be_nil
+              parent.notes.find([key]).should be_empty
+              parent.notes.find_by(id: key).should be_nil
+              parent.notes.records_for_ids([key] of Grant::Columns::Type).should be_empty
+              expect_raises(Grant::Querying::NotFound, "missing: #{key})") { parent.notes.find!([key]) }
+              [{"id" => key, "label" => "stolen"}, {"id" => key, "_destroy" => "true"}].each do |entry|
+                message = "Couldn't find WalkNote18s2 with id=#{key} for WalkOwner18s2 with code=20.00"
+                expect_raises(Grant::RecordNotFound, message) { parent.notes_attributes = [entry] }
+              end
+            end
+            built.label.should eq("draft")
+            built.marked_for_destruction?.should be_false
+            parent.notes.find("20").try(&.endpoint_id).should eq(2)
+            raise Grant::Transaction::Rollback.new
+          end
+        end
+
+        it "keeps two drafts with refused amounts apart from every amount no row can hold" do
+          WalkOwner18s2.transaction do
+            parent = WalkOwner18s2.find!(20)
+            refused = ["1.011", "1.012"]
+            drafts = refused.map { |key| parent.notes.build({"id" => key, "label" => key}) }
+            drafts << parent.notes.build(label: "draft")
+            drafts.first(2).each(&.errors.size.should eq(1))
+            refused.each do |key|
+              parent.notes.find(key).should be_nil
+              [{"id" => key, "label" => "stolen"}, {"id" => key, "_destroy" => "true"}].each do |entry|
+                message = "Couldn't find WalkNote18s2 with id=#{key} for WalkOwner18s2 with code=20.00"
+                expect_raises(Grant::RecordNotFound, message) { parent.notes_attributes = [entry] }
+              end
+            end
+            parent.notes.find(refused).should be_empty
+            expect_raises(Grant::Querying::NotFound, "missing: 1.011, 1.012)") { parent.notes.find!(refused) }
+            drafts.map(&.label).should eq(["1.011", "1.012", "draft"])
+            drafts.none?(&.marked_for_destruction?).should be_true
+            (refused + [nil, "20"]).map { |key| WalkNote18s2.__key_identity(key) }.uniq.size.should eq(4)
+            raise Grant::Transaction::Rollback.new
+          end
+        end
+
+        it "names each amount no row can hold when several are given" do
+          notes = WalkOwner18s2.find!(20).notes
+          expect_raises(Grant::RecordNotFound, "Couldn't find WalkNote18s2 with id 1.011, 1.012") { notes.ids = ["1.011", "1.012"] }
+          WalkNote18s2.where(owner_code: 20).count.should eq(1)
+        end
+
         it "resolves a submitted ID before validation, update and destruction" do
           WalkOwner18s2.transaction do
             parent = WalkOwner18s2.find!(20)
