@@ -27,9 +27,9 @@ jobs:
   scripts:
     name: Coverage scripts
     runs-on: ubuntu-24.04
-    # About 1.5 times the 3.6 minutes measured in run 51717179315, with 2 more for
-    # a slow kcov build.
-    timeout-minutes: 8
+    # Up to 4.9 minutes in 14 runs, with 7 more for a slow kcov build: one took the
+    # merge job below from about 1 minute to more than 5 (run 52704017685).
+    timeout-minutes: 12
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
