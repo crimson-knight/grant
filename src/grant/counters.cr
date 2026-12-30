@@ -24,6 +24,9 @@ module Grant::Counters
     # order too, even when the caller gave its fields in another order.
     def self.decide(columns : Array(String), keys : Array(Tuple | NamedTuple), bind_limit : UInt16,
                     reserved : UInt64, tuple_limit : UInt32, *, postgres : Bool = false) : self
+      raise ArgumentError.new("A counter key needs at least one column") if columns.empty?
+      raise ArgumentError.new("A counter update needs a limit of at least one key") if tuple_limit == 0
+
       values = keys.map do |key|
         parts = [] of Grant::Columns::Type
         if key.size == columns.size && columns.size > 1
@@ -88,11 +91,12 @@ module Grant::Counters
     # ```
     def update_counters(ids : Array(I), counters : Hash(K, T), touch : Bool | Symbol | Array(Symbol) = false) : Int64 forall I, K, T
       guard_writes!
-      return 0_i64 if ids.empty?
       {% if I <= Tuple %}
+        return 0_i64 if ids.empty?
         __update_counter_keys(ids, counters, touch)
       {% else %}
         __require_single_counter_key
+        return 0_i64 if ids.empty?
         affected = 0_i64
         ids.each_slice(MAX_IDS_PER_STATEMENT) do |slice|
           affected += __apply_counter_update(current_scope.where(primary_name, :in, slice), counters, touch)

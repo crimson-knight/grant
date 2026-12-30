@@ -178,6 +178,13 @@ describe "Counters on a composite key" do
           expect_raises(ArgumentError, KEY_ERROR) { CounterLine.update_counters({1, nil}, {:n => 1}) }
         end.should be_empty
       end
+
+      it "refuses a list of single values, also an empty one" do
+        capture_statements do
+          expect_raises(ArgumentError, KEY_ERROR) { CounterLine.update_counters([1_i64], {:n => 1}) }
+          expect_raises(ArgumentError, KEY_ERROR) { CounterLine.update_counters([] of Int64, {:n => 1}) }
+        end.should be_empty
+      end
     end
   end
 end

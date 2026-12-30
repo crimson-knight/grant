@@ -99,6 +99,16 @@ describe "Grant::Counters::KeySelection.decide" do
           end
         end
       end
+
+      it "refuses a key without columns and a limit of zero keys" do
+        keys = [] of Tuple(Int32, String)
+        expect_raises(ArgumentError, "A counter key needs at least one column") do
+          Grant::Counters::KeySelection.decide([] of String, keys, 13_u16, 1_u64, 1_u32)
+        end
+        expect_raises(ArgumentError, "A counter update needs a limit of at least one key") do
+          Grant::Counters::KeySelection.decide(["shop_id", "code"], keys, 13_u16, 1_u64, 0_u32)
+        end
+      end
     end
   end
 
