@@ -166,7 +166,8 @@ class Grant::Query::Builder(Model)
         if value.nil?
           sql << " WHEN #{qualified} IS NULL THEN #{position}"
         else
-          sql << " WHEN #{qualified} = #{order_literal(value)} THEN #{position}"
+          operand = value.is_a?(Grant::Columns::Type) ? Model.__decimal_operand(name, value) : value
+          sql << " WHEN #{qualified} = #{order_literal(operand)} THEN #{position}"
         end
       end
     end

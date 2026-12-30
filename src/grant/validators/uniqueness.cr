@@ -45,7 +45,7 @@ module Grant::Validators
         next true if value.nil?
 
         {% if options[:case_sensitive] == false %}
-          query = self.where("LOWER(#{self.quote({{field.id.stringify}})}) = LOWER(?)", value)
+          query = self.where("LOWER(#{self.quote({{field.id.stringify}})}) = LOWER(?)", self.__decimal_operand({{field.id.stringify}}, value))
         {% else %}
           if self.adapter.mysql?
             query = self.where("BINARY #{self.quote({{field.id.stringify}})} = BINARY ?", value)
@@ -64,7 +64,7 @@ module Grant::Validators
             if %scope_value.nil?
               query = query.where("#{self.quote(%column)} IS NULL")
             else
-              query = query.where("#{self.quote(%column)} = ?", %scope_value)
+              query = query.where("#{self.quote(%column)} = ?", self.__decimal_operand(%column, %scope_value))
             end
             if %reflection && (%type_column = %reflection.foreign_type)
               %type_value = record.__read_validated_attribute(%type_column)

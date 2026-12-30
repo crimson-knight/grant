@@ -100,7 +100,7 @@ module Grant::Query::Finders(Model)
       next if value.nil?
 
       if column = own_column_name(condition[:field])
-        attrs[column] = value
+        attrs[column] = Grant::Query::DecimalReading.amount_text(Model, column, value)
       end
     end
   end

@@ -111,6 +111,16 @@ module Grant::Query::DecimalReading
     owner ? owner.__decimal_declaration(column) : Declaration.new
   end
 
+  # What a condition on *field* was given, out of the value it binds: SQLite
+  # compares 1999 for 19.99, and a new record takes the amount.
+  @[TypeOnce]
+  # collar: none, Finders#scope_attributes calls it; decimal_comparison_spec.cr creates a record from each kind of condition
+  def self.amount_text(model : Grant::Base.class, field : String, bound : Grant::Columns::Type) : Grant::Columns::Type
+    return bound unless bound.is_a?(Int64)
+    shape = declaration(model, field)
+    shape.integer_on_sqlite? ? Grant::Decimal128.new(bound.to_i128, shape.scale.to_i32).to_s : bound
+  end
+
   # The same for each of *fields*, in their order.
   @[TypeOnce]
   # collar: none, the reading queries call it; decimal_pluck_spec.cr covers it

@@ -205,6 +205,43 @@ describe "structured decimal comparisons on #{CURRENT_ADAPTER}" do
   end
 end
 
+describe "a record built from a condition on an amount" do
+  before_each { QuoteItem.migrator.drop_and_create }
+  after_all { QuoteItem.migrator.drop }
+
+  it "takes the amount of the condition" do
+    {Decimal.parse("19.99"), "19.99", 19.99, BigDecimal.new("19.99")}.each_with_index do |amount, index|
+      items = QuoteItem.where(price: amount)
+      items.scope_attributes["price"].to_s.to_f.should eq(19.99)
+      first = index.to_i64 * 10 + 1
+      items.create!(id: first).price.should eq(Decimal.parse("19.9900"))
+      items.build(id: first + 1).price.should eq(Decimal.parse("19.9900"))
+      items.find_or_create_by!(id: first + 2).price.should eq(Decimal.parse("19.9900"))
+      items.find_or_create_by!(id: first + 2).id.should eq(first + 2)
+      items.scoping { QuoteItem.new.price }.should eq(Decimal.parse("19.9900"))
+    end
+    QuoteItem.where(price: "19.99").count.should eq(8)
+  end
+
+  it "takes a whole amount, zero, a negative amount and a wide one" do
+    {0_i64, 7_i64, -3_i64}.each { |amount| QuoteItem.where(price: amount).build(id: 99_i64).price.should eq(Decimal.new(amount.to_i128, 0).rescale(4)) }
+    QuoteItem.where(wide: Decimal.parse("19.99")).build(id: 99_i64).wide.should eq(Decimal.parse("19.9900"))
+    QuoteItem.where(price: 7_i64, id: 7_i64).build(price: 8_i64).id.should eq(7_i64)
+  end
+
+  it "takes the amount of a Money column in its fixed currency" do
+    {Grant::Money.new("19.99", "USD"), "19.99", 19.99}.each do |amount|
+      QuoteItem.where(cash: amount).build(id: 99_i64).cash.should eq(Grant::Money.new("19.99", "USD"))
+    end
+  end
+
+  it "reports an amount without its currency on a Money column that holds any" do
+    item = QuoteItem.where(fee: Grant::Money.new("19.99", "EUR")).build(id: 99_i64)
+    item.fee.should be_nil
+    item.errors.map(&.message.to_s).join.should contain("names no currency")
+  end
+end
+
 describe "#update_columns" do
   before_each do
     QuoteItem.migrator.drop_and_create
