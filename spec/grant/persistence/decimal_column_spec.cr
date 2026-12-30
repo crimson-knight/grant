@@ -255,13 +255,21 @@ describe Grant::Counters::DecimalColumn do
       end
     end
 
-    it "leaves results outside signed 64 bits to SQLite REAL storage" do
-      {Int64::MIN => -1, Int64::MAX => 1}.each do |endpoint, step|
+    it "applies SQLite numeric affinity after a whole sum overflows Int64" do
+      # MIN - 1 rounds to MIN as a Float64. SQLite 3.51.0 keeps it real,
+      # while 3.55.0 stores it as an integer. The next lower Float64 and
+      # MAX + 1 stay real on both.
+      minimum_type = "CASE sqlite_version() WHEN '3.51.0' THEN 'real' ELSE 'integer' END"
+      [
+        {Int64::MIN, -1_i16, "TYPEOF(price) = #{minimum_type} AND price = -9223372036854775808"},
+        {Int64::MIN, -2048_i16, "TYPEOF(price) = 'real' AND price = -9223372036854777856.0"},
+        {Int64::MAX, 1_i16, "TYPEOF(price) = 'real' AND price = 9223372036854775808.0"},
+      ].each do |endpoint, step, expected|
         row = DecimalWalkRow.create!(price: BigDecimal.new(0))
         DecimalWalkRow.update_counters(row.id!, {:price => endpoint})
         DecimalWalkRow.find!(row.id!).price.should eq(BigDecimal.new(endpoint))
         DecimalWalkRow.update_counters(row.id!, {:price => step})
-        DecimalWalkRow.where(id: row.id!).where("TYPEOF(price) = 'real'").count.should eq(1)
+        DecimalWalkRow.where(id: row.id!).where(expected).count.should eq(1), expected
       end
     end
 

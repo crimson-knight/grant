@@ -101,17 +101,23 @@ module TwoFileScenarios
       when "soon main", "soon aux", "soon fresh"                           then end_later(verb.lchop("soon "), rest, "COMMIT", 0.3)
       when "later main", "later aux"                                       then end_later(verb.lchop("later "), rest, "COMMIT", 0.9)
       when "undone fresh"                                                  then end_later("fresh", rest, "ROLLBACK", 0.3)
-      when "attach aux", "attach third", "attach fresh"                    then attach(verb.lchop("attach "))
-      when "code"                                                          then @connection.extended_error_code.to_s
-      when "write-protect main", "write-protect aux"                       then refuse_writes(verb.lchop("write-protect "))
-      when "free"                                                          then free
-      when "step"                                                          then step(rest)
-      when "next"                                                          then step_on
-      when "reset"                                                         then reset
-      when "limit", "unlimited"                                            then TwoFileScenarios.limit_file_size(rest.to_u64?)
-      when .starts_with?("keep ")                                          then keep(verb.lchop("keep "), rest)
-      when .starts_with?("run ")                                           then TwoFileScenarios.read_all(@connection, @kept[verb.lchop("run ")])
-      else                                                                      TwoFileScenarios.run(@connection, line)
+      else                                                                      answer_on_connection(line, verb, rest)
+      end
+    end
+
+    private def answer_on_connection(line : String, verb : String, rest : String) : String
+      case verb
+      when "attach aux", "attach third", "attach fresh" then attach(verb.lchop("attach "))
+      when "code"                                       then @connection.extended_error_code.to_s
+      when "write-protect main", "write-protect aux"    then refuse_writes(verb.lchop("write-protect "))
+      when "free"                                       then free
+      when "step"                                       then step(rest)
+      when "next"                                       then step_on
+      when "reset"                                      then reset
+      when "limit", "unlimited"                         then TwoFileScenarios.limit_file_size(rest.to_u64?)
+      when .starts_with?("keep ")                       then keep(verb.lchop("keep "), rest)
+      when .starts_with?("run ")                        then TwoFileScenarios.read_all(@connection, @kept[verb.lchop("run ")])
+      else                                                   TwoFileScenarios.run(@connection, line)
       end
     end
 
@@ -141,7 +147,9 @@ module TwoFileScenarios
     end
 
     private def end_later(file : String, sql : String, ending : String, seconds : Float64) : String
-      shell = SQLiteEngineShell.new(@paths[file])
+      # A retrying reader can still hold SHARED when this writer commits.
+      # A zero-timeout COMMIT would leave the transaction open until .quit.
+      shell = SQLiteEngineShell.new(@paths[file], busy_timeout: 5_000)
       @slow_writers << shell
       answer = shell.run("BEGIN IMMEDIATE; #{sql};").to_s
       shell.send_without_waiting(".shell sleep #{seconds}\n#{ending};")
@@ -159,7 +167,8 @@ module TwoFileScenarios
     end
 
     private def hold(file : String, sql : String) : String
-      TwoFileScenarios.run(@holders[file] ||= open(file), sql)
+      connection = @holders[file] ||= open(file)
+      TwoFileScenarios.run(connection, sql)
     end
 
     def free : String
