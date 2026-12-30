@@ -54,7 +54,7 @@ module Grant::SQLiteEngine::Query
     def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
     end
 
-    # Whether the plan's rows go in rowid order, by the same settings. A
+    # Whether a DELETE's rows go in rowid order, by the same settings. A
     # trigger's step asks for this alone: the journal is the choice of the
     # statement that fired it.
     @row_order : Bool? = nil
@@ -95,6 +95,17 @@ module Grant::SQLiteEngine::Query
     getter list_of_expressions : Array(SQL::Expression)
 
     def initialize(@list_of_positions : Array(Int32), @list_of_expressions : Array(SQL::Expression))
+    end
+
+    # The same list in the order sqlite3Update computes it: a new rowid
+    # first, then the columns as *table* declares them.
+    def in_computing_order(table : TableInfo) : AssignmentList
+      rowid = table.without_rowid? ? nil : table.rowid_alias
+      order = @list_of_positions.each_index.to_a.sort_by! do |index|
+        position = @list_of_positions[index]
+        position == rowid ? -1 : position
+      end
+      AssignmentList.new(order.map { |index| @list_of_positions[index] }, order.map { |index| @list_of_expressions[index] })
     end
 
     def self.compile(table : TableInfo, assignments : Array(SQL::Assignment), generated : Set(Int32)) : AssignmentList

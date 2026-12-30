@@ -828,7 +828,8 @@ module Grant::SQLiteEngine::Query
   # that follows puts the rows in order.
   class CompoundProducer < Producer
     @rows = [] of Array(Value)
-    @position = 0
+    @position = 0_u32
+    @input_open = false
     @subtyped_rows : SubtypedRows? = nil
     getter subtype = 0_u8
 
@@ -844,10 +845,13 @@ module Grant::SQLiteEngine::Query
 
     def initialize(@list_of_inputs : Array(Producer), @list_of_operators : Array(SQL::CompoundOperator),
                    @list_of_collations : Array(Collation), @ordered : Bool = false,
-                   @list_of_merge_keys : Array(SortKey) = [] of SortKey)
+                   @list_of_merge_keys : Array(SortKey) = [] of SortKey, @streams_insert : Bool = false)
     end
 
     def open(frame : Frame) : Nil
+      @position = 0_u32
+      @input_open = false
+      return if @streams_insert
       @subtyped_rows.try &.clear
       result = read_all(@list_of_inputs[0], frame)
       indexed = false
@@ -878,7 +882,6 @@ module Grant::SQLiteEngine::Query
       end
       result = Sorting.stable_sort(result) { |left, right| compare_rows(left, right) } if indexed && !@ordered
       @rows = result
-      @position = 0
     end
 
     private def compare_rows(left : Array(Value), right : Array(Value)) : Int32
@@ -916,9 +919,26 @@ module Grant::SQLiteEngine::Query
 
     # collar: none, json_subtype_differential_spec.cr covers it against C
     def next_row(frame : Frame) : Array(Value)?
+      # An earlier INSERT can delete rows of a later arm. Open that arm
+      # only when requested. InsertPlan decides when to collect the rows.
+      if @streams_insert
+        while input = @list_of_inputs[@position]?
+          unless @input_open
+            input.open(frame)
+            @input_open = true
+          end
+          if row = input.next_row(frame)
+            @subtype = input.subtype
+            return row
+          end
+          @position += 1_u32
+          @input_open = false
+        end
+        return
+      end
       return if @position >= @rows.size
       row = @rows[@position]
-      @position += 1
+      @position += 1_u32
       if subtyped_rows = @subtyped_rows
         @subtype = subtyped_rows.subtype_of(row)
       end

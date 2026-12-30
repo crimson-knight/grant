@@ -99,7 +99,7 @@ module Grant::SQLiteEngine::Query
                several_rows : Bool) : Nil
       @multi_write = true if several_rows || statement.returning || fires?(table, SQL::TriggerEvent::Insert, nil)
       with_readable(table, statement.with_clause) do
-        statement.source.try { |source| query(source) }
+        insert_source(statement, list_of_positions)
         result_columns(statement.returning)
         table.list_of_columns.each do |column|
           next if list_of_positions.includes?(column.position) || column.position == table.rowid_alias
@@ -114,6 +114,25 @@ module Grant::SQLiteEngine::Query
       constraint_checks(table, override, nil, gives_rowid, upsert)
       new_parent_checks(table, nil)
       triggers(table, SQL::TriggerEvent::Insert, nil, override, before: false)
+    end
+
+    # `leave_out_repeats` of a view's column list, which names no rowid: each
+    # name stands at its first mention.
+    # collar: none, only #view_write calls it; repeated_insert_column_differential_spec.cr covers it through a view
+    private def first_of_each_name(list_of_columns : Array(SQL::Name), statement : SQL::Insert) : Array(Int32)
+      names = list_of_columns.map(&.value.downcase)
+      StatementJournal.leave_out_repeats(names.map { |name| names.index!(name) }, nil, statement)
+    end
+
+    # The expressions of an INSERT's source that C codes: all of them, except
+    # the ignored ones of one VALUES row.
+    private def insert_source(statement : SQL::Insert, list_of_positions : Array(Int32)?) : Nil
+      row = StatementJournal.single_row(statement)
+      if row && list_of_positions && list_of_positions.includes?(StatementJournal::NOT_READ)
+        row.each_with_index { |value, index| expression(value) unless list_of_positions[index]? == StatementJournal::NOT_READ }
+      else
+        statement.source.try { |source| query(source) }
+      end
     end
 
     # sqlite3Update. *list_of_positions* holds the positions the SET list
@@ -153,7 +172,7 @@ module Grant::SQLiteEngine::Query
       case statement
       when SQL::Insert
         with_clause_tables(statement.with_clause) do
-          statement.source.try { |source| query(source) }
+          insert_source(statement, statement.columns.try { |columns| first_of_each_name(columns, statement) })
           result_columns(statement.returning)
         end
         view_triggers(view, SQL::TriggerEvent::Insert, nil, override)
@@ -233,7 +252,7 @@ module Grant::SQLiteEngine::Query
       ordered = upsert ? upsert.list_of_rules_in_check_order(table) : table.list_of_rules_in_check_order
       ordered.each do |rule|
         if rule
-          next if changes && !visits_index?(table, rule, changes)
+          next if changes && !changes.visits_index?(@session, rule)
           index_expressions(table, rule)
           next unless rule.unique?
           conflict(table, StatementJournal.resolved(override, rule.conflict), upsert.try(&.clause_for(rule)), rule, fires_programs)
@@ -302,7 +321,7 @@ module Grant::SQLiteEngine::Query
     private def check_constraints(table : WriteTable, override : ConflictAction, changes : UpdateChanges?) : Nil
       action = StatementJournal.resolved(override, nil)
       table.list_of_checks.each do |check|
-        next if changes && !reads_changed?(table, check.expression, changes)
+        next if changes && !changes.reads_changed?(check.expression)
         with_readable(table, nil) { expression(check.expression) }
         # REPLACE is ABORT for a CHECK.
         @may_abort = true if action.abort? || action.replace?
@@ -537,15 +556,6 @@ module Grant::SQLiteEngine::Query
 
     # ------------------------------------------------------------ indexes
 
-    # aRegIdx: whether update.c makes a new entry for *rule*'s index.
-    private def visits_index?(table : WriteTable, rule : IndexRule, changes : UpdateChanges) : Bool
-      return true if changes.deletes_old_row_first?(changes.foreign_key_requirement(@session))
-      list_of_changed = changes.list_of_changed
-      return true if rule.layout.list_of_key_positions.any? { |position| position >= 0 && list_of_changed.includes?(position) }
-      return true if rule.list_of_key_expressions.any? { |key| reads_changed?(table, key, changes) }
-      rule.where.try { |where| reads_changed?(table, where, changes) } || false
-    end
-
     # sqlite3GenerateRowIndexDelete: the key of every index entry.
     private def index_deletes(table : WriteTable) : Nil
       table.list_of_indexes.each { |rule| index_expressions(table, rule) }
@@ -619,17 +629,6 @@ module Grant::SQLiteEngine::Query
         collation = comparator.list_of_key_columns[offset].collation
         list_of_terms.any? { |term| term.position == named && term.serves?(collation) && (takes_is || !term.is?) }
       end
-    end
-
-    # sqlite3ExprReferencesUpdatedColumn.
-    private def reads_changed?(table : WriteTable, value : SQL::Expression, changes : UpdateChanges) : Bool
-      if value.is_a?(SQL::ColumnReference)
-        name = value.column.value
-        position = table.table_info.column_index(name)
-        return changes.changes_rowid? if position.nil? || position == table.rowid_alias
-        return changes.list_of_changed.includes?(position)
-      end
-      ParameterScan::Walker.children(value).any? { |child| reads_changed?(table, child, changes) }
     end
 
     # ------------------------------------------------------------ expressions
@@ -754,7 +753,7 @@ module Grant::SQLiteEngine::Query
     # mask all the same (lookupName), and a journal too many loses no row.
     private def query(statement : SQL::SelectStatement) : Nil
       return if @may_abort
-      readable = @list_of_readable_tables.size
+      readable = @list_of_readable_tables.size.to_u32
       with_clause_tables(statement.with_clause) do
         statement.cores.each do |core|
           case core
@@ -775,7 +774,7 @@ module Grant::SQLiteEngine::Query
           limit.offset.try { |offset| expression(offset) }
         end
       end
-      @list_of_readable_tables.truncate(0, readable)
+      @list_of_readable_tables.truncate(0, readable.to_i32)
     end
 
     # Every table of *from* first: a term of a join can name a later one.
@@ -827,7 +826,7 @@ module Grant::SQLiteEngine::Query
     # around that one. A recursive table ends where it names itself.
     private def common_table?(name : String) : Bool
       saved = @list_of_with_clauses
-      index = saved.rindex(&.any?(&.name.same?(name)))
+      index = saved.rindex(&.any?(&.name.same?(name))).try(&.to_u32)
       common_table = saved[index].find(&.name.same?(name)) if index
       return false unless index && common_table
       return true if @list_of_open_common_tables.any?(&.same?(common_table))
@@ -858,10 +857,10 @@ module Grant::SQLiteEngine::Query
     private def with_readable(table : WriteTable, with_clause : SQL::WithClause?, & : ->) : Nil
       return if @may_abort
       hide_trigger_row(table.name)
-      count = @list_of_readable_tables.size
+      count = @list_of_readable_tables.size.to_u32
       @list_of_readable_tables << table if table.has_virtual_columns?
       with_clause_tables(with_clause) { yield }
-      @list_of_readable_tables.truncate(0, count)
+      @list_of_readable_tables.truncate(0, count.to_i32)
     end
 
     private def with_clause_tables(with_clause : SQL::WithClause?, & : ->) : Nil

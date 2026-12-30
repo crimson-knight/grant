@@ -96,6 +96,29 @@ module Grant::SQLiteEngine::Query
       requirement.delete_first? || changes_key?
     end
 
+    # aRegIdx: whether update.c makes a new entry for *rule*'s index.
+    def visits_index?(session : Session, rule : IndexRule) : Bool
+      return true if deletes_old_row_first?(foreign_key_requirement(session)) || changes_key_of?(rule)
+      rule.where.try { |where| reads_changed?(where) } || false
+    end
+
+    # indexColumnIsBeingUpdated for some key term of *rule*'s index: a column
+    # changed, or an expression that reads one.
+    def changes_key_of?(rule : IndexRule) : Bool
+      rule.layout.list_of_key_positions.any? { |position| position >= 0 && @list_of_changed.includes?(position) } ||
+        rule.list_of_key_expressions.any? { |key| reads_changed?(key) }
+    end
+
+    # sqlite3ExprReferencesUpdatedColumn.
+    def reads_changed?(value : SQL::Expression) : Bool
+      if value.is_a?(SQL::ColumnReference)
+        position = @table.table_info.column_index(value.column.value)
+        return changes_rowid? if position.nil? || position == @table.rowid_alias
+        return @list_of_changed.includes?(position)
+      end
+      ParameterScan::Walker.children(value).any? { |child| reads_changed?(child) }
+    end
+
     private def same_table?(name : String) : Bool
       name.compare(@table.name, case_insensitive: true) == 0
     end

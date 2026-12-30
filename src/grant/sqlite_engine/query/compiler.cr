@@ -59,6 +59,17 @@ module Grant::SQLiteEngine::Query
         !statement.order_by.empty?)
     end
 
+    @list_of_insert_positions : Array(Int32)?
+    @resolving_ignored_insert_value = false
+
+    # Compiles the source of a table or view INSERT with its column mapping.
+    def compile_insert_source(query : SQL::SelectStatement, list_of_positions : Array(Int32)) : CompiledSelect
+      @list_of_insert_positions = list_of_positions
+      compile(query)
+    ensure
+      @list_of_insert_positions = nil
+    end
+
     # Errors C SQLite raises while generating code, after every name of
     # the statement is resolved: the first is raised once compiling ends.
     # Nil until one is recorded.
@@ -334,11 +345,13 @@ module Grant::SQLiteEngine::Query
       merge_keys = keys + (0...width).reject { |index| keys.any? { |key| key.position == index } }.map do |index|
         SortKey.new(index, collations[index], false, true)
       end
-      compound = CompoundProducer.new(plans.map(&.producer), statement.operators, collations,
-        ordered: ordered, list_of_merge_keys: ordered ? merge_keys : [] of SortKey)
       # Each SELECT of a UNION ALL without ORDER BY hands its rows on as they
       # come. Every other compound can sort them or fill a temporary table.
-      compound.carries_mark = ordering.empty? && statement.operators.all?(&.union_all?)
+      sequential = ordering.empty? && statement.operators.all?(&.union_all?)
+      compound = CompoundProducer.new(plans.map(&.producer), statement.operators, collations,
+        ordered: ordered, list_of_merge_keys: ordered ? merge_keys : [] of SortKey,
+        streams_insert: sequential && @query_depth == 1 && !@list_of_insert_positions.nil?)
+      compound.carries_mark = sequential
       producer : Producer = compound
       if wrapped && column_affinities.any?(&.real?)
         producer = RealAffinityProducer.new(producer, column_affinities.map(&.real?))
@@ -886,11 +899,19 @@ module Grant::SQLiteEngine::Query
       step.entry.table
     end
 
+    # collar: none, only compile_core calls it; repeated_insert_column_differential_spec.cr covers it through INSERT
     private def compile_values(core : SQL::ValuesClause, context : QueryContext, order_by : Array(SQL::OrderingTerm)) : CorePlan
       width = core.rows.first.size
       rows = core.rows.map do |row|
         raise SQLError.new("all VALUES must have the same number of terms") unless row.size == width
-        row.map { |expression| compile_expression(expression, context) }
+        positions = @list_of_insert_positions
+        row.map_with_index do |expression, index|
+          if positions && @query_depth == 1 && positions[index]? == StatementJournal::NOT_READ
+            resolve_ignored_insert_value(expression, context)
+          else
+            compile_expression(expression, context)
+          end
+        end
       end
       first = rows.first
       names = (1..width).map { |index| "column#{index}" }
@@ -903,6 +924,17 @@ module Grant::SQLiteEngine::Query
       # C may read several rows from a co-routine, whose columns hold no mark.
       producer.carries_mark = rows.size == 1 && width == 1 && !plain_json? && mark_certain?(first[0], context)
       CorePlan.new(producer, first, names, Array(SQL::ExpressionColumn?).new(width, nil), sort_keys)
+    end
+
+    # Resolves names even in an unread slot. Keep its deferred errors local
+    # to this expression so neighboring expressions retain their diagnostics.
+    # collar: none, only compile_values calls it; repeated_insert_column_differential_spec.cr covers it through INSERT
+    private def resolve_ignored_insert_value(expression : SQL::Expression, context : QueryContext) : Expr
+      @resolving_ignored_insert_value = true
+      codegen_errors_dropped(true) { compile_expression(expression, context) }
+      ConstantExpr.new(nil)
+    ensure
+      @resolving_ignored_insert_value = false
     end
 
     # generateColumnNames: the alias, else a column's declared name, else

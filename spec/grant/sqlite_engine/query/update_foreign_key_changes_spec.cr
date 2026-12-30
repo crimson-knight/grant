@@ -23,6 +23,13 @@ module UpdateForeignKeyChangesFixture
     # UPDATE CASCADE key names.
     "CREATE TABLE q(k TEXT PRIMARY KEY, r UNIQUE ON CONFLICT REPLACE, v)",
     "CREATE TABLE qc(x REFERENCES q ON UPDATE CASCADE)",
+    # A parent whose only key belongs to another table and has no action.
+    "CREATE TABLE n(u UNIQUE, v)",
+    "CREATE TABLE nc(x REFERENCES n(u))",
+    # An index of each kind an UPDATE can change.
+    "CREATE TABLE i(id INTEGER PRIMARY KEY, a, b, c, g AS (a + 1))",
+    "CREATE INDEX i_a ON i(a)", "CREATE INDEX i_g ON i(g)", "CREATE INDEX i_e ON i(b + 1)",
+    "CREATE INDEX i_p ON i(c) WHERE b > 0", "CREATE INDEX i_r ON i(id)",
   ]
 
   def self.session : Grant::SQLiteEngine::Query::Session
@@ -38,6 +45,25 @@ module UpdateForeignKeyChangesFixture
 
   def self.table(session : Grant::SQLiteEngine::Query::Session, name : String) : Grant::SQLiteEngine::Query::WriteTable
     session.write_table(name) || raise "no table #{name}"
+  end
+
+  # The indexes of i that *decide* picks for an UPDATE of the columns at
+  # *list_of_assigned*, in the order of their names.
+  def self.indexes_of(list_of_assigned : Array(Int32),
+                      & : Grant::SQLiteEngine::Query::UpdateChanges, Grant::SQLiteEngine::Query::Session, Grant::SQLiteEngine::Query::IndexRule -> Bool) : Array(String)
+    session = self.session
+    table = table(session, "i")
+    changes = Grant::SQLiteEngine::Query::UpdateChanges.new(session, table, list_of_assigned)
+    table.list_of_indexes.select { |rule| yield changes, session, rule }.map(&.layout.entry.object_name).sort!
+  end
+
+  # Whether the expression *sql* over i reads a column at *list_of_assigned*.
+  def self.reads_changed?(sql : String, list_of_assigned : Array(Int32)) : Bool
+    session = self.session
+    changes = Grant::SQLiteEngine::Query::UpdateChanges.new(session, table(session, "i"), list_of_assigned)
+    statement = Grant::SQLiteEngine::SQL::Parser.parse("DELETE FROM i WHERE #{sql}")
+    raise "expected DELETE" unless statement.is_a?(Grant::SQLiteEngine::SQL::Delete)
+    changes.reads_changed?(statement.where || raise "expected WHERE")
   end
 
   # Whether C codes a REPLACE delete for *sql*, an UPDATE of q.
@@ -236,6 +262,68 @@ describe Grant::SQLiteEngine::Query::UpdateChanges do
         session = UpdateForeignKeyChangesFixture.session
         changes = Grant::SQLiteEngine::Query::UpdateChanges.new(session, UpdateForeignKeyChangesFixture.table(session, "k"), [1])
         changes.deletes_old_row_first?(Grant::SQLiteEngine::Query::ForeignKeyRequirement::Check).should_not be_true
+      end
+    end
+  end
+
+  describe "#changes_key_of?" do
+    it "picks the indexes whose key reads an assigned column, through a generated one too" do
+      UpdateForeignKeyChangesFixture.indexes_of([1]) { |changes, _, rule| changes.changes_key_of?(rule) }.should eq(["i_a", "i_g"])
+    end
+
+    context "at the boundary: a key that is an expression over the column" do
+      it "picks its index" do
+        UpdateForeignKeyChangesFixture.indexes_of([2]) { |changes, _, rule| changes.changes_key_of?(rule) }.should eq(["i_e"])
+      end
+    end
+
+    context "just past the boundary: a column that only a partial index's WHERE reads" do
+      it "leaves the partial index out" do
+        UpdateForeignKeyChangesFixture.indexes_of([2]) { |changes, _, rule| changes.changes_key_of?(rule) }.should_not contain("i_p")
+      end
+    end
+  end
+
+  describe "#visits_index?" do
+    it "picks the indexes whose key changes" do
+      UpdateForeignKeyChangesFixture.indexes_of([1]) { |changes, session, rule| changes.visits_index?(session, rule) }.should eq(["i_a", "i_g"])
+    end
+
+    context "at the boundary: a column a partial index's WHERE reads" do
+      it "picks the partial index too" do
+        UpdateForeignKeyChangesFixture.indexes_of([2]) { |changes, session, rule| changes.visits_index?(session, rule) }.should eq(["i_e", "i_p"])
+      end
+    end
+
+    context "with a row that moves to another key" do
+      it "picks every index" do
+        UpdateForeignKeyChangesFixture.indexes_of([0]) { |changes, session, rule| changes.visits_index?(session, rule) }
+          .should eq(["i_a", "i_e", "i_g", "i_p", "i_r"])
+      end
+    end
+
+    context "just past the boundary: a column of another index" do
+      it "leaves the index out" do
+        UpdateForeignKeyChangesFixture.indexes_of([3]) { |changes, session, rule| changes.visits_index?(session, rule) }.should_not contain("i_a")
+      end
+    end
+  end
+
+  describe "#reads_changed?" do
+    it "is true for an expression over an assigned column" do
+      UpdateForeignKeyChangesFixture.reads_changed?("coalesce(c, a * 2)", [1]).should be_true
+    end
+
+    context "at the boundary: the rowid, by each of its names" do
+      it "is true when the key is assigned" do
+        UpdateForeignKeyChangesFixture.reads_changed?("rowid + 1", [0]).should be_true
+        UpdateForeignKeyChangesFixture.reads_changed?("id + 1", [-1]).should be_true
+      end
+    end
+
+    context "just past the boundary: columns the SET list leaves alone" do
+      it "is false" do
+        UpdateForeignKeyChangesFixture.reads_changed?("rowid + b + c", [1]).should be_false
       end
     end
   end

@@ -53,6 +53,25 @@ module Grant::SQLiteEngine::Query
       keyed.map(&.[1])
     end
 
+    # *targets* in primary key order, each key once with its last match: an
+    # UPDATE ... FROM keeps its rows in a table under that key
+    # (updateFromSelect), where a later match takes an earlier one's place.
+    def self.last_of_each_key(table : WriteTable,
+                              targets : Array({Int64?, Array(Value), Array(Value)})) : Array({Int64?, Array(Value), Array(Value)})
+      comparator = table.layout.comparator
+      return targets unless comparator
+      positions = table.layout.list_of_primary_key_positions
+      keyed = targets.map { |target| {positions.map { |position| target[1][position] }, target} }
+      # A stable sort: equal keys stay in the order they matched.
+      keyed.sort! { |left, right| comparator.compare(left[0], right[0]) }
+      list = [] of {Int64?, Array(Value), Array(Value)}
+      keyed.each_with_index do |(key, target), place|
+        following = keyed[place + 1]?
+        list << target unless following && comparator.compare(key, following[0]) == 0
+      end
+      list
+    end
+
     # The primary key index holds every column of the table.
     private def self.primary_key_weight(info : TableInfo) : Int32
       sizes = info.definition.list_of_columns.map { |column| RowWidth.column_size(column.declared_type) }

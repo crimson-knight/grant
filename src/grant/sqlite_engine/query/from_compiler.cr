@@ -101,12 +101,24 @@ module Grant::SQLiteEngine::Query
         slot = allocate_slot
         name = source.alias_name.try(&.value) || "(subquery-#{slot})"
         entry = FromEntry.new(name, slot, subquery_columns(plan, nil), nil)
-        {entry, MaterializedSource.new(slot, plan.producer, !plan.outer_slots.empty?).as(RowSource)}
+        {entry, kept_rows(entry, plan)}
       when SQL::TableFunction
         compile_table_function(source, context)
       else
         raise UnsupportedSQL.new("parenthesized join in FROM")
       end
+    end
+
+    # Whether a subquery, view or WITH of a FROM clause is read once for a
+    # whole run, row by row as they are asked for, so that it can wait half
+    # read between two evaluations of an expression around it.
+    getter? holds_rows_open = false
+
+    # collar: none, compile_source and compile_table_reference call it; update_current_row_differential_spec.cr covers it through UPDATE
+    private def kept_rows(entry : FromEntry, plan : QueryPlan) : RowSource
+      correlated = !plan.outer_slots.empty?
+      @holds_rows_open = true unless correlated
+      MaterializedSource.new(entry.slot, plan.producer, correlated)
     end
 
     # Compiles each step's ON clause as the tail of WHERE: every FROM entry
@@ -205,7 +217,7 @@ module Grant::SQLiteEngine::Query
           plan = compile_cte(definition, context)
           slot = allocate_slot
           entry = FromEntry.new(alias_name, slot, subquery_columns(plan, definition.list_of_column_names, cte_name: definition.name), nil)
-          return {entry, MaterializedSource.new(slot, plan.producer, !plan.outer_slots.empty?).as(RowSource)}
+          return {entry, kept_rows(entry, plan)}
         end
       end
       if schema && !@session.schema?(schema)
@@ -221,7 +233,7 @@ module Grant::SQLiteEngine::Query
         slot = allocate_slot
         entry = FromEntry.new(alias_name, slot, subquery_columns(plan, view.list_of_column_names, view_name: name), nil,
           database: @session.database)
-        return {entry, MaterializedSource.new(slot, plan.producer, false).as(RowSource)}
+        return {entry, kept_rows(entry, plan)}
       end
       table = @session.table(name, schema)
       # An eponymous table-valued function (pragma_database_list) named

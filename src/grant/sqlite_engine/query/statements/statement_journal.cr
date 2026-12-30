@@ -44,13 +44,54 @@ module Grant::SQLiteEngine::Query
       coding.journal?
     end
 
+    # A source slot holds a column position, -1 for the hidden rowid, or
+    # one of these two actions for a value that does not reach the row.
+    NOT_READ     = -2
+    COMPUTE_ONLY = -3
+
+    # Keeps the first source for each ordinary column and the last for the
+    # rowid. Only a single VALUES row can skip computing the other sources.
+    # Retains every slot so the width check still counts repeated names.
+    def self.leave_out_repeats(list_of_positions : Array(Int32), rowid : Int32?, statement : SQL::Insert) : Array(Int32)
+      ignored = single_row(statement) ? NOT_READ : COMPUTE_ONLY
+      list_of_positions.map_with_index do |position, index|
+        winner = position == rowid ? list_of_positions.rindex(position) : list_of_positions.index(position)
+        winner == index ? position : ignored
+      end
+    end
+
+    # The values of the one VALUES row of *statement*, of which C computes only
+    # those it stores; nil for a SELECT or several rows.
+    def self.single_row(statement : SQL::Insert) : Array(SQL::Expression)?
+      cores = statement.source.try(&.cores)
+      return unless cores && cores.size == 1
+      core = cores[0]
+      core.rows[0] if core.is_a?(SQL::ValuesClause) && core.rows.size == 1
+    end
+
     # The position each source column of *statement* fills (-1: the rowid):
     # the columns it names, else every column that is not generated.
     def self.source_positions(table : WriteTable, statement : SQL::Insert) : Array(Int32)
+      table_info = table.table_info
+      unless columns = statement.columns
+        return [] of Int32 unless statement.source
+        return table.list_of_columns.reject(&.generated?).map(&.position)
+      end
+      positions = columns.map do |column|
+        position = table_info.column_index(column.value)
+        if position
+          if table.list_of_columns[position].generated?
+            raise SQLError.new(%(cannot INSERT into generated column "#{column.value}"))
+          end
+          position
+        elsif RowidName.rowid?(table_info, column.value) && !table_info.without_rowid?
+          table.rowid_alias || -1
+        else
+          raise SQLError.new("table #{table_info.name} has no column named #{column.value}")
+        end
+      end
       return [] of Int32 unless statement.source
-      columns = statement.columns
-      return table.list_of_columns.reject(&.generated?).map(&.position) unless columns
-      columns.map { |column| table.table_info.column_index(column.value) || table.rowid_alias || -1 }
+      leave_out_repeats(positions, table.rowid_alias || -1, statement)
     end
 
     # Whether *statement* inserts from a SELECT or more than one VALUES row
@@ -83,29 +124,6 @@ module Grant::SQLiteEngine::Query
         next true if every_index || rule.layout.list_of_key_positions.any? { |position| list_of_changed.includes?(position) }
         where = rule.where
         !where.nil? && mentions_any?(where.to_sql, changed_names)
-      end
-    end
-
-    # Whether C visits an UPDATE's rows in rowid order: unless it runs
-    # one-pass over its scan (ONEPASS_MULTI), it collects the rowids in an
-    # ephemeral table first. One-pass needs no RETURNING (a trigger), no
-    # FROM, no foreign key work, no rowid change, no REPLACE, no subquery
-    # in WHERE, and a scan index the statement does not change.
-    def self.update_in_rowid_order?(session : Session, table : WriteTable, statement : SQL::Update,
-                                    override : ConflictAction, list_of_changed : Array(Int32), scan_index_root : UInt32?) : Bool
-      return true unless statement.returning.nil? && statement.from.nil?
-      return true if list_of_changed.includes?(-1) || table.rowid_alias.try { |position| list_of_changed.includes?(position) }
-      return true if override.replace? || table.rowid_conflict.replace? || table.list_of_indexes.any?(&.conflict.replace?)
-      if session.foreign_keys?
-        child = table.list_of_foreign_keys.any? { |rule| rule.list_of_child_positions.any? { |position| list_of_changed.includes?(position) } }
-        return true if child || !session.list_of_child_tables(table).empty?
-      end
-      where = statement.where
-      return true if where && TextScan.contains_word?(where.to_sql, "SELECT")
-      return false unless scan_index_root
-      table.list_of_indexes.any? do |rule|
-        rule.layout.entry.root_page == scan_index_root &&
-          rule.layout.list_of_key_positions.any? { |position| list_of_changed.includes?(position) }
       end
     end
 
