@@ -140,8 +140,11 @@ module TwoFileScenarios
       ""
     end
 
+    # The process waits for readers when it commits. Without a busy_timeout,
+    # SQLite tries a COMMIT once: a reader in the way makes it fail, even one
+    # that only tries its locks at that moment, and the writer's locks stay.
     private def end_later(file : String, sql : String, ending : String, seconds : Float64) : String
-      shell = SQLiteEngineShell.new(@paths[file])
+      shell = SQLiteEngineShell.new(@paths[file], busy_timeout: 10_000)
       @slow_writers << shell
       answer = shell.run("BEGIN IMMEDIATE; #{sql};").to_s
       shell.send_without_waiting(".shell sleep #{seconds}\n#{ending};")

@@ -105,6 +105,7 @@ Source and spec lines are those of the tree that adds or last changes the row.
 | Pager: header page count (offset 28), when trusted | 1 | the pages in the file | one more than the pages in the file | `CorruptDatabase` /header says 2 pages but the file holds 1/ | `src/grant/sqlite_engine/pager.cr:1913-1917`; sqlite.org/fileformat2.html §1.3.7 | `spec/grant/sqlite_engine/database_header_limits_spec.cr:185, :189, :211` |
 | Pager: `Pager.open_read_write` (and `Database.open(read_write: true)`) `page_size:` (Int32) | 512 | 65,536 | 511, 513, 65,537; 256, 131,072; 0, -512 (no file is created) | `ArgumentError` /page_size N is not a power of two from 512 to 65536/ | `src/grant/sqlite_engine/pager.cr:243-244`; sqlite.org/fileformat2.html §1.3.2 | `spec/grant/sqlite_engine/database_header_limits_spec.cr:231, :241` |
 | Pager: `Pager#request_page_size` (PRAGMA page_size) | 512 | 65,536, before the first page is written | 256, 513, 131,072 | ignored: the page size stays 4,096 | `src/grant/sqlite_engine/pager.cr:364-368`; sqlite.org/pragma.html#pragma_page_size | `spec/grant/sqlite_engine/empty_file_header_spec.cr:141, :151` |
+| Pager: `Pager#replace_contents_with` after a page size change (#586) | 512 bytes | 65,536 bytes | WAL target of another size, or another writer | `ReadOnlyDatabase` (8) on mismatch in WAL, `Busy` (5) on lock contention. A rollback journal allows a rewrite. | `src/grant/sqlite_engine/pager_copy.cr:22-84`, `:89-109`, `:162-168`; SQLite 3.55.0 `sqlite3_backup_step` | `spec/grant/sqlite_engine/query/backup_spec.cr:281-339`, `spec/grant/sqlite_engine/pager_copy_spec.cr:84-140` |
 | Varint: `Varint.size` / `Varint.encode` value (Int64) | 0 in 1 byte | 0x7f in 1 byte; 2^56 - 1 in 8 bytes | 0x80 → 2 bytes; 2^56, `Int64::MAX` and every negative value → 9 bytes; a buffer one byte shorter than the varint | 9 bytes is the cap (`Limits::MAX_VARINT_BYTES`); a short buffer raises `IndexError` /Index out of bounds/ | `src/grant/sqlite_engine/varint.cr:66-98`, `src/grant/sqlite_engine/limits.cr:19`; sqlite.org/fileformat2.html §1.6 | `spec/grant/sqlite_engine/record_limits_spec.cr:37, :42, :48, :53, :70, :81` |
 | Varint: `Varint.decode` *limit* | a varint that ends at *limit* | a nine-byte varint that ends at *limit* | a varint that runs past *limit* | returns `{0, 0}` | `src/grant/sqlite_engine/varint.cr:10-59`; sqlite.org/fileformat2.html §1.6 | `spec/grant/sqlite_engine/unit_spec.cr:11, :18` |
 | Record: columns in a record header (`Record::MAX_RECORD_COLUMNS`) | 0 | 32,767 | 32,768 | `CorruptDatabase` /record has more than 32767 columns/ | `src/grant/sqlite_engine/record.cr:7, :30`; sqlite.org/limits.html §5 (SQLITE_MAX_COLUMN) | `spec/grant/sqlite_engine/record_limits_spec.cr:100, :106, :114` |
@@ -142,7 +143,20 @@ On SQLite the amount, rounded to the scale for validation, must fit Int64 if who
 
 SQLite adds in floating point when the scale is missing or outside 0–15, so 10.1 + 0.2 stores 10.299999999999999. Declare a scale of 2 for an exact 10.30. A pending edit of a very large value can lose a cent the same way: 1000000000000000 set to null, plus 0.01, stores 0. At scale 2 it stores 0.01.
 
-`increment` and `decrement` change memory. Their `!` forms also write the counter, including a pending edit to that decimal. Other edits stay pending. A later save leaves the written counter alone, unless the model sets `partial_updates false` and so writes every column. Use the declared spelling. A case variant raises `ArgumentError`. On a composite key, use `increment!` or `decrement!` on the record. The three class calls reject a partial key with `ArgumentError`.
+`increment` and `decrement` change memory. Their `!` forms also write the counter, including a pending edit to that decimal. Other edits stay pending. A later save leaves the written counter alone, unless the model sets `partial_updates false` and so writes every column. Use the declared spelling. A case variant raises `ArgumentError`.
+
+For a model with `composite_primary_key shop_id, code`, all three class calls accept an ordered tuple, a named tuple with both columns, or an array of ordered tuples.
+
+```crystal
+keys = [{1, "a"}, {2, "b"}]
+CounterLine.update_counters(keys, {:n => 3})
+CounterLine.increment_counter(:n, keys, by: 2)
+CounterLine.decrement_counter(:n, keys)
+```
+
+The result is the affected row count. An empty list returns zero without SQL. A scalar, wrong tuple size, missing column or nil part raises `ArgumentError` naming the key columns before the first statement, even when the bad key comes last.
+
+Each batch contains at most `Grant.settings.in_clause_limit` whole keys. Grant subtracts the scope, counter and timestamp binds from the adapter budget (32,766 on SQLite, 32,767 on PostgreSQL and 65,535 on MySQL). PostgreSQL batches also stop at 1,000 tuples to bound parser stack use. Like single-ID lists, each batch runs as a separate atomic update. Use a transaction around the call if every batch must succeed together.
 
 | Call | Supported amounts for exact sums |
 |---|---|

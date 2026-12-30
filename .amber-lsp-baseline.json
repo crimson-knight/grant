@@ -500,12 +500,11 @@
       "library/public-method-has-spec": 2
     },
     "src/grant/counter_cache.cr": {
-      "library/public-method-has-spec": 6,
+      "library/public-method-has-spec": 4,
       "library/unchecked-cast": 2
     },
     "src/grant/counters.cr": {
-      "library/public-method-has-spec": 1,
-      "library/unchecked-cast": 1
+      "library/public-method-has-spec": 1
     },
     "src/grant/database_configurations.cr": {
       "library/environment-read": 1,

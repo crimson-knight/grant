@@ -289,11 +289,16 @@ end
 end
 assert(spec.fetch("sqlite-engine-spec")["steps"].any? { |s| s["run"].to_s.include?("spec-groups.sh") && s["run"].end_with?("/6 sqlite") && s.dig("env","GRANT_SQLITE_ENGINE") == "grant" }, "the whole suite on Grant's engine")
 assert(spec.fetch("sqlite-spec").fetch("if").include?("outputs.sqlite"), "C SQLite selection")
+%w[sqlite-engine-spec sqlite-spec minimum-crystal].each do |name|
+  job = name == "minimum-crystal" ? jobs.call(name).fetch(name) : spec.fetch(name)
+  assert(job.fetch("timeout-minutes") == 45, "job budget #{name}")
+  assert(job.fetch("steps").map { |s| s["timeout-minutes"] }.compact == [40], "suite budget #{name}")
+end
 %w[mysql pg].each do |db|
   job = spec.fetch(db=="mysql" ? "mysql-spec" : "psql-spec")
   list = job.fetch("steps")
-  assert(job.fetch("timeout-minutes").include?("needs.selection.outputs.#{db} == 'true' && 55 || 30"), "job budget #{db}")
-  assert(list.map { |s| s["timeout-minutes"] }.compact == [25,25], "two suite budgets #{db}")
+  assert(job.fetch("timeout-minutes").include?("needs.selection.outputs.#{db} == 'true' && 85 || 45"), "job budget #{db}")
+  assert(list.map { |s| s["timeout-minutes"] }.compact == [40,40], "two suite budgets #{db}")
   assert(list.any? { |s| s.dig("env","SPEC_GROUP_PROGRAM") == "reuse" && s["if"].to_s.include?("outputs.#{db}") }, "reuse #{db}")
 end
 assert(spec.fetch("minimum-crystal").dig("with","full").include?("outputs.minimum"), "floor selection")
@@ -302,6 +307,7 @@ assert(floor.dig("strategy","matrix","adapter") == %w[sqlite mysql pg], "all dat
 assert(floor["timeout-minutes"] == 90, "type-check budget")
 assert(floor.fetch("steps").any? { |s| s["run"].to_s.include?("spec-groups.sh") && s["run"].include?("matrix.adapter") && s.dig("env","SPEC_GROUP_PROGRAM") == "check" }, "check each adapter")
 assert(spec.fetch("coverage").fetch("if").include?("outputs.coverage"), "coverage selection")
+assert(jobs.call("coverage").fetch("coverage").fetch("timeout-minutes") == 10, "coverage merge budget")
 assert(jobs.call("release").fetch("full-matrix").fetch("uses") == "./.github/workflows/spec.yml", "tagged matrix")
 assert(jobs.call("release").fetch("release-metadata").fetch("needs").include?("full-matrix"), "release needs verified result")
 assert(spec.values.none? { |v| v.dig("permissions","issues") == "write" }, "read-only spec jobs")

@@ -139,8 +139,9 @@ jobs:
     # concurrency group without waiting for a runner to merge the shares.
     if: always() && (github.event_name != 'pull_request' || !cancelled())
     runs-on: ubuntu-24.04
-    # 1 minute in run 51717179315, and 3 with its slowest kcov build: 1.5 times that.
-    timeout-minutes: 5
+    # 1 minute in run 51717179315, and more than 5 when the runner built kcov
+    # slowly (run 52704017685).
+    timeout-minutes: 10
     steps:
       # A single canceled prerequisite can leave its caller running.
       - name: Stop when a job before this one was canceled
