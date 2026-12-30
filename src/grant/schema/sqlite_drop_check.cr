@@ -70,7 +70,7 @@ module Grant::Schema
         list_of_keys.group_by(&.[:id]).each_value do |parts|
           next unless same_name?(parts.first[:parent], parent)
           list_of_columns = parts.map(&.[:column])
-          list_of_targets = parent_columns(catalog, parent, parts.compact_map(&.[:target]), list_of_columns.size)
+          list_of_targets = parent_columns(catalog, parent, parts.compact_map(&.[:target]), list_of_columns)
           facts << {table: child, action: parts.first[:on_delete], self_reference: child == parent,
                     matches: !list_of_targets.nil? && match?(catalog, child, list_of_columns, parent, list_of_targets)}
         end
@@ -84,10 +84,10 @@ module Grant::Schema
     end
 
     # The parent columns of a key: *named* ones, else the primary key. Nil when
-    # the parent lacks one of the *count* columns. SQLite finds no row by such a
+    # the parent lacks one for each of *child_columns*. SQLite finds no row by such a
     # key, and drops the parent without a change to the child.
     # collar: none, #drop_table in drop_table_spec.cr checks a key with all of its columns and keys that lack one.
-    private def parent_columns(catalog : ::String, parent : ::String, named : Array(::String), count : Int32) : Array(::String)?
+    private def parent_columns(catalog : ::String, parent : ::String, named : Array(::String), child_columns : Array(::String)) : Array(::String)?
       # table_xinfo also lists generated columns, which a key may reference.
       sql = "PRAGMA #{catalog}.table_xinfo(#{Dialect::Sqlite.quote_literal(parent)})"
       list_of_columns = @db.query_all(sql, as: {id: Int64, name: ::String, type: ::String?, not_null: Int64,
@@ -95,7 +95,7 @@ module Grant::Schema
       if named.empty?
         named = list_of_columns.select { |column| column[:primary] > 0 }.sort_by!(&.[:primary]).map(&.[:name])
       end
-      return unless named.size == count
+      return unless named.size == child_columns.size
       named if named.all? { |name| list_of_columns.any? { |column| same_name?(column[:name], name) } }
     end
 
