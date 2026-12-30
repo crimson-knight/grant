@@ -15,7 +15,10 @@ if CURRENT_ADAPTER == "sqlite"
             error.code.should eq(18)
           end
         end
-        if GRANT_SQLITE_ENGINE == :grant
+        # C SQLite ends the whole transaction here since 3.55.0. Older
+        # versions keep it open, as Grant's engine does.
+        older_than_3_55 = EarlyExitDatabase.with_second_connection(&.query_one("SELECT sqlite_version() < '3.55'", as: Int64)) == 1
+        if GRANT_SQLITE_ENGINE == :grant || older_than_3_55
           write.call
           EarlyExitDatabase.stored.should eq(["original", "earlier"])
         else

@@ -256,10 +256,10 @@ describe Grant::Counters::DecimalColumn do
     end
 
     it "applies SQLite numeric affinity after a whole sum overflows Int64" do
-      # MIN - 1 rounds to MIN as a Float64. SQLite 3.51.0 keeps it real,
-      # while 3.55.0 stores it as an integer. The next lower Float64 and
+      # MIN - 1 rounds to MIN as a Float64. SQLite before 3.55.0 keeps it
+      # real, and 3.55.0 stores it as an integer. The next lower Float64 and
       # MAX + 1 stay real on both.
-      minimum_type = "CASE sqlite_version() WHEN '3.51.0' THEN 'real' ELSE 'integer' END"
+      minimum_type = "CASE WHEN sqlite_version() < '3.55' THEN 'real' ELSE 'integer' END"
       [
         {Int64::MIN, -1_i16, minimum_type, "-9223372036854775808"},
         {Int64::MIN, -2048_i16, "'real'", "-9223372036854777856.0"},
