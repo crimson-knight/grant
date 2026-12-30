@@ -44,21 +44,19 @@ module Grant::SQLiteEngine::Query
       coding.journal?
     end
 
-    # The position of a source column whose value C ignores, as an earlier or
-    # a later one fills the same column.
-    NOT_READ = -2
+    # A source slot holds a column position, -1 for the hidden rowid, or
+    # one of these two actions for a value that does not reach the row.
+    NOT_READ     = -2
+    COMPUTE_ONLY = -3
 
-    # *list_of_positions* with `NOT_READ` for each column named again. C keeps
-    # the first value of a column (aTabColMap) and the last one of the rowid
-    # (ipkColumn), whose position is *rowid* when it has one here.
-    def self.leave_out_repeats(list_of_positions : Array(Int32), rowid : Int32?) : Array(Int32)
+    # Keeps the first source for each ordinary column and the last for the
+    # rowid. Only a single VALUES row can skip computing the other sources.
+    # Retains every slot so the width check still counts repeated names.
+    def self.leave_out_repeats(list_of_positions : Array(Int32), rowid : Int32?, statement : SQL::Insert) : Array(Int32)
+      ignored = single_row(statement) ? NOT_READ : COMPUTE_ONLY
       list_of_positions.map_with_index do |position, index|
-        repeated = if position == rowid
-                     !list_of_positions.index(position, index + 1).nil?
-                   else
-                     list_of_positions.index(position) != index
-                   end
-        repeated ? NOT_READ : position
+        winner = position == rowid ? list_of_positions.rindex(position) : list_of_positions.index(position)
+        winner == index ? position : ignored
       end
     end
 
@@ -78,7 +76,7 @@ module Grant::SQLiteEngine::Query
       columns = statement.columns
       return table.list_of_columns.reject(&.generated?).map(&.position) unless columns
       positions = columns.map { |column| table.table_info.column_index(column.value) || table.rowid_alias || -1 }
-      leave_out_repeats(positions, table.rowid_alias || -1)
+      leave_out_repeats(positions, table.rowid_alias || -1, statement)
     end
 
     # Whether *statement* inserts from a SELECT or more than one VALUES row

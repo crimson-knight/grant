@@ -55,14 +55,14 @@ module Grant::SQLiteEngine::Query
                   else
                     (0...info.list_of_column_names.size).reject { |position| generated.includes?(position) }
                   end
-      positions = StatementJournal.leave_out_repeats(positions, info.rowid_alias || -1) if @statement.columns
+      positions = StatementJournal.leave_out_repeats(positions, info.rowid_alias || -1, @statement) if @statement.columns
       @list_of_source_positions = @statement.source ? positions : [] of Int32
       if source = @statement.source
         query = source
         if with_clause = @statement.with_clause
           query = SQL::SelectStatement.new(with_clause, source.cores, source.operators, source.order_by, source.limit)
         end
-        compiled = Compiler.new(@session).compile_insert_source(query, @statement, positions)
+        compiled = Compiler.new(@session).compile_insert_source(query, positions)
         width = compiled.list_of_column_names.size
         if @statement.columns.nil? && width != positions.size
           raise SQLError.new("table #{info.name} has #{positions.size} columns but #{width} values were supplied")
@@ -186,7 +186,7 @@ module Grant::SQLiteEngine::Query
           row.size.times { assigned << false }
           explicit_rowid = nil.as(Value)
           @list_of_source_positions.each_with_index do |position, index|
-            next if position == StatementJournal::NOT_READ
+            next if position < -1
             if position < 0
               explicit_rowid = values[index]
             else

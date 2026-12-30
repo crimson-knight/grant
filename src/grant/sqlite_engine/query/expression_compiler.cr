@@ -173,7 +173,7 @@ module Grant::SQLiteEngine::Query
       when SQL::Collate
         collated = compile_expression(expression.operand, context)
         # C finds a row value under COLLATE only as it codes it.
-        return ConstantExpr.new(nil) if @codes_nothing && collated.is_a?(VectorExpr)
+        return ConstantExpr.new(nil) if @resolving_ignored_insert_value && collated.is_a?(VectorExpr)
         raise SQLError.new("row value misused") if collated.is_a?(VectorExpr)
         name = expression.collation.value
         CollateExpr.new(collated, collation_named(name), unknown_collation_name(name))
@@ -493,7 +493,7 @@ module Grant::SQLiteEngine::Query
         unless left_elements.size == right_elements.size
           # `x IS NULL` is no comparison to C's resolver.
           null_test = (operator.is? || operator.is_not?) && right.is_a?(ConstantExpr) && right.value.nil?
-          return ConstantExpr.new(nil) if @codes_nothing && null_test
+          return ConstantExpr.new(nil) if @resolving_ignored_insert_value && null_test
           raise SQLError.new("row value misused")
         end
         # Nested row values compare element by element, so a matching
@@ -591,8 +591,8 @@ module Grant::SQLiteEngine::Query
         either = alternatives.reduce { |all, alternative| LogicalExpr.new(false, all, alternative).as(Expr) }
         return expression.negated ? NotExpr.new(either) : either
       end
-      return ConstantExpr.new(nil) if @codes_nothing && values.any?(VectorExpr)
       if values.any?(VectorExpr)
+        return ConstantExpr.new(nil) if @resolving_ignored_insert_value
         raise SQLError.new("row value misused")
       end
       note_collation_use(operand.unknown_collation) if operand.explicit_collate?
@@ -609,7 +609,7 @@ module Grant::SQLiteEngine::Query
       width = plan.list_of_column_names.size
       unless width == operands.size
         # C counts them as it codes the IN, which it may never do.
-        return ConstantExpr.new(nil) if @codes_nothing
+        return ConstantExpr.new(nil) if @resolving_ignored_insert_value
         raise SQLError.new("sub-select returns #{width} columns - expected #{operands.size}")
       end
       affinities = operands.map_with_index do |left, index|

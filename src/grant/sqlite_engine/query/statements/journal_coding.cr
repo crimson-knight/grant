@@ -119,9 +119,9 @@ module Grant::SQLiteEngine::Query
     # `leave_out_repeats` of a view's column list, which names no rowid: each
     # name stands at its first mention.
     # collar: none, only #view_write calls it; repeated_insert_column_differential_spec.cr covers it through a view
-    private def first_of_each_name(list_of_columns : Array(SQL::Name)) : Array(Int32)
+    private def first_of_each_name(list_of_columns : Array(SQL::Name), statement : SQL::Insert) : Array(Int32)
       names = list_of_columns.map(&.value.downcase)
-      StatementJournal.leave_out_repeats(names.map { |name| names.index!(name) }, nil)
+      StatementJournal.leave_out_repeats(names.map { |name| names.index!(name) }, nil, statement)
     end
 
     # The expressions of an INSERT's source that C codes: all of them, except
@@ -172,7 +172,7 @@ module Grant::SQLiteEngine::Query
       case statement
       when SQL::Insert
         with_clause_tables(statement.with_clause) do
-          insert_source(statement, statement.columns.try { |columns| first_of_each_name(columns) })
+          insert_source(statement, statement.columns.try { |columns| first_of_each_name(columns, statement) })
           result_columns(statement.returning)
         end
         view_triggers(view, SQL::TriggerEvent::Insert, nil, override)

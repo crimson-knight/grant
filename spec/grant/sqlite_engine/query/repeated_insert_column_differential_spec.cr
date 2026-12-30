@@ -1,7 +1,7 @@
 require "spec"
 require "../../../support/sqlite_engine/replace_differential"
 
-# An INSERT whose column list names a column twice (#405). C SQLite 3.51.0
+# An INSERT whose column list names a column twice (#405). C SQLite
 # keeps the first value of an ordinary column and of a view's column, and the
 # last value of the rowid under any of its names. From one VALUES row it never
 # codes the ignored expressions; from several rows or a SELECT it computes them.
@@ -36,7 +36,15 @@ private def same_bound(description : String, setup : Array(String), sql : String
   end
 end
 
-describe "SQLite engine: an INSERT that names a column twice, against C SQLite 3.51.0 (#405)" do
+private alias Journal405 = Grant::SQLiteEngine::Query::StatementJournal
+
+private def parse_insert405(sql : String) : Grant::SQLiteEngine::SQL::Insert
+  statement = Grant::SQLiteEngine::SQL::Parser.parse(sql)
+  return statement if statement.is_a?(Grant::SQLiteEngine::SQL::Insert)
+  raise "Expected INSERT for #{sql}"
+end
+
+describe "SQLite engine: an INSERT that names a column twice, against C SQLite (#405)" do
   describe "the statements of the issue" do
     same "keeps the first value of x", TABLE, "INSERT INTO b(x, y, x) VALUES (1, 2, 3)", "SELECT rowid, * FROM b"
     same "keeps the first value of x beside a rowid", TABLE, "INSERT INTO b(rowid, x, x) VALUES (9, 8, 7)", "SELECT rowid, * FROM b"
@@ -50,6 +58,10 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite 3
     same "keeps the first in every row of a compound", TABLE, "INSERT INTO b(x, x) SELECT 1, 2 UNION ALL SELECT 3, 4", "SELECT * FROM b"
     same "keeps the first from the table itself", TABLE, "INSERT INTO b VALUES (1, 2)", "INSERT INTO b(x, x) SELECT y, x FROM b", "SELECT * FROM b"
     same "keeps the first after WITH", TABLE, "WITH c(n) AS (VALUES (5)) INSERT INTO b(x, x) SELECT n, n + 1 FROM c", "SELECT * FROM b"
+    same "uses defaults when the source is absent", ["CREATE TABLE d(x DEFAULT 4, y DEFAULT 5)"],
+      "INSERT INTO d DEFAULT VALUES", "SELECT x, y, changes() FROM d"
+    same "refuses an unknown target after a repeat", TABLE, "INSERT INTO b(x, x, z) VALUES (1, 2, 3)"
+    same "refuses one extra value after a repeat", TABLE, "INSERT INTO b(x, x) VALUES (1, 2, 3)"
     same "counts every name against the values", TABLE, "INSERT INTO b(x, x) VALUES (1)"
     same "counts every name against a SELECT", TABLE, "INSERT INTO b(x, x) SELECT 1"
     same "applies the column's default to none of them", ["CREATE TABLE d(x DEFAULT 4, y DEFAULT 5)"],
@@ -96,10 +108,17 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite 3
       "INSERT INTO u(a, a, b) VALUES (9, 1, 2) ON CONFLICT(a) DO NOTHING", "SELECT * FROM u"
     same "gives excluded the last rowid", KEYED + ["INSERT INTO k VALUES (2, 0)"],
       "INSERT INTO k(id, id, a) VALUES (7, 2, 1) ON CONFLICT DO UPDATE SET a = excluded.id", "SELECT * FROM k"
-    same "returns the stored row", KEYED, "INSERT INTO k(a, id, a, id) VALUES (1, 2, 3, 4) RETURNING *"
+    same "returns the stored row", KEYED, "INSERT INTO k(a, id, a, id) VALUES (1, 2, 3, 4) RETURNING *", "SELECT *, changes() FROM k"
     same "replaces the row of the kept value", UNIQUE, "REPLACE INTO u(a, a, b) VALUES (1, 9, 2)", "SELECT rowid, * FROM u"
     same "replaces the row of the last rowid", KEYED + ["INSERT INTO k VALUES (2, 0)"],
       "INSERT OR REPLACE INTO k(id, id) VALUES (7, 2)", "SELECT * FROM k"
+  end
+
+  describe "an open transaction" do
+    same "retains the first write after the second fails", UNIQUE,
+      "BEGIN", "INSERT INTO u(a, a, b) VALUES (2, 1, 7)", "SELECT *, changes() FROM u ORDER BY a",
+      "INSERT INTO u(a, a, b) VALUES (2, 3, 8)", "SELECT *, changes() FROM u ORDER BY a",
+      "ROLLBACK", "SELECT *, changes() FROM u ORDER BY a"
   end
 
   describe "a trigger body" do
@@ -147,7 +166,10 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite 3
     {"nope", "nofn()", "(SELECT nope)", "(1, 2) = (1, 2, 3)", "(SELECT x FROM nope)"}.each do |expression|
       same "is still resolved: #{expression}", TABLE, "INSERT INTO b(x, x) VALUES (1, #{expression})"
     end
-    same "is not counted for its width under EXISTS either", TABLE, "SELECT EXISTS (SELECT 2 IN (SELECT 1, 2))"
+    same "checks the kept expression after an ignored value", TABLE,
+      "INSERT INTO b(x, x, y) VALUES (1, (1, 2) IS NULL, 2 IN (SELECT 1, 2))"
+    same "checks the kept row value after an ignored value", TABLE,
+      "INSERT INTO b(x, x, y) VALUES (1, 2, (1, 2) COLLATE nocase)"
     same "leaves the kept one computed", TABLE, "INSERT INTO b(x, x) VALUES (#{OVERFLOW}, 1)"
   end
 
@@ -171,28 +193,62 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite 3
   end
 
   describe ".leave_out_repeats" do
+    one = parse_insert405("INSERT INTO b VALUES (1)")
+    two = parse_insert405("INSERT INTO b VALUES (1), (2)")
+
+    # Each move appends one of three names, through width four. Check every
+    # prefix as its own case. The empty mapping represents no assignments.
+    # An earlier ordinary name or a later key displaces this slot. Only a
+    # single VALUES row can omit evaluation of a displaced slot.
+    it "stores the first ordinary value and last key and computes all slots of two rows" do
+      cases = 0_u16
+      start = GC.stats.total_bytes
+      (0_u8..4_u8).each do |width|
+        [0, 1, 2].each_repeated_permutation(width) do |positions|
+          {nil, 0}.each do |key|
+            {one, two}.each_with_index do |statement, mode|
+              cases += 1
+              raise "INSERT walk exceeded 484 cases" if cases > 484
+              raise "INSERT walk exceeded 2 GB" if GC.stats.total_bytes - start > 2_000_000_000_u64
+              expected = positions.map_with_index do |position, index|
+                neighbors = position == key ? positions[(index + 1)..] : positions[0...index]
+                if neighbors.includes?(position)
+                  mode == 0 ? Journal405::NOT_READ : Journal405::COMPUTE_ONLY
+                else
+                  position
+                end
+              end
+              actual = Journal405.leave_out_repeats(positions, key, statement)
+              actual.should eq(expected), "first ordinary, last key, skip only one row: #{positions}, key #{key}, rows #{mode + 1}: #{actual} vs #{expected}"
+            end
+          end
+        end
+      end
+      cases.should eq(484)
+    end
+
     it "keeps the first of a column and the last of the rowid" do
-      Grant::SQLiteEngine::Query::StatementJournal.leave_out_repeats([1, -1, 1, -1], -1).should eq([1, -2, -2, -1])
+      Journal405.leave_out_repeats([1, -1, 1, -1], -1, one).should eq([1, -2, -2, -1])
     end
 
     context "at the boundary: each position once" do
       it "changes nothing" do
-        Grant::SQLiteEngine::Query::StatementJournal.leave_out_repeats([1, 0], 0).should eq([1, 0])
+        Journal405.leave_out_repeats([1, 0], 0, one).should eq([1, 0])
       end
     end
 
     context "just past the boundary: one position twice" do
       it "does not keep both" do
         positions = [1, 1]
-        Grant::SQLiteEngine::Query::StatementJournal.leave_out_repeats(positions, nil).should_not eq(positions)
+        Journal405.leave_out_repeats(positions, nil, one).should eq([1, -2])
+        Journal405.leave_out_repeats(positions, nil, two).should eq([1, -3])
       end
     end
   end
 
   describe ".single_row" do
     row = ->(sql : String) do
-      statement = Grant::SQLiteEngine::SQL::Parser.parse(sql).as(Grant::SQLiteEngine::SQL::Insert)
-      Grant::SQLiteEngine::Query::StatementJournal.single_row(statement)
+      Journal405.single_row(parse_insert405(sql))
     end
 
     it "gives the values of one VALUES row" do
@@ -229,8 +285,7 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite 3
     context "just past the boundary: a subquery's own VALUES at the ignored index" do
       it "computes the subquery, which fails" do
         errors = ReplaceDifferential.last_errors(KEYED + ["INSERT INTO k(id, id) VALUES (1, (SELECT * FROM (VALUES (#{OVERFLOW}))))"])
-        errors[1].should_not be_nil
-        errors[1].should eq(errors[0])
+        errors.should eq({"integer overflow", "integer overflow"})
       end
     end
   end
@@ -249,8 +304,7 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite 3
     context "just past the boundary: more values than names" do
       it "is refused" do
         errors = ReplaceDifferential.last_errors(VIEW + ["INSERT INTO v(x, x) VALUES (1, 2, 3)"])
-        errors[1].should_not be_nil
-        errors[1].should eq(errors[0])
+        errors.should eq({"3 values for 2 columns", "3 values for 2 columns"})
       end
     end
 

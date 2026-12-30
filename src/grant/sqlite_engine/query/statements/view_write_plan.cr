@@ -125,14 +125,14 @@ module Grant::SQLiteEngine::Query
                   else
                     (0...width).to_a
                   end
-      positions = StatementJournal.leave_out_repeats(positions, nil) if statement.columns
+      positions = StatementJournal.leave_out_repeats(positions, nil, statement) if statement.columns
       source = statement.source
       return unless source
       query = source
       if with_clause = statement.with_clause
         query = SQL::SelectStatement.new(with_clause, source.cores, source.operators, source.order_by, source.limit)
       end
-      compiled = Compiler.new(@session).compile_insert_source(query, statement, positions)
+      compiled = Compiler.new(@session).compile_insert_source(query, positions)
       supplied = compiled.list_of_column_names.size
       if statement.columns.nil? && supplied != positions.size
         raise SQLError.new("table #{view.name} has #{positions.size} columns but #{supplied} values were supplied")
@@ -196,7 +196,7 @@ module Grant::SQLiteEngine::Query
         when .insert?
           new = Array(Value).new(width, nil)
           @list_of_positions.each_with_index do |position, index|
-            new[position] = values[index] unless position == StatementJournal::NOT_READ
+            new[position] = values[index] if position >= 0
           end
           run.fire_triggers(@list_of_triggers, @target, @event, true, nil, nil, nil, new, @override)
         when .update?

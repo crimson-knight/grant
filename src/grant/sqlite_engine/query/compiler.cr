@@ -59,17 +59,15 @@ module Grant::SQLiteEngine::Query
         !statement.order_by.empty?)
     end
 
-    # The values of the top VALUES row that C resolves and never codes.
-    @list_of_unread_values : Array(Bool)? = nil
+    @list_of_insert_positions : Array(Int32)?
+    @resolving_ignored_insert_value = false
 
-    # The source of an INSERT, or of a view's INSERT, whose columns fill
-    # *list_of_positions*. Of one VALUES row, the values at `NOT_READ` are
-    # resolved, raise none of the errors of generating code and are NULL.
-    def compile_insert_source(query : SQL::SelectStatement, statement : SQL::Insert, list_of_positions : Array(Int32)) : CompiledSelect
-      if StatementJournal.single_row(statement) && list_of_positions.includes?(StatementJournal::NOT_READ)
-        @list_of_unread_values = list_of_positions.map { |position| position == StatementJournal::NOT_READ }
-      end
+    # Compiles the source of a table or view INSERT with its column mapping.
+    def compile_insert_source(query : SQL::SelectStatement, list_of_positions : Array(Int32)) : CompiledSelect
+      @list_of_insert_positions = list_of_positions
       compile(query)
+    ensure
+      @list_of_insert_positions = nil
     end
 
     # Errors C SQLite raises while generating code, after every name of
@@ -904,7 +902,14 @@ module Grant::SQLiteEngine::Query
       width = core.rows.first.size
       rows = core.rows.map do |row|
         raise SQLError.new("all VALUES must have the same number of terms") unless row.size == width
-        row.map_with_index { |expression, index| compile_value(expression, index, context) }
+        positions = @list_of_insert_positions
+        row.map_with_index do |expression, index|
+          if positions && @query_depth == 1 && positions[index]? == StatementJournal::NOT_READ
+            resolve_ignored_insert_value(expression, context)
+          else
+            compile_expression(expression, context)
+          end
+        end
       end
       first = rows.first
       names = (1..width).map { |index| "column#{index}" }
@@ -919,14 +924,15 @@ module Grant::SQLiteEngine::Query
       CorePlan.new(producer, first, names, Array(SQL::ExpressionColumn?).new(width, nil), sort_keys)
     end
 
-    # One value of a VALUES row. A subquery's VALUES lies deeper than the
-    # INSERT's own, so none of its values is taken for an unread one.
+    # Resolves names even in an unread slot. Keep its deferred errors local
+    # to this expression so neighboring expressions retain their diagnostics.
     # collar: none, only compile_values calls it; repeated_insert_column_differential_spec.cr covers it through INSERT
-    private def compile_value(expression : SQL::Expression, index : Int32, context : QueryContext) : Expr
-      unread = @list_of_unread_values
-      return compile_expression(expression, context) unless unread && @query_depth == 1 && unread[index]?
+    private def resolve_ignored_insert_value(expression : SQL::Expression, context : QueryContext) : Expr
+      @resolving_ignored_insert_value = true
       codegen_errors_dropped(true) { compile_expression(expression, context) }
       ConstantExpr.new(nil)
+    ensure
+      @resolving_ignored_insert_value = false
     end
 
     # generateColumnNames: the alias, else a column's declared name, else
