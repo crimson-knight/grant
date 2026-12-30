@@ -58,6 +58,7 @@ require "../../support/statement_recorder"
   class NatPublisher < Grant::Base
     connection {{ adapter_literal }}
     table nat_publishers
+    column city : String?
     column id : Int64, primary: true
     column name : String?
     has_many :nat_leaflets, class_name: NatLeaflet, foreign_key: :nat_publisher_id, validate: false
@@ -1329,115 +1330,65 @@ describe "nested attributes" do
     end
   end
 
-  describe "replacing a parent before its transaction ends" do
-    {% for model in [NatMagazine, NatAutoMagazine] %}
-      it "commits only the outer parent after a second save rolls back on {{ model }}", tags: "panel700" do
-        original = NatPublisher.create!(name: "Original")
-        owner = {{ model }}.create!(title: "Weekly", nat_publisher_id: original.id)
-        owner.nat_publisher_attributes = {name: "First"}
-        first = owner.nat_publisher.should_not be_nil
-        {{ model }}.transaction do
-          owner.save.should be_true
-          {{ model }}.transaction(requires_new: true) do
-            owner.nat_publisher_attributes = {name: "Second"}
-            owner.save.should be_true
-            NatPublisher.find!({{ model }}.find!(owner.id).nat_publisher_id).name.should eq("Second")
-            raise Grant::Transaction::Rollback.new
-          end
-          owner.nat_publisher.should_not(be_nil).name.should eq("Second")
-          {{ model }}.find!(owner.id).nat_publisher_id.should eq(first.id)
-        end
-        owner.nat_publisher_attributes = [] of Hash(String, String)
-        owner.nat_publisher.should be(first)
+  describe "a submitted parent" do
+    it "marks the saved parent while a refused cover stays pending" do
+      owner = NatMagazine.create!(title: "Weekly")
+      owner.nat_publisher_attributes = {name: "House"}
+      owner.nat_cover_attributes = {color: "Blue"}
+      submitted = owner.nested_attributes_data
+      NatCover.refusing = true
+      NatMagazine.transaction do
         owner.save.should be_true
-        {{ model }}.find!(owner.id).nat_publisher_id.should eq(first.id)
-        nat_publishers.should eq([{original.id, "Original"}, {first.id, "First"}])
+        nat_errors(owner).should eq([{"nat_cover.base", "refused"}])
+        owner.nat_publisher_nested_attributes.should be_nil
+        owner.nested_attributes_data.keys.should eq(["nat_cover"])
+        nat_publishers.should eq([{owner.nat_publisher_id, "House"}])
+        raise Grant::Transaction::Rollback.new
       end
+      owner.nested_attributes_data.should eq(submitted)
+      NatPublisher.count.should eq(0)
+      NatCover.refusing = false
+      owner.errors.clear
+      owner.save.should be_true
+      owner.nested_attributes_data.should be_empty
+      nat_publishers.should eq([{owner.nat_publisher_id, "House"}])
+      NatCover.count.should eq(1)
+    ensure
+      NatCover.refusing = false
+    end
 
-      {:new, :update, :partial}.each do |form|
-        {:outer, :twice, :released, :savepoint, :commit, :caller}.each do |ending|
-          it "cancels the second form on {{ model }} after #{form} #{ending}", tags: "panel700" do
-            original = NatPublisher.create!(name: "Original")
-            owner = {{ model }}.create!(title: "Weekly", nat_publisher_id: original.id)
-            held = owner.reload_nat_publisher.should_not be_nil
-            caller = NatPublisher.create!(name: "Caller") if ending == :caller
-            first = nil
-            second = nil
-            submit = -> {
-              if form == :new
-                owner.nat_publisher_attributes = {name: "First"}
-              else
-                owner.nat_publisher_attributes = {id: original.id, name: "Discarded"}
-              end
-              if form == :partial
-                owner.nat_cover_attributes = {color: "Blue"}
-                NatCover.refusing = true
-              end
-              first = owner.nat_publisher.should_not be_nil
-              owner.save.should be_true
-              if form == :partial
-                nat_errors(owner).should eq([{"nat_cover.base", "refused"}])
-                owner.nat_cover_nested_attributes.should eq([{"color" => "Blue"}])
-              else
-                owner.errors.should be_empty
-              end
-              linked = {{ model }}.find!(owner.id).nat_publisher_id
-              NatPublisher.find!(linked).name.should eq(form == :new ? "First" : "Discarded")
-            }
-            replace = -> {
-              owner.nat_publisher = caller if caller
-              owner.nat_publisher_attributes = {name: "Second"}
-              second = owner.nat_publisher.should_not be_nil
-              if ending == :twice
-                owner.save.should be_true
-                NatPublisher.find!({{ model }}.find!(owner.id).nat_publisher_id).name.should eq("Second")
-              end
-              raise Grant::Transaction::Rollback.new unless ending == :commit
-            }
-            {{ model }}.transaction do
-              if ending == :savepoint
-                {{ model }}.transaction(requires_new: true) do
-                  submit.call
-                  replace.call
-                end
-              else
-                if ending == :released
-                  {{ model }}.transaction(requires_new: true) { submit.call }
-                else
-                  submit.call
-                end
-                replace.call
-              end
-            end
+    it "adds two edits to the same parent until the save" do
+      parent = NatPublisher.create!(name: "Original")
+      owner = NatMagazine.create!(title: "Weekly", nat_publisher_id: parent.id)
+      held = owner.reload_nat_publisher.should_not be_nil
+      owner.nat_publisher_attributes = {id: parent.id, name: "Typo"}
+      owner.nat_publisher.should be(held)
+      owner.nat_publisher_attributes = {id: parent.id, city: "X"}
+      {held.name, held.city}.should eq({"Typo", "X"})
+      NatPublisher.find!(parent.id).name.should eq("Original")
+      owner.save.should be_true
+      stored = NatPublisher.find!(parent.id)
+      {stored.name, stored.city}.should eq({"Typo", "X"})
+    end
 
-            owner.nat_publisher.should be(second)
-            owner.nat_publisher.should_not(be_nil).name.should eq("Second")
-            unless ending == :commit
-              NatPublisher.find!(original.id).name.should eq("Original")
-              {{ model }}.find!(owner.id).nat_publisher_id.should eq(original.id)
-            end
-            owner.nat_publisher_attributes = [] of Hash(String, String)
-            target = ending == :commit ? first : (caller || held)
-            restored = owner.nat_publisher
-            restored.should be(target)
-            restored_name = restored.try(&.name)
-            NatCover.refusing = false
-            owner.save.should be_true
-            owner.errors.should be_empty
-            linked = {{ model }}.find!(owner.id).nat_publisher_id
-            wanted = [{original.id, ending == :commit && form != :new ? "Discarded" : "Original"}]
-            wanted << {caller.id, "Caller"} if caller
-            wanted << {first.try(&.id), "First"} if form == :new && ending == :commit
-            {restored_name, nat_publishers, linked}.should eq({target.try(&.name), wanted, target.try(&.id)})
-            if form == :partial
-              NatCover.all.map { |cover| {cover.nat_magazine_id, cover.color} }.should eq([{owner.id, "Blue"}])
-            end
-          ensure
-            NatCover.refusing = false
-          end
-        end
+    {false, true}.each do |committed|
+      it "keeps the reloaded publisher after a key change, committed=#{committed}" do
+        original = NatPublisher.create!(name: "Original")
+        other = NatPublisher.create!(name: "Other")
+        owner = NatMagazine.create!(title: "Weekly", nat_publisher_id: original.id)
+        owner.nat_publisher_attributes = {name: "Staged"}
+        owner.nat_publisher_id = other.id
+        held = owner.reload_nat_publisher.should_not be_nil
+        owner.save.should be_true if committed
+        NatMagazine.find!(owner.id).nat_publisher_id.should eq(committed ? other.id : original.id)
+        owner.nat_publisher_attributes = [] of Hash(String, String)
+        owner.nat_publisher.should be(held)
+        owner.nat_publisher_id.should eq(other.id)
+        owner.save.should be_true
+        NatMagazine.find!(owner.id).nat_publisher_id.should eq(other.id)
+        nat_publishers.should eq([{original.id, "Original"}, {other.id, "Other"}])
       end
-    {% end %}
+    end
 
     it "accepts one parent and refuses two distinct hashes before replacing either reader", tags: "panel700" do
       original = NatPublisher.create!(name: "Original")
@@ -1470,179 +1421,6 @@ describe "nested attributes" do
       owner.nested_attributes_data.should eq({"nat_publisher" => [{"name" => "Only"}]})
       owner.save.should be_true
       nat_publishers.should eq([{NatBook.find!(owner.id).nat_publisher_id, "Only"}])
-    end
-  end
-
-  describe "parent cancellation across a save" do
-    {% for model in [NatMagazine, NatAutoMagazine] %}
-      {:update, :replacement, :mixed}.each do |form|
-        {:outer, :savepoint, :commit}.each do |ending|
-          {:cancel, :retry, :during, :second}.each do |next_step|
-            next if ending == :commit && next_step != :cancel
-            it "keeps the parent for {{ model }} #{form} #{ending} #{next_step}", tags: "parent700" do
-              parent = NatPublisher.create!(name: "Original")
-              owner = {{ model }}.create!(title: "Weekly", nat_publisher_id: parent.id)
-              if form == :replacement
-                owner.nat_publisher_attributes = {name: "NewPub"}
-              else
-                owner.nat_publisher_attributes = {id: parent.id, name: "Discarded"}
-              end
-              if form == :mixed
-                owner.nat_cover_attributes = {color: "Blue"}
-                NatCover.refusing = true
-              end
-              nat_publishers.should eq([{parent.id, "Original"}])
-              attempt = -> {
-                owner.save.should be_true
-                if form == :mixed
-                  nat_errors(owner).should eq([{"nat_cover.base", "refused"}])
-                else
-                  owner.errors.should be_empty
-                end
-                linked = {{ model }}.find!(owner.id).nat_publisher_id
-                NatPublisher.find!(linked).name.should eq(form == :replacement ? "NewPub" : "Discarded")
-                owner.nat_publisher_attributes = [] of Hash(String, String) if next_step == :during
-                raise Grant::Transaction::Rollback.new unless ending == :commit
-              }
-              {{ model }}.transaction do
-                if ending == :savepoint
-                  {{ model }}.transaction(requires_new: true) { attempt.call }
-                else
-                  attempt.call
-                end
-              end
-              unless ending == :commit
-                nat_publishers.should eq([{parent.id, "Original"}])
-                {{ model }}.find!(owner.id).nat_publisher_id.should eq(parent.id)
-              end
-              NatCover.refusing = false
-              owner.nat_publisher_attributes = {name: "Second"} if next_step == :second
-              if next_step == :cancel || next_step == :second
-                owner.nat_publisher_attributes = [] of Hash(String, String)
-              end
-              owner.save.should be_true
-              owner.errors.should be_empty
-              linked = {{ model }}.find!(owner.id).nat_publisher_id
-              if ending == :commit || next_step == :retry
-                if form == :replacement
-                  nat_publishers.should eq([{parent.id, "Original"}, {linked, "NewPub"}])
-                else
-                  linked.should eq(parent.id)
-                  nat_publishers.should eq([{parent.id, "Discarded"}])
-                end
-              else
-                linked.should eq(parent.id)
-                nat_publishers.should eq([{parent.id, "Original"}])
-              end
-              NatCover.all.map(&.color).should eq(form == :mixed ? ["Blue"] : [] of String)
-            ensure
-              NatCover.refusing = false
-            end
-          end
-        end
-      end
-
-      it "cancels a later submission back to the caller on {{ model }}", tags: "parent700" do
-        parent = NatPublisher.create!(name: "Original")
-        caller = NatPublisher.create!(name: "Caller")
-        owner = {{ model }}.create!(title: "Weekly", nat_publisher_id: parent.id)
-        owner.nat_publisher_attributes = {id: parent.id, name: "First"}
-        {{ model }}.transaction do
-          owner.save.should be_true
-          owner.nat_publisher = caller
-          owner.nat_publisher_attributes = {id: caller.id, name: "Second"}
-          raise Grant::Transaction::Rollback.new
-        end
-        owner.nat_publisher.should_not(be_nil).name.should eq("Second")
-        owner.nat_publisher_attributes = [] of Hash(String, String)
-        owner.save.should be_true
-        {{ model }}.find!(owner.id).nat_publisher_id.should eq(caller.id)
-        nat_publishers.should eq([{parent.id, "Original"}, {caller.id, "Caller"}])
-      end
-
-      {:caller, :submission}.each do |change|
-        it "keeps the later #{change} on {{ model }} after rollback", tags: "parent700" do
-          parent = NatPublisher.create!(name: "Original")
-          other = NatPublisher.create!(name: "Caller")
-          owner = {{ model }}.create!(title: "Weekly", nat_publisher_id: parent.id)
-          owner.nat_publisher_attributes = {id: parent.id, name: "First"}
-          {{ model }}.transaction do
-            owner.save.should be_true
-            if change == :caller
-              owner.nat_publisher = other
-            else
-              owner.nat_publisher_attributes = {name: "Second"}
-            end
-            raise Grant::Transaction::Rollback.new
-          end
-          owner.save.should be_true
-          linked = {{ model }}.find!(owner.id).nat_publisher_id
-          NatPublisher.find!(linked).name.should eq(change == :caller ? "Caller" : "Second")
-          NatPublisher.find!(parent.id).name.should eq("Original")
-        end
-      end
-
-      {% if (env("CURRENT_ADAPTER") || "sqlite") == "sqlite" %}
-        {:insert, :update}.each do |operation|
-          it "cancels after SQLite refuses the owner #{operation} on {{ model }}", tags: "parent700" do
-            NatMagazine.adapter.open(&.exec("CREATE UNIQUE INDEX nat_unique_title ON nat_magazines (title)"))
-            parent = NatPublisher.create!(name: "Original")
-            {{ model }}.create!(title: "Taken")
-            owner = {{ model }}.new(title: "Weekly", nat_publisher_id: parent.id)
-            owner.save.should be_true if operation == :update
-            owner.title = "Taken"
-            owner.nat_publisher_attributes = {id: parent.id, name: "Discarded"}
-            owner.save.should be_false
-            nat_errors(owner).map(&.last).first.should contain("UNIQUE constraint failed: nat_magazines.title")
-            NatPublisher.find!(parent.id).name.should eq("Original")
-            owner.nat_publisher_attributes = [] of Hash(String, String)
-            owner.title = "Allowed"
-            owner.save.should be_true
-            {{ model }}.find!(owner.id).nat_publisher_id.should eq(parent.id)
-            NatPublisher.find!(parent.id).name.should eq("Original")
-          ensure
-            NatMagazine.adapter.open(&.exec("DROP INDEX IF EXISTS nat_unique_title"))
-          end
-        end
-      {% end %}
-    {% end %}
-
-    it "accepts a caller key equal to a rolled-back autosave key", tags: "parent700" do
-      magazine = NatMagazine.new(title: "Weekly")
-      magazine.nat_publisher_attributes = {name: "First"}
-      magazine.nat_publisher_attributes = {id: "", _destroy: true}
-      saved_key = nil
-      NatMagazine.transaction do
-        magazine.save.should be_true
-        saved_key = magazine.nat_publisher_id
-        nat_errors(magazine).should eq([{"nat_publisher", NAT_NOT_ASSOCIATED}])
-        raise Grant::Transaction::Rollback.new
-      end
-      magazine.nat_publisher_id.should be_nil
-      key = saved_key.should_not be_nil
-      NatPublisher.create!(id: key, name: "Given")
-      magazine.nat_publisher_id = key
-      magazine.reload_nat_publisher
-      magazine.save.should be_true
-      magazine.errors.should be_empty
-      NatMagazine.find!(magazine.id).nat_publisher_id.should eq(key)
-    end
-
-    it "reports a missing parent again when the callback key rolls back", tags: "parent700" do
-      publisher = NatPublisher.create!(name: "House")
-      journal = NatJournal.create!(title: "Monthly")
-      journal.nat_publisher_attributes = {name: "Missing"}
-      journal.house_publisher_id = publisher.id
-      NatJournal.transaction do
-        journal.save.should be_true
-        journal.errors.should be_empty
-        NatJournal.find!(journal.id).nat_publisher_id.should eq(publisher.id)
-        raise Grant::Transaction::Rollback.new
-      end
-      journal.house_publisher_id = nil
-      journal.save.should be_true
-      NatJournal.find!(journal.id).nat_publisher_id.should be_nil
-      nat_errors(journal).should eq([{"nat_publisher", NAT_NOT_FOUND}])
     end
   end
 
@@ -1767,32 +1545,19 @@ describe "nested attributes" do
           {% end %}
         {% end %}
 
-        it "isolates {{ owner_type }} publisher loaded=#{loaded}" do
-          parent = NatPublisher.create!(name: "Original")
-          owner = {{ owner_type }}.create!(title: "Weekly", nat_publisher_id: parent.id)
-          held = owner.reload_nat_publisher if loaded
-          owner.nat_publisher_attributes = {id: parent.id, name: "Pending"}
-          owner.valid?.should be_true
-          owner.nat_publisher_attributes = [] of Hash(String, String)
-          owner.save.should be_true
-          NatPublisher.find!(parent.id).name.should eq("Original")
-          held.name.should eq("Original") if held
-        end
       {% end %}
     end
 
     {% for owner_type in [NatBook, NatPoster, NatAutoMagazine] %}
-      it "cancels only unsaved parent changes on {{ owner_type }}" do
+      it "edits the loaded parent in place on {{ owner_type }}" do
         parent = NatPublisher.create!(name: "Original")
         owner = {{ owner_type }}.create!(title: "Weekly", nat_publisher_id: parent.id)
         held = owner.reload_nat_publisher.should_not be_nil
-        owner.nat_publisher_attributes = {id: parent.id, name: "Discarded"}
-        owner.valid?.should be_true
-        held.name.should eq("Original")
-        owner.nat_publisher_attributes = [] of Hash(String, String)
-        owner.save.should be_true
-        NatPublisher.find!(parent.id).name.should eq("Original")
         owner.nat_publisher_attributes = {id: parent.id, name: "Saved"}
+        owner.valid?.should be_true
+        owner.nat_publisher.should be(held)
+        held.name.should eq("Saved")
+        NatPublisher.find!(parent.id).name.should eq("Original")
         owner.save.should be_true
         owner.nat_publisher_attributes = [] of Hash(String, String)
         owner.save.should be_true

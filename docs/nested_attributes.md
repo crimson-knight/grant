@@ -242,11 +242,26 @@ end
 
 7. A new child receives the saved owner's key before validation. If a transaction rolls back while a submission is still pending, its entries written in that transaction become eligible again. For example, if an article succeeds and its cover fails, a commit leaves just the cover pending. A rollback or savepoint rollback makes both pending. The owner releases the submission when every association succeeds. A later rollback of a fully completed form does not restore that form. A replacement submission keeps its own progress.
 
-8. An explicit empty list cancels pending work for that association. If an ID check raises `Grant::RecordNotFound`, the previous child submission stays pending. A child callback that refuses an update adds its error to the owner. Check the owner's errors after saving, then correct the problem and save again.
+8. An empty list cancels pending child entries for a `has_many` or `has_one` association. If an ID check raises `Grant::RecordNotFound`, the previous child submission stays pending. A child callback that refuses an update adds its error to the owner. Check the owner's errors after saving, then correct the problem and save again.
 
-9. An empty list gives back the parent that the caller last gave or that was last committed. A parent staged by a form becomes that parent only when the save that stored it is committed for good. For example, save “First” inside a transaction, submit “Second,” then roll back. You can retry “Second” or use `[]` to recover the original publisher and its name. Releasing a savepoint still leaves the outer transaction in charge. With separate databases, the transaction on the publisher's database decides when the publisher commits. A missing parent is reported again if the callback that supplied its key rolls back.
+9. An empty list leaves a submitted `belongs_to` parent in place. The next save applies its changes, including a request to destroy it.
 
 10. A `belongs_to` submission accepts at most one parent hash after filtering, and a second accepted hash raises `ArgumentError` before either changes the current submission (`Maximum 1 record is allowed. Got 2 records instead.`).
+
+### Two edits to the same parent
+
+Edits to the same parent add up until you save. For example, suppose a stored
+`book` belongs to `publisher` and accepts nested attributes for that association.
+The second submission changes only the city. The first edit to the name still
+takes effect.
+
+```crystal
+book.publisher_attributes = {id: publisher.id, name: "Typo"}
+book.publisher_attributes = {id: publisher.id, city: "X"}
+book.save!
+publisher.reload
+# publisher.name == "Typo" and publisher.city == "X"
+```
 
 ## Limitations
 
