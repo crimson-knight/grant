@@ -29,7 +29,14 @@ module Grant::SQLiteEngine::Query
   # The query planner's choices stay out of it: a function in a term the
   # planner drops (a LIKE an index range answers in full) counts here, and
   # so do the constraints of an INSERT ... SELECT that C copies page by page.
+  # What C leaves out of a query is `Computing.of`'s to say. A part it leaves
+  # out counts all the same where the planner may still compute it: a virtual
+  # column that an index made for a join can hold (`Scope#may_join_by_index?`).
   class JournalCoding
+    # A walk of a WITH table that served what C computes of it: under any
+    # query, or only under the one of *scope*.
+    private record WalkedCommonTable, common_table : UInt64, computing : Computing, scope : Scope?
+
     # The functions C codes inline, without OP_Function (INLINE_FUNC).
     INLINE_FUNCTIONS = {"coalesce", "ifnull", "iif", "if", "likely", "unlikely", "likelihood"}
     # The most key columns of a unique index whereShortCut looks one row up by.
@@ -67,12 +74,22 @@ module Grant::SQLiteEngine::Query
     @list_of_open_common_tables = [] of SQL::CommonTableExpression
     # The WITH tables of the program being coded that were walked, each with
     # the readable tables it was walked with. It is walked again only with
-    # more of them, so a WITH table read in many places costs few walks.
-    @walked_common_tables = {} of UInt64 => Array(WriteTable)
+    # more of them, where more of it is computed, or under another query
+    # that its names reach, so a WITH table read in many places costs few
+    # walks.
+    @walked_common_tables = {} of WalkedCommonTable => Array(WriteTable)
     # The generated columns and views walked. Neither reads anything of the
     # statement around it, so one walk each serves the whole analysis.
     @walked_generated_columns = Set(UInt64).new
     @walked_views = Set(String).new
+    # How much of the expression being read C generates code for.
+    @computing = Computing::Everything
+    # The query whose expressions are being read; nil in the terms of a
+    # statement that C reads without a SELECT.
+    @scope : Scope? = nil
+    # The depth of the outermost query that a name was looked up in since
+    # the WITH table being walked was opened.
+    @outermost_depth = UInt16::MAX
     # Whether the program being coded reads or writes a table called "old"
     # or "new", which hides the trigger's row of that name there.
     @hides_trigger_row : Bool = false
@@ -99,7 +116,7 @@ module Grant::SQLiteEngine::Query
                several_rows : Bool) : Nil
       @multi_write = true if several_rows || statement.returning || fires?(table, SQL::TriggerEvent::Insert, nil)
       with_readable(table, statement.with_clause) do
-        statement.source.try { |source| query(source) }
+        statement.source.try { |source| query(source, QueryUse::Rows) }
         result_columns(statement.returning)
         table.list_of_columns.each do |column|
           next if list_of_positions.includes?(column.position) || column.position == table.rowid_alias
@@ -121,9 +138,7 @@ module Grant::SQLiteEngine::Query
     def update(table : WriteTable, statement : SQL::Update, override : ConflictAction, list_of_positions : Array(Int32)) : Nil
       @multi_write = true if statement.returning
       with_readable(table, statement.with_clause) do
-        statement.from.try { |from| sources(from) }
-        statement.assignments.each { |assignment| expression(assignment.value) }
-        statement.where.try { |where| expression(where) }
+        changed_rows(statement.table, statement.from, statement.assignments, statement.where, selected: !statement.from.nil?)
         result_columns(statement.returning)
       end
       one_row = statement.from.nil? && one_row?(table, statement.table, statement.where, statement.indexed_by, statement.not_indexed, statement.with_clause)
@@ -153,23 +168,21 @@ module Grant::SQLiteEngine::Query
       case statement
       when SQL::Insert
         with_clause_tables(statement.with_clause) do
-          statement.source.try { |source| query(source) }
+          statement.source.try { |source| query(source, QueryUse::Rows) }
           result_columns(statement.returning)
         end
         view_triggers(view, SQL::TriggerEvent::Insert, nil, override)
       when SQL::Update
         with_clause_tables(statement.with_clause) do
           view_query(view)
-          statement.from.try { |from| sources(from) }
-          statement.assignments.each { |assignment| expression(assignment.value) }
-          statement.where.try { |where| expression(where) }
+          changed_rows(statement.table, statement.from, statement.assignments, statement.where, selected: true)
           result_columns(statement.returning)
         end
         view_triggers(view, SQL::TriggerEvent::Update, statement.assignments.flat_map(&.columns).map(&.value), override)
       when SQL::Delete
         with_clause_tables(statement.with_clause) do
           view_query(view)
-          statement.where.try { |where| expression(where) }
+          changed_rows(statement.table, nil, [] of SQL::Assignment, statement.where, selected: true)
           result_columns(statement.returning)
         end
         view_triggers(view, SQL::TriggerEvent::Delete, nil, override)
@@ -485,7 +498,7 @@ module Grant::SQLiteEngine::Query
       @list_of_readable_tables = [] of WriteTable
       @list_of_with_clauses = [] of Array(SQL::CommonTableExpression)
       saved_hides_trigger_row, @hides_trigger_row = @hides_trigger_row, false
-      saved_walked, @walked_common_tables = @walked_common_tables, {} of UInt64 => Array(WriteTable)
+      saved_walked, @walked_common_tables = @walked_common_tables, {} of WalkedCommonTable => Array(WriteTable)
       saved_mask, saved_trigger_table, saved_in_trigger = @old_mask, @trigger_table, @in_trigger
       @old_mask, @trigger_table, @in_trigger = 0_u32, table, true
       begin
@@ -503,7 +516,7 @@ module Grant::SQLiteEngine::Query
     # it has one.
     private def trigger_step(statement : SQL::Statement, override : ConflictAction) : Nil
       case statement
-      when SQL::SelectStatement then query(statement)
+      when SQL::SelectStatement then query(statement, QueryUse::Discarded)
       when SQL::Insert
         own = statement.verb.replace? ? ConflictAction::Replace : ConflictAction.from(statement.conflict)
         policy = override.default? ? own : override
@@ -642,24 +655,91 @@ module Grant::SQLiteEngine::Query
     private def expression(value : SQL::Expression) : Nil
       return if @may_abort
       case value
-      when SQL::FunctionCall
-        @may_abort = true if calls_function?(value)
-        value.order_by.each { |term| expression(term.expression) }
-        value.over.try { |over| window(over) }
-      when SQL::LikeOperation   then @may_abort = true
-      when SQL::BinaryOperation then @may_abort = true if value.operator.extract? || value.operator.extract_text?
+      when SQL::FunctionCall    then return function_call(value)
+      when SQL::LikeOperation   then abort_possible
+      when SQL::BinaryOperation then abort_possible if value.operator.extract? || value.operator.extract_text?
       when SQL::Literal
-        @may_abort = true if value.kind.current_time? || value.kind.current_date? || value.kind.current_timestamp?
-      when SQL::Raise           then @may_abort = true if value.action.abort?
+        abort_possible if value.kind.current_time? || value.kind.current_date? || value.kind.current_timestamp?
+      when SQL::Raise           then abort_possible if value.action.abort?
       when SQL::ColumnReference then column_read(value)
-      when SQL::Exists          then query(value.query)
-      when SQL::ScalarSubquery  then query(value.query)
-      when SQL::InSelect        then query(value.query)
+      when SQL::Exists          then query(value.query, QueryUse::Exists)
+      when SQL::ScalarSubquery  then query(value.query, QueryUse::Value)
+      when SQL::InSelect        then query(value.query, QueryUse::Rows)
       when SQL::InTable
         value.arguments.try(&.each { |argument| expression(argument) })
         source(SQL::TableReference.new(value.schema, value.table, nil, nil, false)) unless value.arguments
       end
       ParameterScan::Walker.each_child(value) { |child| expression(child) }
+    end
+
+    # C generates code here that sets mayAbort, if it computes this at all.
+    private def abort_possible : Nil
+      @may_abort = true if @computing.everything?
+    end
+
+    private def computing(computing : Computing, & : ->) : Nil
+      saved, @computing = @computing, computing
+      yield
+      @computing = saved
+    end
+
+    private def function_call(call : SQL::FunctionCall) : Nil
+      if call.over || call.over_name
+        # A window function runs before the result is looked at.
+        level = @computing.gathered? ? Computing::Everything : @computing
+      elsif aggregate?(call)
+        return aggregate_call(call)
+      else
+        abort_possible unless INLINE_FUNCTIONS.includes?(call.name.value.downcase)
+        level = @computing
+      end
+      computing(level) { terms_of(call) }
+    end
+
+    private def terms_of(call : SQL::FunctionCall) : Nil
+      ParameterScan::Walker.each_child(call) { |child| expression(child) }
+      call.order_by.each { |term| expression(term.expression) }
+      call.over.try { |over| window(over) }
+    end
+
+    # An aggregate is computed with the query it belongs to, whatever part
+    # of a query inside that one names it. Where that query is not known,
+    # the aggregate counts, and each query it may belong to forms groups.
+    private def aggregate_call(call : SQL::FunctionCall) : Nil
+      owner = owner_of(call)
+      owner ? (owner.grouped = true) : each_scope { |scope| scope.grouped = true }
+      level = @computing
+      if level.gathered?
+        level = Computing::Everything if owner.nil? || owner.computed?
+        level = Computing::Names if owner && !owner.part.gathers_aggregates?
+      end
+      computing(level) { terms_of(call) }
+    end
+
+    # The query the aggregate *call* belongs to: the nearest that holds a
+    # column its terms read, or the one it is written in when they read none
+    # (sqlite3ReferencesSrcList). Nil when that is not known here.
+    private def owner_of(call : SQL::FunctionCall) : Scope?
+      list_of_references = [] of SQL::ColumnReference
+      return unless references(call, list_of_references)
+      return @scope if list_of_references.empty?
+      each_scope do |scope|
+        list_of_answers = list_of_references.map { |reference| names?(scope, reference) }
+        return scope if list_of_answers.any?(true)
+        return if list_of_answers.any?(Nil)
+      end
+      nil
+    end
+
+    # Collects the columns *value* reads, those of a trigger's row apart.
+    # False when a query in it may read more.
+    private def references(value : SQL::Expression, list_of_references : Array(SQL::ColumnReference)) : Bool
+      case value
+      when SQL::Exists, SQL::ScalarSubquery, SQL::InSelect then return false
+      when SQL::ColumnReference
+        list_of_references << value unless @in_trigger && UniqueKeyTerm.trigger_row?(value)
+      end
+      ParameterScan::Walker.children(value).all? { |child| references(child, list_of_references) }
     end
 
     # The terms of an OVER or WINDOW clause.
@@ -672,13 +752,6 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    private def calls_function?(call : SQL::FunctionCall) : Bool
-      return false if call.over || call.over_name
-      name = call.name.value.downcase
-      return false if INLINE_FUNCTIONS.includes?(name)
-      !aggregate?(call)
-    end
-
     private def aggregate?(call : SQL::FunctionCall) : Bool
       !AggregateFunctions.kind_for(call.name.value, call.arguments.size, call.star).nil?
     rescue SQLError
@@ -688,7 +761,7 @@ module Grant::SQLiteEngine::Query
 
     # Reading a virtual column computes it. NEW and OLD are rows already
     # loaded: a column of OLD joins the mask of what the program's statement
-    # loads (lookupName).
+    # loads (lookupName). A name can also stand for a result column.
     private def column_read(reference : SQL::ColumnReference) : Nil
       name = reference.column.value
       qualifier = reference.table
@@ -698,9 +771,100 @@ module Grant::SQLiteEngine::Query
         @old_mask |= column_mask(position) if position && position != table.try(&.rowid_alias)
         return unless @hides_trigger_row
       end
+      list_of_columns = [] of {WriteTable, ColumnRule}
       @list_of_readable_tables.each do |table|
         position = table.table_info.column_index(name)
-        virtual_column(table, table.list_of_columns[position]) if position
+        list_of_columns << {table, table.list_of_columns[position]} if position
+      end
+      if @computing < Computing::Everything
+        loaded_columns(reference, list_of_columns) unless list_of_columns.empty?
+      else
+        list_of_columns.each { |table, column| virtual_column(table, column) }
+        aliased_column(reference) unless qualifier
+      end
+    end
+
+    # The virtual columns that *reference* may name, in a result C does not
+    # look at: the query that holds them loads them if it forms groups, and
+    # an index C makes to join its table holds them.
+    private def loaded_columns(reference : SQL::ColumnReference, list_of_columns : Array({WriteTable, ColumnRule})) : Nil
+      each_scope do |scope|
+        # Where that is not known, the name may be one of a query around it.
+        next unless names?(scope, reference)
+        return unless scope.computed?
+        return list_of_columns.each { |table, column| virtual_column(table, column) } if scope.may_join_by_index?
+        return (scope.list_of_loaded_columns.concat(list_of_columns) if @computing.gathered? && scope.loads_columns?)
+      end
+    end
+
+    # A name that no FROM holds before a result column has it computes that
+    # result column here.
+    private def aliased_column(reference : SQL::ColumnReference) : Nil
+      key = SQL::Name.key(reference.column.value)
+      # Most names stand in no list of results. A WITH table looks on, for
+      # its walk to serve only where nothing around it matters.
+      return if @list_of_open_common_tables.empty? && !each_scope { |scope| break true if scope.aliases[key]? }
+      each_scope do |scope|
+        held = holds?(scope, reference)
+        return if held
+        next unless scope.aliases.has_key?(key)
+        value = scope.aliases[key]
+        scope.aliases[key] = nil
+        result_value(scope, value) if value
+        return unless held.nil?
+      end
+    end
+
+    # Computes *value*, a result column of *scope*. It names no other one.
+    private def result_value(scope : Scope, value : SQL::Expression) : Nil
+      saved_scope, @scope = @scope, scope
+      saved_aliases, scope.aliases = scope.aliases, {} of String => SQL::Expression?
+      computing(Computing::Everything) { expression(value) }
+      @scope, scope.aliases = saved_scope, saved_aliases
+    end
+
+    # Yields the query being read and those around it, the nearest first.
+    private def each_scope(& : Scope ->) : Nil
+      scope = @scope
+      while scope
+        @outermost_depth = Math.min(@outermost_depth, scope.depth)
+        yield scope
+        scope = scope.outer
+      end
+      @outermost_depth = 0_u16
+    end
+
+    # Whether *reference* finds its column in *scope*; nil when not known.
+    private def names?(scope : Scope, reference : SQL::ColumnReference) : Bool?
+      return true if reference.table.nil? && scope.aliases.has_key?(SQL::Name.key(reference.column.value))
+      holds?(scope, reference)
+    end
+
+    # Whether the FROM of *scope* holds the column *reference* names; nil
+    # when the columns of an entry are not known here.
+    private def holds?(scope : Scope, reference : SQL::ColumnReference) : Bool?
+      compiler = @compiler ||= Compiler.new(@session)
+      qualifier = reference.table
+      unknown = false
+      ctes = common_table_scope(scope)
+      scope.list_of_sources.each do |source|
+        written = compiler.written_name_of(source)
+        next if qualifier && (written ? !qualifier.same?(written) : source.is_a?(SQL::SubquerySource))
+        names = compiler.column_names_of(source, ctes)
+        next unknown = true unless names
+        return true if names.any? { |name| reference.column.same?(name) }
+        return true if compiler.rowid_table?(source, ctes) && ExpressionCompiler::ROWID_NAMES.includes?(reference.column.value.downcase)
+      end
+      unknown ? nil : false
+    end
+
+    # Knows the columns of a FROM.
+    @compiler : Compiler? = nil
+
+    private def common_table_scope(scope : Scope) : CteScope?
+      compiler = @compiler ||= Compiler.new(@session)
+      scope.list_of_with_clauses.reduce(nil.as(CteScope?)) do |outer, tables|
+        compiler.cte_scope(SQL::WithClause.new(true, tables), outer)
       end
     end
 
@@ -726,10 +890,12 @@ module Grant::SQLiteEngine::Query
     # Runs the block with only *list_of_readable* in reach.
     private def apart_from_statement(list_of_readable : Array(WriteTable), & : ->) : Nil
       saved_tables, saved_with_clauses, saved_in_trigger = @list_of_readable_tables, @list_of_with_clauses, @in_trigger
+      saved_scope, @scope = @scope, nil
       @list_of_readable_tables = list_of_readable
       @list_of_with_clauses = [] of Array(SQL::CommonTableExpression)
       @in_trigger = false
-      yield
+      computing(Computing::Everything) { yield }
+      @scope = saved_scope
       @list_of_readable_tables, @list_of_with_clauses, @in_trigger = saved_tables, saved_with_clauses, saved_in_trigger
     end
 
@@ -738,38 +904,50 @@ module Grant::SQLiteEngine::Query
       table.list_of_columns.each { |column| generated_column(table, column) }
     end
 
-    private def result_columns(list : Array(SQL::ResultColumn)?) : Nil
+    # *list_of_own_tables*: those of the query's own FROM that have virtual
+    # columns.
+    private def result_columns(list : Array(SQL::ResultColumn)?, list_of_own_tables : Array(WriteTable) = [] of WriteTable) : Nil
       list.try &.each do |column|
         if column.is_a?(SQL::ExpressionColumn)
           expression(column.expression)
-        else
+        elsif @computing.everything?
           @list_of_readable_tables.each { |table| table.list_of_columns.each { |rule| virtual_column(table, rule) } }
+        elsif scope = @scope
+          list_of_own_tables.each do |table|
+            table.list_of_columns.each do |rule|
+              scope.list_of_loaded_columns << {table, rule}
+              virtual_column(table, rule) if scope.computed? && scope.may_join_by_index?
+            end
+          end
         end
       end
     end
 
-    # sqlite3Select, as far as its expressions go. An EXISTS is read in full,
-    # although C computes its result columns only for some queries and its
-    # ORDER BY for none: resolving their names adds columns of OLD to the
-    # mask all the same (lookupName), and a journal too many loses no row.
-    private def query(statement : SQL::SelectStatement) : Nil
+    # sqlite3Select, as far as its expressions go: each part of *statement* is
+    # computed as `Computing.of` says for its *use*, and never more than the
+    # place it stands in.
+    private def query(statement : SQL::SelectStatement, use : QueryUse) : Nil
       return if @may_abort
       readable = @list_of_readable_tables.size
+      saved_scope = @scope
+      last_comparison = statement.operators.rindex { |operator| !operator.union_all? }
       with_clause_tables(statement.with_clause) do
-        statement.cores.each do |core|
-          case core
-          when SQL::SelectClause
-            core.from.try { |from| sources(from) }
-            result_columns(core.columns)
-            core.where.try { |where| expression(where) }
-            core.group_by.each { |term| expression(term) }
-            core.having.try { |having| expression(having) }
-            core.windows.each { |definition| window(definition.window) }
-          when SQL::ValuesClause
-            core.rows.each(&.each { |value| expression(value) })
-          end
+        list_of_scopes = statement.cores.map_with_index do |core, index|
+          @scope = saved_scope
+          # The parser makes a later VALUES of two or more rows a subquery of FROM.
+          rows_read = index > 0 && core.is_a?(SQL::ValuesClause) && core.rows.size > 1
+          select_core(core, rows_read ? QueryUse::Rows : use, compared: !last_comparison.nil? && index <= last_comparison + 1, alone: statement.operators.empty?)
         end
-        statement.order_by.each { |term| expression(term.expression) }
+        @scope = scope = list_of_scopes.first
+        may_be_one_group = statement.operators.empty? && !scope.grouped_by?
+        # An aggregate in it makes one group too.
+        in_part(QueryPart::OneGroupOrder, use) { statement.order_by.each { |term| expression(term.expression) } } if may_be_one_group
+        in_part(QueryPart::OrderBy, use) { statement.order_by.each { |term| expression(term.expression) } } unless may_be_one_group && scope.grouped?
+        @scope = saved_scope
+        list_of_scopes.each do |scope|
+          next unless scope.computed? && scope.grouped?
+          scope.list_of_loaded_columns.each { |table, column| virtual_column(table, column) }
+        end
         statement.limit.try do |limit|
           expression(limit.count)
           limit.offset.try { |offset| expression(offset) }
@@ -778,10 +956,117 @@ module Grant::SQLiteEngine::Query
       @list_of_readable_tables.truncate(0, readable)
     end
 
-    # Every table of *from* first: a term of a join can name a later one.
-    private def sources(from : SQL::From) : Nil
-      from.items.each { |from_item| source(from_item.source) }
-      join_terms(from)
+    # Reads one SELECT or VALUES and returns its scope. *compared*: a UNION,
+    # INTERSECT or EXCEPT compares its result with another's. *alone*: it is the
+    # whole query.
+    private def select_core(core : SQL::SelectCore, use : QueryUse, compared : Bool, alone : Bool) : Scope
+      clause = core.as?(SQL::SelectClause)
+      @scope = scope = Scope.new(@scope, clause, @list_of_with_clauses.dup, computed: @computing.everything?)
+      values(core.rows, use, compared, alone) if core.is_a?(SQL::ValuesClause)
+      return scope unless clause
+      first_table = @list_of_readable_tables.size
+      # A subquery of FROM sees the queries around this one.
+      @scope = scope.outer
+      clause.from.try(&.items.each { |from_item| source(from_item.source) })
+      @scope = scope
+      in_part(QueryPart::ResultColumns, use, compared) do
+        result_columns(clause.columns, @list_of_readable_tables[first_table..])
+        # Computed in full, no name computes them again.
+        list_of_values = @computing.everything? ? nil : clause.columns
+        clause.columns.each do |column|
+          next unless column.is_a?(SQL::ExpressionColumn) && (name = column.alias_value)
+          key = SQL::Name.key(name)
+          scope.aliases[key] = (column.expression if list_of_values) unless scope.aliases.has_key?(key)
+        end
+      end
+      clause.windows.each { |definition| window(definition.window) }
+      in_part(QueryPart::JoinTerms, use) { clause.from.try { |from| join_terms(from) } }
+      in_part(QueryPart::Where, use) { clause.where.try { |where| expression(where) } }
+      in_part(QueryPart::GroupBy, use) { clause.group_by.each { |term| group_term(term, scope, clause) } }
+      in_part(QueryPart::Having, use) { clause.having.try { |having| expression(having) } }
+      scope
+    end
+
+    # C writes constant rows, two or more in turn, into a table of their own
+    # while it parses them, whatever reads it (sqlite3MultiValues). A program
+    # of a trigger cannot. The rows after those are SELECTs like any other.
+    private def values(rows : Array(Array(SQL::Expression)), use : QueryUse, compared : Bool, alone : Bool) : Nil
+      list_of_constant = rows.map { |row| !@in_trigger && row.all? { |value| constant?(value) } }
+      # An EXISTS asks not even for the result of the first of several.
+      part = alone && use.exists? && rows.size > 1 ? QueryPart::LaterRows : QueryPart::ResultColumns
+      rows.each_with_index do |row, index|
+        if list_of_constant[index] && (list_of_constant[index + 1]? || (index > 0 && list_of_constant[index - 1]))
+          computing(Computing::Everything) { row.each { |value| expression(value) } }
+          alone = false
+          part = QueryPart::ResultColumns
+        else
+          in_part(part, use, compared) { row.each { |value| expression(value) } }
+          part = QueryPart::LaterRows if alone
+        end
+      end
+    end
+
+    # Whether *value* has no column, query or aggregate (exprListIsConstant).
+    # A function is constant here, unlike in UniqueKeyTerm. C leaves out one
+    # such as random(), whose row counts here.
+    private def constant?(value : SQL::Expression) : Bool
+      case value
+      when SQL::Exists, SQL::ScalarSubquery, SQL::InSelect, SQL::InTable then return false
+      when SQL::ColumnReference
+        return value.table.nil? && value.column.value.downcase.in?("true", "false")
+      when SQL::FunctionCall then return false if aggregate?(value)
+      end
+      ParameterScan::Walker.children(value).all? { |child| constant?(child) }
+    end
+
+    # Reads *part* of the query being read, as far as C computes it.
+    private def in_part(part : QueryPart, use : QueryUse, compared : Bool = false, & : ->) : Nil
+      level = Computing.of(part, use, compared)
+      return if level.skipped?
+      @scope.try(&.part=(part))
+      computing(Math.min(@computing, level)) { yield }
+    end
+
+    # A term of a GROUP BY: a number stands for the result column at that
+    # place, which is computed for it.
+    private def group_term(term : SQL::Expression, scope : Scope, clause : SQL::SelectClause) : Nil
+      expression(term)
+      while term.is_a?(SQL::Collate) || term.is_a?(SQL::UnaryOperation)
+        term = term.operand
+      end
+      return unless @computing.everything? && term.is_a?(SQL::Literal) && term.kind.integer?
+      place = term.text.to_u32?(prefix: true, underscore: true)
+      clause.columns.each do |column|
+        if place.nil? || column.is_a?(SQL::AllColumns)
+          # How many columns `*` gives is not counted: each one after it
+          # may be the one.
+          place = nil
+        elsif place > 1
+          place -= 1
+          next
+        end
+        result_value(scope, column.expression) if column.is_a?(SQL::ExpressionColumn)
+        return if place
+      end
+    end
+
+    # What an UPDATE or DELETE of *target* reads. *selected*: C finds the rows
+    # of an UPDATE with a FROM, and those of a view, with a SELECT of its own
+    # (updateFromSelect, sqlite3MaterializeView).
+    private def changed_rows(target : SQL::QualifiedTable, from : SQL::From?, assignments : Array(SQL::Assignment),
+                             where : SQL::Expression?, selected : Bool) : Nil
+      # Every table first: a term of a join can name a later one.
+      from.try(&.items.each { |from_item| source(from_item.source) })
+      if selected
+        own = SQL::FromItem.new(nil, SQL::TableReference.new(target.schema, target.name, target.alias_name, nil, false), nil, nil)
+        clause = SQL::SelectClause.new(SQL::DistinctMode::None, [] of SQL::ResultColumn, SQL::From.new([own] + (from.try(&.items) || [] of SQL::FromItem)),
+          where, [] of SQL::Expression, nil, [] of SQL::WindowDefinition)
+        @scope = Scope.new(nil, clause, @list_of_with_clauses.dup, computed: true)
+      end
+      in_part(QueryPart::ResultColumns, QueryUse::Rows) { assignments.each { |assignment| expression(assignment.value) } }
+      in_part(QueryPart::JoinTerms, QueryUse::Rows) { from.try { |joined| join_terms(joined) } }
+      in_part(QueryPart::Where, QueryUse::Rows) { where.try { |condition| expression(condition) } }
+      @scope = nil
     end
 
     # What the joins of *from* compare, and the arguments of its functions.
@@ -806,7 +1091,7 @@ module Grant::SQLiteEngine::Query
 
     private def source(source : SQL::TableSource) : Nil
       case source
-      when SQL::SubquerySource then query(source.query)
+      when SQL::SubquerySource then query(source.query, QueryUse::Rows)
       when SQL::NestedJoin     then source.from.items.each { |from_item| source(from_item.source) }
       when SQL::TableReference
         name = source.name.value
@@ -832,14 +1117,19 @@ module Grant::SQLiteEngine::Query
       return false unless index && common_table
       return true if @list_of_open_common_tables.any?(&.same?(common_table))
       readable = @list_of_readable_tables
-      walked = @walked_common_tables[common_table.object_id]?
+      outer_depth = @scope.try(&.depth) || 0_u16
+      alone = WalkedCommonTable.new(common_table.object_id, @computing, nil)
+      around = WalkedCommonTable.new(common_table.object_id, @computing, @scope)
+      walked = @walked_common_tables[alone]? || @walked_common_tables[around]?
       return true if walked && readable.all? { |table| walked.any?(&.same?(table)) }
       together = (walked ? walked + readable : readable).uniq(&.object_id)
-      @walked_common_tables[common_table.object_id] = together
       @list_of_readable_tables = together.dup
       @list_of_with_clauses = saved[0..index]
       @list_of_open_common_tables << common_table
-      query(common_table.query)
+      saved_depth, @outermost_depth = @outermost_depth, UInt16::MAX
+      query(common_table.query, QueryUse::Rows)
+      @walked_common_tables[@outermost_depth > outer_depth ? alone : around] = together
+      @outermost_depth = Math.min(saved_depth, @outermost_depth)
       @list_of_open_common_tables.pop
       @list_of_with_clauses = saved
       @list_of_readable_tables = readable
@@ -849,8 +1139,8 @@ module Grant::SQLiteEngine::Query
     # A view's query sees none of the tables and WITH tables around it
     # (With.bView). A view that reads itself was added before its walk.
     private def view_query(view : ViewInfo) : Nil
-      return unless @walked_views.add?(view.name.downcase)
-      apart_from_statement([] of WriteTable) { query(view.query) }
+      return unless @computing.everything? && @walked_views.add?(view.name.downcase)
+      apart_from_statement([] of WriteTable) { query(view.query, QueryUse::Rows) }
     end
 
     # Runs the block with *table*'s columns and *with_clause*'s tables in

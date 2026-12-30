@@ -112,11 +112,13 @@ module Grant::SQLiteEngine::Query
   end
 
   # What a query's rows are for: read by the statement or an IN, the first
-  # one a value, or only counted by an EXISTS.
+  # one a value, only counted by an EXISTS, or discarded by the step of a
+  # trigger.
   enum QueryUse : UInt8
     Rows
     Value
     Exists
+    Discarded
   end
 
   # Name resolution state for one SELECT core: its FROM entries, its
