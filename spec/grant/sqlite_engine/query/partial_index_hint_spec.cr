@@ -43,13 +43,18 @@ private module PartialIndexHintFixture
     Grant::SQLiteEngine::Query::ExpressionWalk.column_of(Grant::SQLiteEngine::Query::RowidExpr.new(slot), entry)
   end
 
+  def self.first_row(session : Grant::SQLiteEngine::Query::Session, sql : String) : Array(Grant::SQLiteEngine::Value)
+    query = session.prepare(sql)
+    query.step ? query.row.dup : [] of Grant::SQLiteEngine::Value
+  end
+
   # The table `t` of *setup* on Grant's engine, in memory.
-  def self.with_table(setup : Array(String), & : Grant::SQLiteEngine::Query::TableInfo ->) : Nil
+  def self.with_table(setup : Array(String), & : Grant::SQLiteEngine::Query::TableInfo, Grant::SQLiteEngine::Query::Session ->) : Nil
     pager = Grant::SQLiteEngine::Pager.open_read_write(Grant::SQLiteEngine::MemoryFileSystem.new, ":memory:")
     session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.new(pager))
     begin
       setup.each { |sql| session.prepare(sql).step }
-      yield session.table("t") || raise "no table t"
+      yield (session.table("t") || raise "no table t"), session
     ensure
       session.database.close
     end
@@ -171,6 +176,7 @@ describe "INDEXED BY a partial index, next to C" do
       "WITH c AS (#{hinted}) SELECT * FROM c WHERE k > 5",
       "SELECT * FROM v WHERE k > 5",
       "SELECT * FROM u JOIN (#{hinted}) AS c ON c.k > 5",
+      "SELECT k FROM (#{hinted}) GROUP BY k HAVING k > 5",
       "SELECT k FROM t INDEXED BY i WHERE b = 2 GROUP BY k HAVING k > 5",
     ], Fixture::RUNS).should be_empty
     not_empty = Fixture::NOT_EMPTY + ["CREATE TABLE u(k)", "INSERT INTO u VALUES (9)"]
@@ -182,6 +188,7 @@ describe "INDEXED BY a partial index, next to C" do
     setup = Fixture::ABOVE_FIVE + ["CREATE TABLE u(k)", "INSERT INTO u VALUES (9)"]
     Fixture.differences(setup, [
       "SELECT * FROM (#{hinted})",
+      "SELECT * FROM (SELECT k, b FROM t INDEXED BY i) WHERE b = 2",
       "WITH c AS (#{hinted}) SELECT * FROM c",
       "SELECT * FROM u, (#{hinted})",
       "SELECT k FROM u WHERE k > 5 AND k IN (SELECT k FROM t INDEXED BY i WHERE b = 2)",
@@ -197,20 +204,26 @@ describe "INDEXED BY a partial index, next to C" do
 
   # Terms whose proof Grant leaves to C keep running.
   {
-    "length(k) > 1"         => "length(k) > 1",
-    "k IN (1, 9)"           => "k IN (1, 9)",
-    "k BETWEEN 1 AND 9"     => "k BETWEEN 1 AND 9",
-    "length(k) IS NOT NULL" => "length(k) IS NOT NULL",
-    "k = 0x9"               => "k = 9",
-    "k > -5"                => "k > -5",
-    "k = TRUE"              => "k = TRUE",
-    "k > b"                 => "k > b",
-    "k = 1 OR k = 9"        => "k = 1 OR k = 9",
-    "k = 'a'"               => "k = 'a'",
-    "k > 1.5"               => "k > 1.5",
-    "k = 9"                 => "(k, b) = (9, 2)",
-    "k > 1"                 => "EXISTS (SELECT 1 FROM t AS o WHERE t.k > 1)",
-    "k >= 5"                => "k = 5 OR k > 5",
+    "length(k) > 1"          => "length(k) > 1",
+    "k IN (1, 9)"            => "k IN (1, 9)",
+    "k BETWEEN 1 AND 9"      => "k BETWEEN 1 AND 9",
+    "length(k) IS NOT NULL"  => "length(k) IS NOT NULL",
+    "k + 1 IS NOT NULL"      => "k + 1 IS NOT NULL",
+    "k + 1 IS NULL OR k = 9" => "k = 9 AND b = 2",
+    "k + 1 IS NULL"          => "k + 1 IS NULL",
+    "k + 1 > 5"              => "k + 1 > 5",
+    "k = X'01'"              => "k = X'01'",
+    "rowid > 1"              => "1 < rowid",
+    "k = 0x9"                => "k = 9",
+    "k > -5"                 => "k > -5",
+    "k = TRUE"               => "k = TRUE",
+    "k > b"                  => "k > b",
+    "k = 1 OR k = 9"         => "k = 1 OR k = 9",
+    "k = 'a'"                => "k = 'a'",
+    "k > 1.5"                => "k > 1.5",
+    "k = 9"                  => "(k, b) = (9, 2)",
+    "k > 1"                  => "EXISTS (SELECT 1 FROM t AS o WHERE t.k > 1)",
+    "k >= 5"                 => "k = 5 OR k > 5",
   }.each do |index_where, condition|
     it "runs with an index WHERE #{index_where} for #{condition}" do
       setup = ["CREATE TABLE t(k, b)", "CREATE INDEX i ON t(k) WHERE #{index_where}", Fixture::ISSUE_ROWS]
@@ -233,6 +246,22 @@ describe "INDEXED BY a partial index, next to C" do
     it "refuses an index WHERE #{index_where} for #{condition}" do
       setup = ["CREATE TABLE t(k, b)", "CREATE INDEX i ON t(k) WHERE #{index_where}", Fixture::ISSUE_ROWS]
       Fixture.differences(setup, ["SELECT k, b FROM t INDEXED BY i WHERE #{condition}"], Fixture::REFUSED).should be_empty
+    end
+  end
+end
+
+describe "INDEXED BY a partial index, left open" do
+  # C 3.51.0 refuses these. Grant runs them without the index: later releases
+  # run the first, and nothing in the other two tells what a proof could be.
+  {
+    "k > 5"         => "SELECT b FROM t INDEXED BY i WHERE k > 5 OR 0",
+    "length(k) > 5" => "SELECT b FROM t INDEXED BY i WHERE b = 2",
+    "k > 6"         => "SELECT b FROM v",
+  }.each do |index_where, sql|
+    it "runs #{sql} with an index WHERE #{index_where}" do
+      setup = ["CREATE TABLE t(k, b)", "CREATE INDEX i ON t(k) WHERE #{index_where}", Fixture::ISSUE_ROWS,
+               "CREATE VIEW v AS SELECT b FROM t INDEXED BY i WHERE b = 2"]
+      Fixture.with_table(setup) { |table, session| Fixture.first_row(session, sql).should eq([2_i64]) }
     end
   end
 end
