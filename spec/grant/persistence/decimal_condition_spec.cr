@@ -159,21 +159,18 @@ end
         end
 
         [[misfit], [misfit, Grant::Decimal128.parse("0.001")], [misfit, fit], [fit], [fit, small], [] of Grant::Decimal128].each do |set|
-          expected = selected_ids(set, negative)
+          # An empty list after :neq and :ltgt selects no row, as on every other
+          # column; that answer is to change for all columns together.
+          excludes = negative && !(set.empty? && {{ op != "nin" }})
+          expected = selected_ids(set, excludes)
           {set, set.map(&.to_s)}.each do |list|
             {{ kid }}.where(:owner_code, :{{ op.id }}, list).order(:id).ids.should eq(expected)
             check.call({{ kid }}.where(id: [1_i64, 2_i64]).and(:owner_code, :{{ op.id }}, list), {{ kid }}.where(id: 3_i64).or(:owner_code, :{{ op.id }}, list), expected)
-            {{ kid }}.all.not { |scope| scope.where(:owner_code, :{{ op.id }}, list) }.order(:id).ids.should eq(selected_ids(set, !negative))
+            {{ kid }}.all.not { |scope| scope.where(:owner_code, :{{ op.id }}, list) }.order(:id).ids.should eq(selected_ids(set, !excludes))
             {% if op == "neq" %}
               {{ kid }}.where.not(:owner_code, list).order(:id).ids.should eq(expected)
             {% end %}
           end
-        end
-
-        [[nil] of Grant::Decimal128?, [misfit, nil], [fit, nil], [misfit, small, nil]].each do |set|
-          expected = selected_ids(set, negative)
-          {{ kid }}.where(:owner_code, :{{ op.id }}, set).order(:id).ids.should eq(expected)
-          check.call({{ kid }}.where(id: [1_i64, 2_i64]).and(:owner_code, :{{ op.id }}, set), {{ kid }}.where(id: 3_i64).or(:owner_code, :{{ op.id }}, set), expected)
         end
 
         {% unless %w[in nin].includes?(op) %}
@@ -183,6 +180,21 @@ end
         {% end %}
       end
     {% end %}
+
+    it "selects the same rows as a plain set for a list with nil" do
+      misfit = Grant::Decimal128.parse("1.011")
+      fit = Grant::Decimal128.new(20)
+      [[nil] of Grant::Decimal128?, [misfit, nil], [fit, nil], [misfit, fit, nil]].each do |set|
+        inside = selected_ids(set, false)
+        outside = selected_ids(set, true)
+        {{ kid }}.where(owner_code: set).order(:id).ids.should eq(inside)
+        {{ kid }}.where(id: [1_i64, 2_i64]).where(owner_code: set).order(:id).ids.should eq(inside & [1_i64, 2_i64])
+        {{ kid }}.where(id: 3_i64).or(owner_code: set).order(:id).ids.should eq((inside | [3_i64]).sort!)
+        {{ kid }}.where.not(owner_code: set).order(:id).ids.should eq(outside)
+        {{ kid }}.where(id: [1_i64, 2_i64]).where.not(owner_code: set).order(:id).ids.should eq(outside & [1_i64, 2_i64])
+        {{ kid }}.where.not_in(:owner_code, set).order(:id).ids.should eq(outside)
+      end
+    end
 
     it "retains the amount and column across scope operations" do
       bad = Grant::Decimal128.parse("1.011")

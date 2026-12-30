@@ -446,6 +446,11 @@ class Grant::Query::Builder(Model)
       # The list methods below know `:in` and `:nin` only.
       negated = operator.in?(:neq, :ltgt, :nin)
       if value.is_a?(Array)
+        # An empty list keeps the answer it has on every other column.
+        if value.empty? && operator.in?(:neq, :ltgt)
+          add_field_condition(join, field, operator, value)
+          return
+        end
         list_operator = negated ? :nin : :in
         join == :and ? and_array(field, list_operator, value) : or_array(field, list_operator, value)
         return
