@@ -96,33 +96,46 @@ module Grant::Integrators
     created
   end
 
+  # collar: none, find_or_create_by and find_or_initialize_by call it. decimal_condition_spec.cr checks inexact IDs.
+  private def find_before_creation(args : NamedTuple | Grant::ModelArgs) : self?
+    record = args.is_a?(NamedTuple) ? find_by(**args) : find_by(args)
+    __check_creation_keys(args) unless record
+    record
+  end
+
+  # collar: none, the class-level find_or_create_by overload calls it. decimal_condition_spec.cr checks strict creation.
   def find_or_create_by(**args)
-    find_by(**args) || create(**args)
+    find_before_creation(args) || create(**args)
   end
 
   # Finds by *args*, or creates with them; the block runs only on create.
+  # collar: none, the class-level find_or_create_by overload calls it. decimal_condition_spec.cr checks strict creation.
   def find_or_create_by(**args, &)
-    find_by(**args) || create(**args) { |record| yield record }
+    find_before_creation(args) || create(**args) { |record| yield record }
   end
 
   # Like `find_or_create_by`, raising when the create fails.
+  # collar: none, the class-level find_or_create_by! overload calls it. decimal_condition_spec.cr checks strict creation.
   def find_or_create_by!(**args)
-    find_by(**args) || create!(**args)
+    find_before_creation(args) || create!(**args)
   end
 
   # :ditto:
+  # collar: none, the class-level find_or_create_by! overload calls it. decimal_condition_spec.cr checks strict creation.
   def find_or_create_by!(**args, &)
-    find_by(**args) || create!(**args) { |record| yield record }
+    find_before_creation(args) || create!(**args) { |record| yield record }
   end
 
+  # collar: none, the class-level find_or_initialize_by overload calls it. decimal_condition_spec.cr checks strict creation.
   def find_or_initialize_by(**args)
-    find_by(**args) || new(**args)
+    find_before_creation(args) || new(**args)
   end
 
   # Finds by *args*, or builds (without saving) with them; the block runs only
   # when building.
+  # collar: none, the class-level find_or_initialize_by overload calls it. decimal_condition_spec.cr checks strict creation.
   def find_or_initialize_by(**args, &)
-    find_by(**args) || new(**args) { |record| yield record }
+    find_before_creation(args) || new(**args) { |record| yield record }
   end
 
   # Attributes-hash forms of `find_or_create_by`, `find_or_create_by!` and
@@ -131,33 +144,39 @@ module Grant::Integrators
   # ```
   # User.find_or_create_by({"email" => "ada@example.com"})
   # ```
+  # collar: none, the class-level find_or_create_by overload calls it. decimal_condition_spec.cr checks strict creation.
   def find_or_create_by(args : Grant::ModelArgs)
-    find_by(args) || create(args)
+    find_before_creation(args) || create(args)
   end
 
   # :ditto:
+  # collar: none, the class-level find_or_create_by overload calls it. decimal_condition_spec.cr checks strict creation.
   def find_or_create_by(args : Grant::ModelArgs, &)
-    find_by(args) || create(args) { |record| yield record }
+    find_before_creation(args) || create(args) { |record| yield record }
   end
 
   # :ditto:
+  # collar: none, the class-level find_or_create_by! overload calls it. decimal_condition_spec.cr checks strict creation.
   def find_or_create_by!(args : Grant::ModelArgs)
-    find_by(args) || create!(args)
+    find_before_creation(args) || create!(args)
   end
 
   # :ditto:
+  # collar: none, the class-level find_or_create_by! overload calls it. decimal_condition_spec.cr checks strict creation.
   def find_or_create_by!(args : Grant::ModelArgs, &)
-    find_by(args) || create!(args) { |record| yield record }
+    find_before_creation(args) || create!(args) { |record| yield record }
   end
 
   # :ditto:
+  # collar: none, the class-level find_or_initialize_by overload calls it. decimal_condition_spec.cr checks strict creation.
   def find_or_initialize_by(args : Grant::ModelArgs)
-    find_by(args) || new(args)
+    find_before_creation(args) || new(args)
   end
 
   # :ditto:
+  # collar: none, the class-level find_or_initialize_by overload calls it. decimal_condition_spec.cr checks strict creation.
   def find_or_initialize_by(args : Grant::ModelArgs, &)
-    find_by(args) || new(args) { |record| yield record }
+    find_before_creation(args) || new(args) { |record| yield record }
   end
 
   # Class-level forms of the relation methods below start from `current_scope`,

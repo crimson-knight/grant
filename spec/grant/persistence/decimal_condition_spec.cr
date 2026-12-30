@@ -1,0 +1,232 @@
+require "../../spec_helper"
+require "../../support/statement_recorder"
+require "../../../src/grant/composite_primary_key"
+
+# The third truth value survives every negation. An empty set has no
+# comparisons and therefore has no unknown result, even for a NULL column.
+private def selected_ids(amounts : Array(Grant::Decimal128), negative : Bool) : Array(Int64)
+  rows = [nil, Grant::Decimal128.new(20), Grant::Decimal128.parse("0.20")]
+  selected = [] of Int64
+  rows.each_with_index do |amount, index|
+    truth = if amounts.empty?
+              false
+            elsif amount
+              amounts.includes?(amount)
+            end
+    next if truth.nil?
+    selected << index.to_i64 + 1 if truth != negative
+  end
+  selected
+end
+
+{% for digits in [18, 20] %}
+  {% parent = "ConditionOwner#{digits}".id; kid = "ConditionChild#{digits}".id; sub = "ConditionSub#{digits}".id; mark = "ConditionMark#{digits}".id %}
+  class {{ parent }} < Grant::Base
+    connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+    table condition_owners_{{ digits }}
+    column code : Grant::Decimal128, primary: true, auto: false, precision: {{ digits }}, scale: 2
+    has_many :children, class_name: {{ kid }}, primary_key: :code, foreign_key: :owner_code
+    has_many :marks, class_name: {{ mark }}, as: :subject, primary_key: :code
+  end
+
+  class {{ kid }} < Grant::Base
+    include Grant::STI
+    connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+    table condition_children_{{ digits }}
+    column id : Int64, primary: true, auto: false
+    column owner_code : Grant::Decimal128?, precision: {{ digits }}, scale: 2
+    column type : String
+  end
+
+  class {{ sub }} < {{ kid }}
+  end
+
+  class {{ mark }} < Grant::Base
+    connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+    table condition_marks_{{ digits }}
+    column id : Int64, primary: true, auto: false
+    belongs_to :subject, polymorphic: true, foreign_key: subject_id : Grant::Decimal128?, optional: true
+  end
+
+  describe "a rejected condition at precision {{ digits }}" do
+    before_all do
+      {{ parent }}.migrator.drop_and_create
+      {{ kid }}.migrator.drop_and_create
+      {{ mark }}.migrator.drop_and_create
+      {{ sub }}.create!(id: 1_i64)
+      %w[20 0.20].each_with_index do |text, index|
+        amount = Grant::Decimal128.parse(text)
+        owner = {{ parent }}.create!(code: amount)
+        {{ sub }}.create!(id: index.to_i64 + 2, owner_code: amount)
+        pointer = {{ mark }}.new(id: index.to_i64 + 1)
+        pointer.subject = owner
+        pointer.save!
+      end
+    end
+
+    after_all do
+      {{ mark }}.migrator.drop
+      {{ kid }}.migrator.drop
+      {{ parent }}.migrator.drop
+    end
+
+    it "keeps NULL unknown through inequality, a negated group, double negation and inversion" do
+      rejected = Grant::Decimal128.parse("1.011")
+      fit = Grant::Decimal128.new(20)
+      lists = [[rejected], [rejected, Grant::Decimal128.parse("0.001")], [rejected, fit], [] of Grant::Decimal128, [fit]]
+      lists.each do |values|
+        {:in, :nin, :eq, :neq}.each do |op|
+          scalar = op.in?(:eq, :neq)
+          next if scalar && values.size != 1
+          negative = op.in?(:neq, :nin)
+          expected = selected_ids(values, negative)
+          opposite = selected_ids(values, !negative)
+          operand = scalar ? values.first : values
+          relation = {{ kid }}.where(:owner_code, op, operand)
+          relation.order(:id).ids.should eq(expected)
+          relation.invert_where.order(:id).ids.should eq(opposite)
+          relation.invert_where.invert_where.order(:id).ids.should eq(expected)
+          {{ kid }}.all.not { |scope| scope.where(:owner_code, op, operand) }.order(:id).ids.should eq(opposite)
+        end
+        {{ kid }}.where(owner_code: values).order(:id).ids.should eq(selected_ids(values, false))
+        {{ kid }}.where.not(owner_code: values).order(:id).ids.should eq(selected_ids(values, true))
+        {{ kid }}.where.not_in(:owner_code, values).order(:id).ids.should eq(selected_ids(values, true))
+      end
+      {{ kid }}.where.not(owner_code: rejected).order(:id).ids.should eq([2, 3])
+      {{ kid }}.where.not(:owner_code, rejected).order(:id).ids.should eq([2, 3])
+      {{ sub }}.where(owner_code: rejected).to_a.should be_empty
+      {{ sub }}.where(owner_code: "1.011").to_a.should be_empty
+      {{ sub }}.where(owner_code: [fit, rejected]).ids.should eq([2])
+      {{ kid }}.exists?(owner_code: [fit, rejected]).should be_true
+      {{ parent }}.find([rejected, fit]).map(&.code).should eq([fit])
+      {{ kid }}.transaction do
+        {{ kid }}.where.not(owner_code: rejected).delete_all
+        {{ kid }}.all.ids.should eq([1])
+        raise Grant::Transaction::Rollback.new
+      end
+    end
+
+    it "retains the amount and column across scope operations" do
+      bad = Grant::Decimal128.parse("1.011")
+      good = Grant::Decimal128.new(20)
+      scope = {{ kid }}.where(owner_code: bad)
+      scope.scope_attributes["owner_code"].should eq(bad)
+      scope.rewhere(owner_code: good).ids.should eq([2])
+      scope.unscope(where: :owner_code).order(:id).ids.should eq([1, 2, 3])
+      scope.merge({{ kid }}.where(owner_code: good)).ids.should eq([2])
+      {{ kid }}.where(owner_code: good).merge(scope).ids.should be_empty
+      scope.invert_where.unscope(where: :owner_code).order(:id).ids.should eq([1, 2, 3])
+      {{ kid }}.where.not(owner_code: bad).rewhere(owner_code: good).ids.should eq([2])
+      {{ kid }}.all.not { |query| query.where(owner_code: bad) }.unscope(where: :owner_code).count.should eq(3)
+      {{ kid }}.where(id: 3_i64).or { |query| query.where(owner_code: [bad, good]) }.order(:id).ids.should eq([2, 3])
+      scope.only(:where).ids.should be_empty
+      scope.except(:where).order(:id).ids.should eq([1, 2, 3])
+      scope.or({{ kid }}.where(id: 3_i64)).ids.should eq([3])
+      scope.where_fields.size.should eq(1)
+      scope.to_sql.should contain("owner_code")
+      scope.cache_key.should_not eq({{ kid }}.all.cache_key)
+    end
+
+    it "rejects creation before a row can lose its foreign key" do
+      bad = Grant::Decimal128.parse("1.011")
+      scope = {{ kid }}.where(owner_code: bad)
+      before = {{ kid }}.order(:id).to_a.map { |row| {row.id, row.owner_code} }
+      message = "rounding would drop a nonzero digit"
+      expect_raises(Grant::Decimal128::InexactError, message) { scope.first_or_create(id: 90_i64) }
+      expect_raises(Grant::Decimal128::InexactError, message) { scope.first_or_initialize(id: 91_i64) }
+      expect_raises(Grant::Decimal128::InexactError, message) { scope.build(id: 92_i64) }
+      expect_raises(Grant::Decimal128::InexactError, message) { scope.create(id: 93_i64) }
+      expect_raises(Grant::Decimal128::InexactError, message) { {{ kid }}.find_or_create_by(owner_code: bad, id: 94_i64) }
+      expect_raises(Grant::Decimal128::InexactError, message) { {{ kid }}.find_or_create_by!(owner_code: bad, id: 95_i64) }
+      expect_raises(Grant::Decimal128::InexactError, message) { {{ kid }}.find_or_initialize_by(owner_code: bad, id: 96_i64) }
+      {{ kid }}.order(:id).to_a.map { |row| {row.id, row.owner_code} }.should eq(before)
+    end
+
+    it "agrees on polymorphic subjects and their inverse across scales" do
+      expected = [Grant::Decimal128.new(20), Grant::Decimal128.parse("0.20")]
+      {% for route in ["all", "preload(:subject)", "includes(:subject)"] %}
+        {{ mark }}.{{ route.id }}.order(:id).to_a.map { |pointer| pointer.subject.as?({{ parent }}).try(&.code) }.should eq(expected)
+      {% end %}
+      {{ parent }}.preload(:marks).to_a.each do |owner|
+        owner.marks.map(&.subject_id).should eq([owner.code])
+      end
+    end
+
+    it "keeps one statement for a join with matching declarations" do
+      sql = StatementRecorder.statements { {{ parent }}.joins(:children).to_a.size.should eq(2) }
+      StatementRecorder.count(sql, "SELECT", "condition_owners_{{ digits }}").should eq(1)
+    end
+  end
+{% end %}
+
+class MixedPricePair < Grant::Base
+  include Grant::CompositePrimaryKey
+  connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+  table mixed_price_pairs
+  column shop : String, primary: true, auto: false
+  column code : Grant::Decimal128, precision: 18, scale: 2, primary: true, auto: false
+  composite_primary_key shop, code
+end
+
+describe "a decimal in the second part of a composite key" do
+  it "preserves the ordinary part and excludes only the inexact tuple" do
+    MixedPricePair.migrator.drop_and_create
+    bad = Grant::Decimal128.parse("1.011")
+    MixedPricePair.create!(shop: "1", code: Grant::Decimal128.new(20))
+    MixedPricePair.find(shop: "1", code: bad).should be_nil
+    MixedPricePair.where(code: bad).to_a.should be_empty
+    MixedPricePair.all.find_keys([{"1", "1.011"}, {"1", "20.000"}]).map(&.shop).should eq(["1"])
+    if CURRENT_ADAPTER == "sqlite"
+      MixedPricePair.all.find_keys([{1, "20"}]).map(&.shop).should eq(["1"])
+    end
+  ensure
+    MixedPricePair.migrator.drop
+  end
+end
+
+{% for pair in [[18, 20], [20, 18]] %}
+  {% parent = "WholeOwner#{pair[0]}".id; child = "WholeChild#{pair[0]}".id %}
+  class {{ parent }} < Grant::Base
+    connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+    table whole_owners_{{ pair[0] }}
+    column code : Grant::Decimal128, precision: {{ pair[0] }}, scale: 0, primary: true, auto: false
+    has_many :children, class_name: {{ child }}, primary_key: :code, foreign_key: :owner_code
+    has_many :linked, class_name: {{ parent }}, through: :children, source: :owner
+    has_many :back_links, class_name: {{ child }}, through: :linked, source: :children
+  end
+
+  class {{ child }} < Grant::Base
+    connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+    table whole_children_{{ pair[0] }}
+    column id : Int64, primary: true, auto: false
+    column owner_code : Grant::Decimal128?, precision: {{ pair[1] }}, scale: 0
+    belongs_to :owner, class_name: {{ parent }}, foreign_key: :owner_code, primary_key: :code, optional: true
+  end
+
+  describe "whole keys from {{ pair[0] }} digits to {{ pair[1] }}" do
+    it "joins adjacent whole numbers exactly beyond floating-point precision" do
+      {{ parent }}.migrator.drop_and_create
+      {{ child }}.migrator.drop_and_create
+      amounts = %w[20 9007199254740992 9007199254740993 999999999999999998 999999999999999999].map { |text| Grant::Decimal128.parse(text) }
+      amounts.each_with_index do |amount, index|
+        {{ parent }}.create!(code: amount)
+        {{ child }}.create!(id: index.to_i64 + 1, owner_code: amount)
+      end
+      {{ child }}.create!(id: 6_i64)
+      {{ child }}.where.missing(:owner).ids.should eq([6])
+      {{ child }}.where.associated(:owner).order(:id).ids.should eq([1, 2, 3, 4, 5])
+      {{ parent }}.where.has(:children).count.should eq(5)
+      {{ child }}.left_joins(:owner).order(:id).to_a.map(&.id).should eq([1, 2, 3, 4, 5, 6])
+      amounts.each_with_index do |amount, index|
+        id = index.to_i64 + 1
+        {{ parent }}.joins(:children).where("whole_children_{{ pair[0] }}.id = ?", id).to_a.map(&.code).should eq([amount])
+        owner = {{ parent }}.find!(amount)
+        owner.linked.to_a.map(&.code).should eq([amount])
+        owner.back_links.to_a.map(&.id).should eq([id])
+      end
+    ensure
+      {{ child }}.migrator.drop
+      {{ parent }}.migrator.drop
+    end
+  end
+{% end %}

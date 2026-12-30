@@ -264,25 +264,29 @@ class Grant::Query::Builder(Model)
 
     columns = lookup_key_columns
     wanted = keys.map { |key| tuple_values(key) }
-    by_key = {} of Array(Grant::Columns::Type) => Model
+    by_key = {} of String => Model
     chunk_size = Grant.settings.positive_in_clause_limit
     wanted.each_slice(chunk_size) do |chunk|
       chain_copy.where_tuples!(columns, chunk).select.each do |record|
-        stored = stored_tuple(columns, columns.map { |column| record.read_attribute(column) })
-        by_key[stored] = record if stored
+        by_key[tuple_identity(columns, columns.map { |column| record.read_attribute(column) })] = record
       end
     end
 
     ordered = [] of Model
     missing = [] of String
     wanted.each do |key|
-      if (stored = stored_tuple(columns, key)) && (record = by_key[stored]?)
+      if record = by_key[tuple_identity(columns, key)]?
         ordered << record
       else
         missing << key.join(", ")
       end
     end
     {ordered, missing}
+  end
+
+  @[TypeOnce]
+  private def tuple_identity(columns : Array(String), values : Array(Grant::Columns::Type)) : String
+    values.map_with_index { |value, index| Model.__key_identity(value, columns[index]) }.join('\u{1f}')
   end
 
   # Converts the tuple as a unit. One missing component rules out the whole candidate.

@@ -449,7 +449,7 @@ class Grant::Query::Builder(Model)
       end
       bound = Model.__stored_key(field, value)
       if bound.nil? && !value.nil?
-        own_where_fields << {join: join, stmt: operator.in?(:neq, :ltgt, :nin) ? "1=1" : "1=0", value: nil.as(Grant::Columns::Type)}
+        add_field_condition(join, field, operator.in?(:neq, :ltgt, :nin) ? :misfit_not : :misfit_eq, value)
         return
       end
     else
@@ -516,6 +516,8 @@ class Grant::Query::Builder(Model)
         null_predicate = "#{structured_field_sql(field)} IS #{operator == :nin ? "NOT " : ""}NULL"
         own_where_fields << {join: :and, stmt: null_predicate, value: nil.as(Grant::Columns::Type)}
         register_raw_where_column(null_predicate, field)
+      elsif (amount = values.first?) && amount.is_a?(Grant::Columns::Type) && Model.__decimal_lookup?(field)
+        add_field_condition(:and, field, operator == :nin ? :misfit_nin : :misfit_in, amount)
       else
         own_where_fields << {join: :and, stmt: operator == :nin ? "1=1" : "1=0", value: nil.as(Grant::Columns::Type)}
       end
@@ -649,6 +651,8 @@ class Grant::Query::Builder(Model)
         null_predicate = "#{structured_field_sql(field)} IS #{operator == :nin ? "NOT " : ""}NULL"
         own_where_fields << {join: :or, stmt: null_predicate, value: nil.as(Grant::Columns::Type)}
         register_raw_where_column(null_predicate, field)
+      elsif (amount = values.first?) && amount.is_a?(Grant::Columns::Type) && Model.__decimal_lookup?(field)
+        add_field_condition(:or, field, operator == :nin ? :misfit_nin : :misfit_in, amount)
       else
         own_where_fields << {join: :or, stmt: operator == :nin ? "1=1" : "1=0", value: nil.as(Grant::Columns::Type)}
       end
@@ -2120,17 +2124,7 @@ class Grant::Query::Builder(Model)
     built = yield or_builder
     or_builder = built if built.is_a?(Builder(Model))
 
-    # Add the OR conditions as a group
-    unless or_builder.where_fields.empty?
-      or_clauses = grouped_conditions(or_builder.where_fields, :or)
-
-      own_where_fields << {
-        join:   :or,
-        stmt:   "(#{or_clauses})",
-        values: collect_group_values(or_builder.where_fields),
-      }
-    end
-
+    append_block_conditions(or_builder.where_fields, :or)
     self
   end
 
@@ -2153,18 +2147,32 @@ class Grant::Query::Builder(Model)
     built = yield not_builder
     not_builder = built if built.is_a?(Builder(Model))
 
-    # Add the NOT conditions as a negated group
-    unless not_builder.where_fields.empty?
-      not_clauses = grouped_conditions(not_builder.where_fields, :not)
-
-      own_where_fields << {
-        join:   :and,
-        stmt:   "NOT (#{not_clauses})",
-        values: collect_group_values(not_builder.where_fields),
-      }
-    end
-
+    append_block_conditions(not_builder.where_fields, :not)
     self
+  end
+
+  # Decimal lists need the same placeholder expansion and NULL rules inside
+  # a block as at top level. Other groups retain their original SQL.
+  # collar: none, or! and not! call it. decimal_condition_spec.cr checks grouped lists.
+  private def append_block_conditions(fields : Array(WhereField), connector : Symbol) : Nil
+    return if fields.empty?
+    if connector == :not && (inverse = inverted_misfit(fields))
+      own_where_fields << inverse
+      return
+    end
+    if fields.any? { |field| field.is_a?(InField) && Model.__decimal_lookup?(field[:field]) }
+      renderer = assembler
+      statement = renderer.where_group_sql(fields)
+      values = renderer.numbered_parameters
+    else
+      statement = grouped_conditions(fields, connector)
+      values = collect_group_values(fields)
+    end
+    if connector == :not
+      own_where_fields << {join: :and, stmt: "NOT (#{statement})", values: values}
+    else
+      own_where_fields << {join: :or, stmt: "(#{statement})", values: values}
+    end
   end
 
   # Collects all parameter values from a sub-builder's where_fields in order.

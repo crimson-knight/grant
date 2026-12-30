@@ -40,10 +40,12 @@ module Grant
     # :nodoc:
     # collar: none, the structured equality builder calls it. decimal_key_lookup_spec.cr checks foreign keys with and without an inverse.
     def self.key_column?(model : String, column : String) : Bool
-      @@registry.any? do |owner, associations|
-        associations.any? do |_, meta|
-          child = meta[:type] == :belongs_to ? owner : meta[:target_class].name
-          child == model && meta[:foreign_key] == column
+      @@reflections.any? do |owner, associations|
+        associations.any? do |_, reflection|
+          parent = reflection.belongs_to? ? reflection.class_name : owner
+          child = reflection.belongs_to? ? owner : reflection.class_name
+          (child == model && reflection.foreign_key == column) ||
+            (parent == model && reflection.primary_key == column)
         end
       end
     end

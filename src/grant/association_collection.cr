@@ -442,13 +442,13 @@ class Grant::AssociationCollection(Owner, Target)
   # Drops blank and duplicate ids, keeping the first spelling of each.
   # collar: none, ids= and nested assignment calls it. decimal_key_lookup_spec.cr checks equivalent decimal IDs in one list.
   def normalize_ids(list : Array) : Array(Grant::Columns::Type)
-    seen = Set(Grant::Columns::Type).new
+    seen = Set(String).new
     result = [] of Grant::Columns::Type
     list.each do |id|
       next if id.nil?
       next if id.is_a?(String) && id.blank?
       key = id.is_a?(String) ? cast_key(id, nil.as(typeof(Target.new.primary_key_value))) : id.as(Grant::Columns::Type)
-      result << key if seen.add?(Target.__key_identity(key) || key)
+      result << key if seen.add?(Target.__key_identity(key))
     end
     result
   end
@@ -477,7 +477,7 @@ class Grant::AssociationCollection(Owner, Target)
     return [] of Target if keys.empty?
 
     if records = @loaded_records
-      wanted = keys.compact_map { |key| Target.__key_identity(key) }
+      wanted = keys.map { |key| Target.__key_identity(key) }
       return records.select { |record| wanted.includes?(Target.__key_identity(record.primary_key_value)) }
     end
     ensure_lazy_loading_allowed
@@ -1137,6 +1137,10 @@ class Grant::AssociationCollection(Owner, Target)
         operator = SCOPE_OPERATORS[field[:operator].to_s]? || field[:operator].to_s
         column = field[:field]
         column = "#{Target.quote(Target.table_name)}.#{Target.quote(column)}" unless column.includes?(".")
+        if rejected = Grant::Query::DecimalReading.misfit_sql(column, field[:operator])
+          clauses << rejected
+          next
+        end
         clauses << "#{column} #{operator} ?"
         params << field[:value]
       elsif field.is_a?(NamedTuple(join: Symbol, stmt: String, value: Grant::Columns::Type))

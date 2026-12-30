@@ -8,6 +8,8 @@ module Grant::CompositeAssociation
   # Loads the target rows whose key columns match a batch of key tuples.
   alias TupleLoader = Proc(Array(Array(Grant::Columns::Type)), Array(Grant::Base))
 
+  IDENTITY_SEPARATOR = '\u{1f}'
+
   @@key_columns = {} of String => Proc(Array(String))
 
   # Records how to read the key columns of the model named *name*; every model
@@ -76,6 +78,12 @@ module Grant::CompositeAssociation
   @[TypeOnce]
   def self.owner_key_values(owner : Grant::Base, columns : Array(String)) : Array(Grant::Columns::Type)?
     key_values(owner, columns)
+  end
+
+  # Matches each part against its destination, retaining text for ordinary keys.
+  @[TypeOnce]
+  private def self.identity(model : Grant::Base.class, columns : Array(String), values : Array(Grant::Columns::Type)) : String
+    values.map_with_index { |value, index| model.__key_identity(value, columns[index]) }.join(IDENTITY_SEPARATOR)
   end
 
   # Identifies a list of foreign key columns.
@@ -153,16 +161,18 @@ module Grant::CompositeAssociation
   def self.preload_belongs_to(records : Array(Grant::Base), name : String, foreign_keys : Array(String),
                               primary_keys : Array(String), loader : TupleLoader) : Nil
     tuples = distinct_tuples(records, foreign_keys)
-    lookup = {} of Array(Grant::Columns::Type) => Grant::Base
+    destination : (Grant::Base.class)? = nil
+    lookup = {} of String => Grant::Base
     tuples.each_slice(Grant.settings.positive_in_clause_limit) do |chunk|
       loader.call(chunk).each do |target|
-        key_values(target, primary_keys).try { |key| lookup[key] = target }
+        destination = target.class
+        key_values(target, primary_keys).try { |key| lookup[identity(target.class, primary_keys, key)] = target }
       end
     end
 
     inverse = singular_inverse(records, name)
     records.each do |record|
-      target = key_values(record, foreign_keys).try { |values| lookup[values]? }
+      target = destination.try { |model| key_values(record, foreign_keys).try { |values| lookup[identity(model, primary_keys, values)]? } }
       record.set_loaded_association(name, target)
       record._adopt_strict_loading(target, false)
       target.set_loaded_association(inverse, record) if target && inverse
@@ -175,16 +185,18 @@ module Grant::CompositeAssociation
   def self.preload_has(records : Array(Grant::Base), name : String, foreign_keys : Array(String),
                        primary_keys : Array(String), loader : TupleLoader, collection : Bool) : Nil
     tuples = distinct_tuples(records, primary_keys)
-    grouped = {} of Array(Grant::Columns::Type) => Array(Grant::Base)
+    destination : (Grant::Base.class)? = nil
+    grouped = {} of String => Array(Grant::Base)
     tuples.each_slice(Grant.settings.positive_in_clause_limit) do |chunk|
       loader.call(chunk).each do |target|
-        key_values(target, foreign_keys).try { |key| (grouped[key] ||= [] of Grant::Base) << target }
+        destination = target.class
+        key_values(target, foreign_keys).try { |key| (grouped[identity(target.class, foreign_keys, key)] ||= [] of Grant::Base) << target }
       end
     end
 
     inverse = records.first?.try(&._association_inverse(name))
     records.each do |record|
-      found = key_values(record, primary_keys).try { |values| grouped[values]? }
+      found = destination.try { |model| key_values(record, primary_keys).try { |values| grouped[identity(model, foreign_keys, values)]? } }
       if collection
         targets = found || [] of Grant::Base
         record.set_loaded_association(name, targets)
@@ -225,11 +237,11 @@ module Grant::CompositeAssociation
 
   @[TypeOnce]
   private def self.distinct_tuples(records : Array(Grant::Base), columns : Array(String)) : Array(Array(Grant::Columns::Type))
-    seen = Set(Array(Grant::Columns::Type)).new
+    seen = Set(String).new
     tuples = [] of Array(Grant::Columns::Type)
     records.each do |record|
       values = key_values(record, columns) || next
-      tuples << values if seen.add?(values)
+      tuples << values if seen.add?(identity(record.class, columns, values))
     end
     tuples
   end

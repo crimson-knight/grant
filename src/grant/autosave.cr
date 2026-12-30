@@ -619,7 +619,7 @@ module Grant::AssociationOptions
             autosaving = _autosave_on_{{ association_name.id }}?
             if autosaving && record.marked_for_destruction?
               # A key that was given after an earlier save destroyed the parent stays.
-              unless record.destroyed? && !self.class.__matches_key?({{ foreign_key }}, self.read_attribute({{ foreign_key }}), {{ record_key_read }})
+              unless record.destroyed? && self.class.__key_identity(read_attribute({{ foreign_key }}), {{ foreign_key }}) != self.class.__key_identity({{ record_key_read }}, {{ foreign_key }})
                 clear_nullable_attribute({{ foreign_key }})
               end
               record.destroy if record.persisted?

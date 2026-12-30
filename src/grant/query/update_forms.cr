@@ -78,7 +78,7 @@ module Grant::Query::Batches(Model)
   end
 
   @[TypeOnce]
-  # collar: none, update and update! call it. decimal_key_lookup_spec.cr checks input order and absent IDs.
+  # collar: none, update and update! call it. ordinary_key_spec.cr checks main’s list behavior.
   private def update_many(ids : Array, attributes_list : Array, bang : Bool) : Array(Model)
     Model.guard_writes!
     unless ids.size == attributes_list.size
@@ -86,12 +86,16 @@ module Grant::Query::Batches(Model)
     end
     return [] of Model if ids.empty?
 
-    records, missing = found_records_by_key(ids, unique_binds: true)
-    raise Grant::Querying::NotFound.new("No #{Model.name} found for #{Model.primary_name} in (#{missing.uniq.join(", ")})") unless missing.empty?
+    unique = ids.uniq
+    found = Hash(String, Model).new
+    where({Model.primary_name.to_s => unique}).select.each { |record| found[Model.__key_identity(record.primary_key_value)] = record }
+    missing = unique.reject { |id| found.has_key?(Model.__key_identity(id)) }
+    raise Grant::Querying::NotFound.new("No #{Model.name} found for #{Model.primary_name} in (#{missing.join(", ")})") unless missing.empty?
 
     updated = [] of Model
     Model.transaction do
-      records.each_with_index do |record, index|
+      ids.each_with_index do |id, index|
+        record = found[Model.__key_identity(id)]
         bang ? record.update!(attributes_list[index]) : record.update(attributes_list[index])
         updated << record
       end

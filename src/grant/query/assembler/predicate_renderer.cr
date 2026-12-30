@@ -64,6 +64,10 @@ class Grant::Query::Assembler::PredicateRenderer
           @record_field.call(field)
 
           operator = expr[:operator]
+          if rejected = Grant::Query::DecimalReading.misfit_sql(field, operator)
+            sql << rejected
+            next
+          end
           value = encrypted_query_value(expr[:field], operator, expr[:value])
           # A single value that matches its ciphertext and its plaintext (while
           # unencrypted data is still supported) becomes an IN / NOT IN list.

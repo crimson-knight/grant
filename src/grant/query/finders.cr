@@ -95,13 +95,13 @@ module Grant::Query::Finders(Model)
   private def collect_equality_attributes(fields : Array(Grant::Query::WhereField), into attrs : Hash(String, Grant::Columns::Type)) : Nil
     fields.each do |condition|
       next unless condition.is_a?(NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type))
-      next unless condition[:join] == :and && condition[:operator] == :eq
+      next unless condition[:join] == :and && condition[:operator].in?(:eq, :misfit_eq)
 
       value = condition[:value]
       next if value.nil?
 
       if column = own_column_name(condition[:field])
-        attrs[column] = Grant::Query::DecimalReading.amount_text(Model, column, value)
+        attrs[column] = condition[:operator] == :misfit_eq ? value : Grant::Query::DecimalReading.amount_text(Model, column, value)
       end
     end
   end
@@ -189,10 +189,13 @@ module Grant::Query::Finders(Model)
   end
 
   @[TypeOnce]
+  # collar: none, build and create call it. decimal_condition_spec.cr checks creation with rejected amounts.
   private def run_build(attrs : Grant::ModelArgs, block : Proc(Model, Nil)?) : Model
     merged = Grant::ModelArgs.new
     attributes_for_new_record.each { |key, value| merged[key] = value }
     attrs.each { |key, value| merged[key.to_s] = value }
+
+    Model.__check_creation_keys(merged)
 
     # Model.new(hash) assigns the attributes, then yields, then runs
     # after_initialize, so that callback sees the scope attributes too.
@@ -360,11 +363,11 @@ module Grant::Query::Finders(Model)
   end
 
   @[TypeOnce]
-  private def found_records_by_key(ids : Array, *, unique_binds : Bool = false) : {Array(Model), Array(String)}
+  private def found_records_by_key(ids : Array) : {Array(Model), Array(String)}
     return {[] of Model, [] of String} if ids.empty?
 
-    by_key = Hash(Grant::Columns::Type, Model).new
-    chain_copy.where!({Model.primary_name => unique_binds ? ids.uniq : ids}).select.each do |record|
+    by_key = Hash(String, Model).new
+    chain_copy.where!({Model.primary_name => ids}).select.each do |record|
       by_key[Model.__key_identity(record.primary_key_value)] = record
     end
 

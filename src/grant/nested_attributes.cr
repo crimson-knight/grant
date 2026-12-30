@@ -2,6 +2,14 @@ require "./nested_attributes/entry"
 
 # Improved nested attributes implementation with explicit types
 module Grant::NestedAttributes
+  # Preserves the form spelling for ordinary IDs and passes decimal amounts
+  # to the child setter for exact conversion.
+  # :nodoc:
+  # collar: none, nested validation and creation call it. ordinary_key_spec.cr checks text foreign keys.
+  def self.owner_value(key : Grant::Columns::Type) : Grant::Columns::Type
+    key.is_a?(Grant::Decimal128) ? key : key.to_s
+  end
+
   # Refuses an empty list only while the owner holds the live parent
   # that took the submission and that parent still has work to save.
   # :nodoc:
@@ -359,14 +367,14 @@ module Grant::NestedAttributes
     {% elsif assoc_type == :has_many || assoc_type == :has_one %}
       # Resolves the submitted ids with one IN query (or the loaded records) and
       # raises `Grant::RecordNotFound` for an id outside this association.
-      protected def load_nested_{{ assoc_name.id }}_records(list : Array(Grant::NestedAttributes::Entry), assigning : Bool = false) : Hash(Grant::Columns::Type, {{ target_class.id }})
+      protected def load_nested_{{ assoc_name.id }}_records(list : Array(Grant::NestedAttributes::Entry), assigning : Bool = false) : Hash(String, {{ target_class.id }})
         keys = [] of Grant::Columns::Type
         list.each do |entry|
           next if entry.stored?
           id = entry.attributes["id"]?
           keys << id unless id.nil? || (id.is_a?(String) && id.blank?)
         end
-        return {} of Grant::Columns::Type => {{ target_class.id }} if keys.empty?
+        return {} of String => {{ target_class.id }} if keys.empty?
 
         {% if assoc_type == :has_many %}
           found = self.{{assoc_name.id}}.records_for_ids(keys)
@@ -380,7 +388,7 @@ module Grant::NestedAttributes
                     [] of {{target_class.id}}
                   end
         {% end %}
-        by_id = {} of Grant::Columns::Type => {{target_class.id}}
+        by_id = {} of String => {{target_class.id}}
         # A query already returns private records. A loaded member belongs to
         # the app and to autosave, including after a refused nested write.
         isolated = !assigning && association_loaded?({{ assoc_name.stringify }})
@@ -432,7 +440,7 @@ module Grant::NestedAttributes
 
           meta = owner.class._{{ assoc_name.id }}_association_meta
           if !submitted_id && !owner.new_record? && (owner_key = owner.__read_key(meta[:primary_key]))
-            nested_record.set_attributes({meta[:foreign_key] => owner_key})
+            nested_record.set_attributes({meta[:foreign_key] => Grant::NestedAttributes.owner_value(owner_key)})
           elsif owner.new_record? && owner._grant_nested_saves_enabled?
             if association = Grant::AssociationRegistry.get(owner.class.name, {{assoc_name.stringify}})
               if association[:type] == :has_many || association[:type] == :has_one
@@ -552,7 +560,7 @@ module Grant::NestedAttributes
             if record
               record.set_attributes(entry.assignable)
               if record.new_record? && (assoc_type == :has_many || assoc_type == :has_one) && (owner_key = __read_key(self.class._{{ assoc_name.id }}_association_meta[:primary_key]))
-                record.set_attributes({foreign_key_name => owner_key})
+                record.set_attributes({foreign_key_name => Grant::NestedAttributes.owner_value(owner_key)})
               end
               if record.new_record? || record.changed?
                 if record.save

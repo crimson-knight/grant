@@ -84,8 +84,7 @@ class Grant::LoadedAssociationCollection(Owner, Target)
   end
 
   def find(value) : Target?
-    key = Target.__key_identity(value) || return
-    @records.find { |record| Target.__key_identity(record.primary_key_value) == key }
+    @records.find { |record| Target.__matches_key?(Target.primary_name, record.primary_key_value, value) }
   end
 
   def find!(value) : Target

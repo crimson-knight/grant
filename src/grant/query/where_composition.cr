@@ -96,8 +96,8 @@ class Grant::Query::Builder(Model)
     field = resolve_column_alias(field)
     {% if Model.class.has_method?(:coerce_where_value) %}
       bound = Model.coerce_where_value(field, value)
-      if bound.nil? && !value.nil? && Model.__decimal_lookup?(field)
-        own_where_fields << {join: join, stmt: "1=0", value: nil.as(Grant::Columns::Type)}
+      if bound.nil? && !value.nil? && value.is_a?(Grant::Columns::Type) && Model.__decimal_lookup?(field)
+        add_field_condition(join, field, :misfit_eq, value)
         return
       end
       value = bound
@@ -290,8 +290,7 @@ class Grant::Query::Builder(Model)
     entries = association_key_entries(foreign_key, value)
 
     if entries.empty?
-      own_where_fields << {join: join, stmt: "1=0", value: nil.as(Grant::Columns::Type)}
-      return
+      return empty_association_condition(join, foreign_key, value)
     end
 
     unless reflection.polymorphic?
@@ -339,6 +338,18 @@ class Grant::Query::Builder(Model)
     predicate = "(#{parts.join(" OR ")})"
     own_where_fields << {join: join, stmt: predicate, values: values}
     register_raw_where_column(predicate, foreign_key)
+  end
+
+  # collar: none, owner filters call it. decimal_condition_spec.cr checks a missing owner and an empty list.
+  private def empty_association_condition(join : Symbol, column : String, value) : Nil
+    if Model.__decimal_lookup?(column)
+      first = value.is_a?(Array) ? value.first? : value
+      key = first.is_a?(Grant::Base) ? Grant::Polymorphic.primary_key_of(first) : first
+      if key.is_a?(Grant::Columns::Type) && !key.nil?
+        return add_field_condition(join, column, value.is_a?(Array) ? :misfit_in : :misfit_eq, key)
+      end
+    end
+    own_where_fields << {join: join, stmt: "1=0", value: nil.as(Grant::Columns::Type)}
   end
 
   # Foreign key and polymorphic type name for each value passed under an
@@ -417,12 +428,32 @@ class Grant::Query::Builder(Model)
     chain_copy.where_not!(matches)
   end
 
+  # Keeps a single rejected predicate editable when a scope is inverted.
+  # collar: none, where.not and invert_where call it. decimal_condition_spec.cr checks rewhere after negation.
+  private def inverted_misfit(fields : Array(WhereField)) : FieldClause?
+    return unless fields.size == 1
+    clause = fields.first
+    return unless clause.is_a?(FieldClause)
+    op = case clause[:operator]
+         when :misfit_eq  then :misfit_not
+         when :misfit_not then :misfit_eq
+         when :misfit_in  then :misfit_nin
+         when :misfit_nin then :misfit_in
+         else                  return
+         end
+    {join: :and, field: clause[:field], operator: op, value: clause[:value]}
+  end
+
   # Folds *source*'s WHERE conditions into one `(...)` or `NOT (...)` clause
   # ANDed onto this relation, keeping the bind values in order.
   private def append_where_group(source : Builder(Model), negated : Bool = false) : self
     return self if source.where_fields.empty?
 
     collapse_or_fields!
+    if negated && (inverse = inverted_misfit(source.where_fields))
+      own_where_fields << inverse
+      return self
+    end
     assembler_for_group = assembler
     sql = assembler_for_group.where_group_sql(source.where_fields)
     own_where_fields << {join: :and, stmt: "#{negated ? "NOT " : ""}(#{sql})", values: assembler_for_group.numbered_parameters}
@@ -451,8 +482,13 @@ class Grant::Query::Builder(Model)
   # # => WHERE NOT (active = true AND role = 'admin')
   # ```
   @[TypeOnce]
+  # collar: none, invert_where calls it. decimal_condition_spec.cr checks double inversion and column removal.
   def invert_where! : self
     return self if @where_fields.empty?
+    if inverse = inverted_misfit(@where_fields)
+      own_where_fields[0] = inverse
+      return self
+    end
 
     group_assembler = assembler
     sql = group_assembler.where_group_sql(@where_fields)
@@ -593,7 +629,7 @@ class Grant::Query::Builder(Model)
       replaced = Set(String).new
       incoming.each do |clause|
         if clause.is_a?(FieldClause)
-          replaced << where_column_key(clause[:field]) if clause[:operator] == :eq || clause[:operator] == :in
+          replaced << where_column_key(clause[:field]) if clause[:operator].in?(:eq, :in, :misfit_eq, :misfit_in)
         elsif (registered = other.raw_where_column(clause[:stmt])) && registered[1]
           replaced << registered[0]
         end
