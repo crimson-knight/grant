@@ -29,6 +29,65 @@ class CkPersistSession < Grant::Base
   composite_primary_key user_id, session_id
 end
 
+# Key parts that change tracking keeps in another form than the attribute has:
+# a small integer as text, and one with `limit: 2` as an Int64.
+class CkSmallKeyRow < Grant::Base
+  include Grant::CompositePrimaryKey
+
+  connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+  table ck_small_key_rows
+
+  column region : Int16, primary: true, auto: false
+  column slot : Int32, primary: true, auto: false, limit: 2
+  column views : Int32?
+  column note : String?
+  composite_primary_key region, slot
+
+  timestamps
+end
+
+# The same for the columns that `query_constraints` adds: a UUID kept as text and an Int16.
+class CkSmallConstraintRow < Grant::Base
+  connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+  table ck_small_constraint_rows
+
+  column id : Int64, primary: true
+  column owner : UUID, column_type: "VARCHAR(36)", converter: Grant::Converters::Uuid(String)
+  column region : Int16
+  column views : Int32?
+  column note : String?
+  query_constraints :owner, :region, :id
+
+  timestamps
+end
+
+# Runs every write that finds its row by the key on *row*, and says what each
+# one did to this row and to *others*, read back from the database.
+private def key_writes(row : T, others : Array(T)) : Array(String) forall T
+  answers = [] of String
+  attempt = ->(name : String, write : -> String) do
+    answer = begin
+      write.call
+    rescue error
+      "#{error.class} #{error.message}"
+    end
+    answers << "#{name}: #{answer}"
+    nil
+  end
+  stored = -> { T.where(note: "own").first.try(&.views).inspect }
+
+  attempt.call("save", -> { row.views = 2; "#{row.save} #{stored.call}" })
+  attempt.call("update_columns", -> { "#{row.update_columns(views: 3)} #{stored.call}" })
+  attempt.call("increment!", -> { row.increment!(:views, 4); stored.call })
+  attempt.call("touch", -> { "#{row.touch}" })
+  attempt.call("reload", -> { row.views = 9; "#{row.reload.views}" })
+  attempt.call("destroy", -> { "#{row.destroy} #{stored.call}" })
+  attempt.call("the other rows", -> { others.map { |other| other.reload.views }.to_s })
+  answers
+end
+
+private KEY_WRITES = ["save: true 2", "update_columns: true 3", "increment!: 7", "touch: true", "reload: 7", "destroy: true nil", "the other rows: [1, 1]"]
+
 describe "composite primary key persistence" do
   before_all do
     CkPersistItem.migrator.drop_and_create
@@ -151,6 +210,25 @@ describe "composite primary key persistence" do
       CkPersistItem.find!({1_i64, 1_i64}).note.should eq "direct"
       CkPersistItem.find!({1_i64, 2_i64}).views.should eq 0
       other.reload.note.should be_nil
+    end
+  end
+
+  describe "a key part that change tracking keeps in another form" do
+    it "finds only its own row by an Int16 part and a part with limit: 2" do
+      CkSmallKeyRow.migrator.drop_and_create
+      others = [{5_i16, 8}, {6_i16, 7}].map { |region, slot| CkSmallKeyRow.create!(region: region, slot: slot, views: 1, note: "other") }
+      row = CkSmallKeyRow.create!(region: 5_i16, slot: 7, views: 1, note: "own")
+      {row.attribute_in_database("region"), row.attribute_in_database("slot")}.should eq({"5", 7_i64})
+      key_writes(row, others).should eq(KEY_WRITES)
+    end
+
+    it "finds only its own row by a UUID kept as text and an Int16 constraint" do
+      CkSmallConstraintRow.migrator.drop_and_create
+      first, second = UUID.new("00000000-0000-4000-8000-000000000001"), UUID.new("00000000-0000-4000-8000-000000000002")
+      others = [{second, 5_i16}, {first, 6_i16}].map { |owner, region| CkSmallConstraintRow.create!(owner: owner, region: region, views: 1, note: "other") }
+      row = CkSmallConstraintRow.create!(owner: first, region: 5_i16, views: 1, note: "own")
+      {row.attribute_in_database("owner"), row.attribute_in_database("region")}.should eq({first.to_s, 5_i64})
+      key_writes(row, others).should eq(KEY_WRITES)
     end
   end
 

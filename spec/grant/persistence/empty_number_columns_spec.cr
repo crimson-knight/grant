@@ -4,7 +4,7 @@ require "../../spec_helper"
 #
 # The rules, in the words an app can rely on:
 RULE_FROM_ZERO = "an empty column counts from 0, in its own type"
-RULE_NO_ROOM   = "an amount that the column cannot hold raises, and the column stays empty"
+RULE_NO_ROOM   = "an amount that the column cannot hold raises \"Arithmetic overflow\", and the column stays empty"
 RULE_AS_ZERO   = "an empty column and one that holds 0 give the same answer"
 
 {% begin %}
@@ -42,15 +42,15 @@ module EmptyNumberWalk
     value = row.read_attribute(column)
     "#{value.class} #{value}"
   rescue error : OverflowError
-    "OverflowError, the column holds #{row.read_attribute(column).inspect}"
+    "OverflowError (#{error.message}), the column holds #{row.read_attribute(column).inspect}"
   rescue error
-    "#{error.message}, the column holds #{row.read_attribute(column).inspect}"
+    "#{error.class} (#{error.message}), the column holds #{row.read_attribute(column).inspect}"
   end
 
   # The answer for an empty column and a whole *amount* whose type starts at *lowest*.
   def self.expected(column : String, call : String, amount : Int128, lowest : Int128) : String
     sum = call == "increment" ? amount : -amount
-    refused = "OverflowError, the column holds nil"
+    refused = "OverflowError (Arithmetic overflow), the column holds nil"
     return refused if call == "decrement" && amount == lowest
     case column
     when "single" then "Float32 #{sum.to_f32}"
@@ -69,8 +69,17 @@ describe "Adding to a number column that is empty" do
   it "keeps the rules for every column type, amount and call" do
     broken = [] of String
     cases = 0_u32
-    {% for amount_type in [Int8, Int16, Int32, Int64] %}
-      [{{amount_type}}::MIN, {{amount_type}}::MIN + 1, {{amount_type}}.new(-1), {{amount_type}}.new(0), {{amount_type}}.new(1), {{amount_type}}::MAX].each do |amount|
+    # Every amount type with its ends, and with the ends of the next smaller type
+    # and one step outside them, for both calls.
+    {% for fact in [
+                     {Int8, "[] of Int8"},
+                     {Int16, "[-129_i16, -128_i16, 128_i16, 129_i16]"},
+                     {Int32, "[-32_769, -32_768, 32_768, 32_769]"},
+                     {Int64, "[-2_147_483_649_i64, -2_147_483_648_i64, 2_147_483_648_i64, 2_147_483_649_i64]"},
+                   ] %}
+      {% amount_type = fact[0] %}
+      amounts = [{{amount_type}}::MIN, {{amount_type}}::MIN + 1, {{amount_type}}.new(-1), {{amount_type}}.new(0), {{amount_type}}.new(1), {{amount_type}}::MAX]
+      (amounts + {{fact[1].id}}).each do |amount|
         (EmptyNumberWalk::RANGES.keys + EmptyNumberWalk::FLOATS.to_a).each do |column|
           EmptyNumberWalk::CALLS.each do |call|
             cases += 1
@@ -80,17 +89,16 @@ describe "Adding to a number column that is empty" do
             rule = expected.starts_with?("OverflowError") ? RULE_NO_ROOM : RULE_FROM_ZERO
             broken << "#{rule}: #{call} of #{amount} (#{amount.class}) on #{column} gives #{given}, not #{expected}" unless given == expected
 
-            zero = EmptyNumberRow.new
-            zero.increment(column, 0_i8)
+            zero = EmptyNumberRow.new(tiny: 0_i8, small: 0_i16, whole: 0, large: 0_i64, single: 0.0_f32, ratio: 0.0)
             from_zero = EmptyNumberWalk.answer(zero, column) { call == "increment" ? zero.increment(column, amount) : zero.decrement(column, amount) }
-            same = from_zero == given || (from_zero.starts_with?("OverflowError") && given.starts_with?("OverflowError"))
+            same = from_zero == given.sub("the column holds nil", "the column holds #{zero.read_attribute(column).inspect}")
             broken << "#{RULE_AS_ZERO}: #{call} of #{amount} (#{amount.class}) on #{column} gives #{given}, and #{from_zero} from 0" unless same
           end
         end
       end
     {% end %}
     broken.should be_empty
-    cases.should eq(288)
+    cases.should eq(432)
   end
 
   it "adds a float to a float column, and refuses it in a whole-number column" do

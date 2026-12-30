@@ -1054,7 +1054,7 @@ abstract class Grant::Base
 
     # Clears pending changes for columns written by a callback-free persistence
     # helper, without disturbing other unsaved changes or previous_changes.
-    private def clear_dirty_tracking_for(attribute_names : Array(String))
+    private def clear_dirty_tracking_for(attribute_names : Array(String)) : Nil
       ensure_dirty_tracking_initialized
       attribute_names.each do |attribute_name|
         dirty_tracking_hashes[1].delete(attribute_name)

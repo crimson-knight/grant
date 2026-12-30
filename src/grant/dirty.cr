@@ -357,7 +357,10 @@ module Grant::Dirty
     {% for ivar in @type.instance_vars %}
       {% ann = ivar.annotation(Grant::Column) %}
       {% if ann && ann[:converter] %}
-        return {{ann[:converter]}}.to_db(@{{ivar.name.id}}).as(Grant::Base::DirtyValue) if name == {{ivar.name.stringify}}
+        if name == {{ivar.name.stringify}}
+          stored = {{ann[:converter]}}.to_db(@{{ivar.name.id}})
+          return stored.is_a?(Grant::Base::DirtyValue) ? stored : stored.to_s
+        end
       {% end %}
     {% end %}
     value = read_attribute(name)
