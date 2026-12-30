@@ -753,7 +753,7 @@ module Grant::SQLiteEngine::Query
     # mask all the same (lookupName), and a journal too many loses no row.
     private def query(statement : SQL::SelectStatement) : Nil
       return if @may_abort
-      readable = @list_of_readable_tables.size
+      readable = @list_of_readable_tables.size.to_u32
       with_clause_tables(statement.with_clause) do
         statement.cores.each do |core|
           case core
@@ -774,7 +774,7 @@ module Grant::SQLiteEngine::Query
           limit.offset.try { |offset| expression(offset) }
         end
       end
-      @list_of_readable_tables.truncate(0, readable)
+      @list_of_readable_tables.truncate(0, readable.to_i32)
     end
 
     # Every table of *from* first: a term of a join can name a later one.
@@ -826,7 +826,7 @@ module Grant::SQLiteEngine::Query
     # around that one. A recursive table ends where it names itself.
     private def common_table?(name : String) : Bool
       saved = @list_of_with_clauses
-      index = saved.rindex(&.any?(&.name.same?(name)))
+      index = saved.rindex(&.any?(&.name.same?(name))).try(&.to_u32)
       common_table = saved[index].find(&.name.same?(name)) if index
       return false unless index && common_table
       return true if @list_of_open_common_tables.any?(&.same?(common_table))
@@ -857,10 +857,10 @@ module Grant::SQLiteEngine::Query
     private def with_readable(table : WriteTable, with_clause : SQL::WithClause?, & : ->) : Nil
       return if @may_abort
       hide_trigger_row(table.name)
-      count = @list_of_readable_tables.size
+      count = @list_of_readable_tables.size.to_u32
       @list_of_readable_tables << table if table.has_virtual_columns?
       with_clause_tables(with_clause) { yield }
-      @list_of_readable_tables.truncate(0, count)
+      @list_of_readable_tables.truncate(0, count.to_i32)
     end
 
     private def with_clause_tables(with_clause : SQL::WithClause?, & : ->) : Nil

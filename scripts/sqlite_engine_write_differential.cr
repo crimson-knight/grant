@@ -299,30 +299,30 @@ class CorpusReplay
     lines = File.read_lines(@corpus).reject(&.blank?)
     begin
       lines.each_with_index do |sql, index|
-        count = pair.c_connection.parameter_count(sql) || 0
-        parameters = Array(Value).new(count) { |position| CorpusReplay.value(random, position) }
+        count = pair.c_connection.parameter_count(sql).try(&.to_u32) || 0_u32
+        parameters = Array(Value).new(count) { CorpusReplay.value(random) }
         WriteStep.run(pair, sql, parameters, @report, "statement #{index + 1}", WriteStep.ordered?(sql))
         if (index + 1) % 250 == 0 && pair.autocommit? && !pair.session.in_transaction?
-          check_files(pair, index + 1)
+          check_files(pair, index.to_u32 + 1_u32)
         end
       end
       pair.c_step("ROLLBACK") unless pair.autocommit?
       pair.engine_step("ROLLBACK") if pair.session.in_transaction?
-      check_files(pair, lines.size)
+      check_files(pair, lines.size.to_u32)
       @report.count("corpus statements", lines.size.to_u64)
     ensure
       pair.close
     end
   end
 
-  private def check_files(pair : SQLiteWriteOracle::Pair, position : Int32) : Nil
+  private def check_files(pair : SQLiteWriteOracle::Pair, position : UInt32) : Nil
     @report.count("file comparisons")
     if difference = pair.file_difference
       @report.difference("files after statement #{position}\n  #{difference}")
     end
   end
 
-  def self.value(random : Random, position : Int32) : Value
+  def self.value(random : Random) : Value
     case random.rand(20)
     when 0    then nil
     when 1, 2 then "v#{random.rand(6)}"
@@ -554,7 +554,7 @@ class RandomWrites
       "INSERT #{conflict}INTO #{table.name} (#{picked.map(&.name).join(", ")}) VALUES #{rows.join(", ")}#{upsert}#{returning}"
     when 7
       other = tables.sample(@random)
-      width = Math.min(columns.size, other.list_of_columns.size)
+      width = Math.min(columns.size, other.list_of_columns.size).to_u8
       "INSERT #{CONFLICTS.sample(@random)}INTO #{table.name} (#{columns.first(width).map(&.name).join(", ")}) SELECT #{other.list_of_columns.first(width).map(&.name).join(", ")} FROM #{other.name} ORDER BY #{(1..width).join(", ")} LIMIT 3"
     when 8..10
       column = columns.sample(@random).name
@@ -594,7 +594,7 @@ class RandomWrites
 end
 
 class RandomDifferential
-  def initialize(@seed : Int64, @first : Int32, @count : Int32, @report : WriteReport, @work : String)
+  def initialize(@seed : Int64, @first : UInt32, @count : UInt32, @report : WriteReport, @work : String)
   end
 
   def run : Nil
@@ -663,11 +663,11 @@ when "replay"
   FileUtils.rm_rf(work)
   report.write(directory, "replay #{corpus} seed #{seed}, #{(Time.instant - started).total_seconds.round(1)} s")
 when "random"
-  seed, count, workers, directory = ARGV[1].to_i64, ARGV[2].to_i, ARGV[3].to_i, ARGV[4]
+  seed, count, workers, directory = ARGV[1].to_i64, ARGV[2].to_u32, ARGV[3].to_u32, ARGV[4]
   Dir.mkdir_p(directory)
-  share = (count + workers - 1) // workers
-  processes = (0...workers).compact_map do |worker|
-    first = worker * share
+  share = (count.to_u64 + workers - 1) // workers
+  processes = (0_u32...workers).compact_map do |worker|
+    first = worker.to_u64 * share
     next if first >= count
     size = Math.min(share, count - first)
     output = File.join(directory, "worker-#{worker}.txt")
@@ -688,7 +688,7 @@ when "random"
   abort "random comparison incomplete: worker failed or missing report" if report.counts["workers failed"] > 0
   abort "random comparison incomplete: expected #{count} sequences" unless report.counts["sequences"] == count
 when "random-worker"
-  seed, first, size, directory, output = ARGV[1].to_i64, ARGV[2].to_i, ARGV[3].to_i, ARGV[4], ARGV[5]
+  seed, first, size, directory, output = ARGV[1].to_i64, ARGV[2].to_u32, ARGV[3].to_u32, ARGV[4], ARGV[5]
   work = File.join(directory, "work", "w#{first}")
   RandomDifferential.new(seed, first, size, report, work).run
   File.write(output, report.serialize)

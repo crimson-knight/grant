@@ -154,12 +154,12 @@ module Grant::SQLiteEngine::Query
         ExistsExpr.new(plan.producer, plan.outer_slots)
       when SQL::ScalarSubquery
         plan = compile_subquery(expression.query, context, QueryUse::Value)
-        width = plan.list_of_column_names.size
+        width = plan.list_of_column_names.size.to_u32
         if width > 1
           # A row value: each column read from the first row.
-          row = RowSubqueryExpr.new(plan.producer, plan.outer_slots, width)
+          row = RowSubqueryExpr.new(plan.producer, plan.outer_slots, width.to_i32)
           columns = (0...width).map do |index|
-            SubqueryColumnExpr.new(row, index, plan.list_of_affinities[index],
+            SubqueryColumnExpr.new(row, index.to_i32, plan.list_of_affinities[index],
               plan.list_of_first_core_columns[index]?.try(&.collation_sequence)).as(Expr)
           end
           SubqueryVectorExpr.new(columns)
@@ -575,9 +575,9 @@ module Grant::SQLiteEngine::Query
       # sqlite3ExprListToValues (at parse time): with a row value on the
       # left, every list element must have as many terms.
       if (row = expression.operand).is_a?(SQL::RowValue) && row.elements.size > 1
-        expected = row.elements.size
+        expected = row.elements.size.to_u32
         expression.values.each do |value|
-          terms = value.is_a?(SQL::RowValue) ? value.elements.size : 1
+          terms = value.is_a?(SQL::RowValue) ? value.elements.size.to_u32 : 1_u32
           next if terms == expected
           raise SQLError.new("IN(...) element has #{terms} term#{terms > 1 ? "s" : ""} - expected #{expected}")
         end
@@ -608,7 +608,7 @@ module Grant::SQLiteEngine::Query
       plan = compile_subquery(query, context)
       operand = compile_expression(operand_syntax, context)
       operands = operand.as?(VectorExpr).try(&.elements) || [operand]
-      width = plan.list_of_column_names.size
+      width = plan.list_of_column_names.size.to_u32
       unless width == operands.size
         # C counts them as it codes the IN, which it may never do.
         return ConstantExpr.new(nil) if @resolving_ignored_insert_value
@@ -761,8 +761,8 @@ module Grant::SQLiteEngine::Query
       if call.over || call.over_name
         raise UnsupportedSQL.new("window function #{name}()")
       end
-      count = call.arguments.size
-      if kind = AggregateFunctions.kind_for(name, count, call.star)
+      count = call.arguments.size.to_u32
+      if kind = AggregateFunctions.kind_for(name, count.to_i32, call.star)
         return compile_aggregate(call, kind, context)
       end
       if call.star
@@ -784,7 +784,7 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("ORDER BY may not be used with non-aggregate #{name}()")
       end
       raise SQLError.new("FILTER may not be used with non-aggregate #{name}()") if call.filter
-      if user = @session.user_function(lower, count)
+      if user = @session.user_function(lower, count.to_i32)
         arguments = call.arguments.map { |argument| compile_expression(argument, context) }
         return UserFunctionExpr.new(lower, user, arguments)
       end
@@ -826,7 +826,7 @@ module Grant::SQLiteEngine::Query
       if !ScalarFunctions.known?(lower) && ExpressionCompiler.json_function_name?(lower)
         raise UnsupportedSQL.new("JSON function #{name}() (milestone G6)")
       end
-      definition = ScalarFunctions.lookup(lower, count) || raise SQLError.new("no such function: #{name}")
+      definition = ScalarFunctions.lookup(lower, count.to_i32) || raise SQLError.new("no such function: #{name}")
       arguments = call.arguments.map { |argument| compile_expression(argument, context) }
       function = if definition.reads_subtypes
                    SubtypeReadingFunctionExpr.new(definition, arguments)
@@ -903,8 +903,8 @@ module Grant::SQLiteEngine::Query
       ExpressionWalk.slots(filter, used) if filter
       # exprRefToSrcList looks for TK_COLUMN: `excluded.x`, and the row a
       # RETURNING list reads, are registers, which refer to no query's FROM.
-      @excluded_slot.try { |slot| used.delete(slot) }
-      @returning_slot.try { |slot| used.delete(slot) }
+      @excluded_slot.try { |slot| used.delete(slot.to_i32) }
+      @returning_slot.try { |slot| used.delete(slot.to_i32) }
       return context if used.empty?
       current = context
       while current

@@ -7,7 +7,7 @@ module Grant::SQLiteEngine::Query
     getter list_of_column_names : Array(String)
 
     @compiled : CompiledSelect
-    @slot : Int32
+    @slot : UInt32
 
     # The snapshot of a target found by rowid, and the values of a target
     # without columns to compute, which nothing reads or changes.
@@ -119,7 +119,7 @@ module Grant::SQLiteEngine::Query
         unless rowid
           # Only a WITHOUT ROWID row is found again by the values read here,
           # its primary key.
-          frame.complete_row(@slot)
+          frame.complete_row(@slot.to_i32)
           rows << {rowid, frame.list_of_rows[@slot].dup, copy_of(values)}
           next
         end

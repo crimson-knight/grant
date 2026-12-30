@@ -21,7 +21,7 @@ module Grant::SQLiteEngine::Query
   class PseudoRowSource < RowSource
     @done = false
 
-    def initialize(@slot : Int32, @pseudo : PseudoTable)
+    def initialize(@slot : UInt32, @pseudo : PseudoTable)
     end
 
     def open(frame : Frame) : Nil
@@ -43,12 +43,12 @@ module Grant::SQLiteEngine::Query
     # The table whose top-level FROM entry a write statement reads rows
     # from (UPDATE, DELETE): its slot is captured while compiling.
     property capture_name : String? = nil
-    getter captured_slot : Int32? = nil
+    getter captured_slot : UInt32? = nil
     # Whether an aggregate of the outermost query is misuse, as where C
     # resolves expressions without NC_AllowAgg.
     property? refuses_aggregates = false
     # The slot of the row an upsert refused.
-    @excluded_slot : Int32? = nil
+    @excluded_slot : UInt32? = nil
 
     # collar: none, only the compiler's FROM calls it; excluded_row_spec.cr covers it through UpsertClause#program
     private def compile_table_reference(reference : SQL::TableReference, context : QueryContext) : {FromEntry, RowSource?}
@@ -56,8 +56,8 @@ module Grant::SQLiteEngine::Query
          (!pseudo.outermost_only? || @query_depth == 1)
         slot = allocate_slot
         table = pseudo.table
-        @returning_slot = slot if @query_depth == 1 && table.same?(@returning_table)
-        @excluded_slot = slot if pseudo.excluded_row?
+        @returning_slot = slot.to_u32 if @query_depth == 1 && table.same?(@returning_table)
+        @excluded_slot = slot.to_u32 if pseudo.excluded_row?
         columns = (0...table.list_of_column_names.size).map do |index|
           affinity = table.list_of_affinities[index]
           affinity = ExpressionAffinity::Real if pseudo.excluded_row? && table.excluded_reads_as_real?(index)
@@ -67,13 +67,13 @@ module Grant::SQLiteEngine::Query
         entry = FromEntry.new(match_name, slot, columns, table)
         entry.not_indexed = true
         entry.excluded_row = pseudo.excluded_row?
-        return {entry, PseudoRowSource.new(slot, pseudo).as(RowSource)}
+        return {entry, PseudoRowSource.new(slot.to_u32, pseudo).as(RowSource)}
       end
       result = previous_def
       note_written_table(result[0].table)
       if (name = @capture_name) && @captured_slot.nil? && context.parent.nil? &&
          reference.name.value.compare(name, case_insensitive: true) == 0
-        @captured_slot = result[0].slot
+        @captured_slot = result[0].slot.to_u32
         # The write finds a WITHOUT ROWID row again by its primary key,
         # so the snapshot must hold those columns.
         if (table = result[0].table) && table.without_rowid?
@@ -102,7 +102,7 @@ module Grant::SQLiteEngine::Query
     # row, as if it read the row (sqlite3ReturningSubqueryCorrelated);
     # any other uncorrelated subquery once per run.
     property returning_table : TableInfo? = nil
-    @returning_slot : Int32? = nil
+    @returning_slot : UInt32? = nil
 
     # collar: none, only the compiler calls it; exists_result_differential_spec.cr covers it through RETURNING
     private def compile_subquery(query : SQL::SelectStatement, context : QueryContext, use : QueryUse = QueryUse::Rows) : QueryPlan
@@ -110,7 +110,7 @@ module Grant::SQLiteEngine::Query
       slot = @returning_slot
       table = @returning_table
       return plan unless slot && table && names_table_in_from?(query, table)
-      plan.copy_with(outer_slots: plan.outer_slots.dup.add(slot))
+      plan.copy_with(outer_slots: plan.outer_slots.dup.add(slot.to_i32))
     end
 
     # Whether the FROM of *query*'s last SELECT (the top Select of a

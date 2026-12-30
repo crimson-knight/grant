@@ -208,7 +208,7 @@ module Grant::SQLiteEngine::Query
     @row_buffer : Array(Value)? = nil
 
     private def take_row_buffer : Array(Value)
-      width = @table.list_of_columns.size.to_u32
+      width = @table.list_of_columns.size.to_u16
       row = @row_buffer
       return Array(Value).new(width, nil) unless row
       @row_buffer = nil

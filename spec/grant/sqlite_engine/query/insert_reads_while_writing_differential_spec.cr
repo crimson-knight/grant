@@ -63,6 +63,10 @@ describe "An INSERT ... SELECT whose earlier rows change its source, next to C (
       setup + ["INSERT INTO p SELECT 1, 2 UNION ALL SELECT 2, abs(-9223372036854775808) LIMIT 1"], ["p"])
     Scenario.check("reads every arm for ORDER BY",
       setup + ["INSERT INTO p SELECT 1, 2 UNION ALL SELECT 2, abs(-9223372036854775808) ORDER BY 2 LIMIT 1"], ["p"])
+    Scenario.check("reopens the first arm after LIMIT stops the previous trigger step",
+      setup + ["CREATE TABLE c(x)", "CREATE TRIGGER copy_rows AFTER INSERT ON c BEGIN " \
+                                    "INSERT INTO p(id, v, v) SELECT new.x, 1, 9 UNION ALL SELECT new.x + 10, 2, 9 UNION ALL SELECT new.x + 20, 3, 9 LIMIT 2; END",
+               "INSERT INTO c VALUES (1), (2)", "SELECT * FROM c ORDER BY x"], ["p"])
   end
 
   describe "x IN (SELECT column FROM table) over a table the insert changes" do
