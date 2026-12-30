@@ -234,6 +234,45 @@ module Grant::SQLiteEngine::Query
       rows
     end
 
+    private def self.foreign_key_list(name : String, session : Session) : Array(Array(Value))
+      table = session.table(name)
+      return [] of Array(Value) unless table
+      syntax = create_table(table)
+      return [] of Array(Value) unless syntax
+      keys = [] of {Array(String), SQL::ForeignKeyClause}
+      syntax.columns.each do |column|
+        column.constraints.each do |constraint|
+          keys << {[column.name.value], constraint.clause} if constraint.is_a?(SQL::ReferencesConstraint)
+        end
+      end
+      syntax.constraints.each do |constraint|
+        keys << {constraint.columns.map(&.value), constraint.clause} if constraint.is_a?(SQL::ForeignKeyTableConstraint)
+      end
+      rows = [] of Array(Value)
+      keys.reverse.each_with_index do |(from_columns, clause), id|
+        on_update = action_name(clause, "UPDATE")
+        on_delete = action_name(clause, "DELETE")
+        from_columns.each_with_index do |from, sequence|
+          to = clause.columns.try { |columns| columns[sequence]?.try(&.value) }
+          declared = table.column_index(from).try { |column_index| table.list_of_column_names[column_index] } || from
+          rows << [id.to_i64, sequence.to_i64, clause.table.value, declared, to, on_update, on_delete, "NONE"] of Value
+        end
+      end
+      rows
+    end
+
+    private def self.action_name(clause : SQL::ForeignKeyClause, event : String) : String
+      action = clause.actions.reverse.find { |candidate| candidate.event.upcase == event }
+      return "NO ACTION" unless action
+      case action.action.upcase
+      when "SET NULL"    then "SET NULL"
+      when "SET DEFAULT" then "SET DEFAULT"
+      when "CASCADE"     then "CASCADE"
+      when "RESTRICT"    then "RESTRICT"
+      else                    "NO ACTION"
+      end
+    end
+
     # The comparator uses enums. PRAGMA reports the original spelling, even
     # for a primary column appended to a key with a different collation.
     # collar: none, index_info calls it in automatic_index_differential_spec.cr
@@ -286,45 +325,6 @@ module Grant::SQLiteEngine::Query
         rows << row
       end
       rows
-    end
-
-    private def self.foreign_key_list(name : String, session : Session) : Array(Array(Value))
-      table = session.table(name)
-      return [] of Array(Value) unless table
-      syntax = create_table(table)
-      return [] of Array(Value) unless syntax
-      keys = [] of {Array(String), SQL::ForeignKeyClause}
-      syntax.columns.each do |column|
-        column.constraints.each do |constraint|
-          keys << {[column.name.value], constraint.clause} if constraint.is_a?(SQL::ReferencesConstraint)
-        end
-      end
-      syntax.constraints.each do |constraint|
-        keys << {constraint.columns.map(&.value), constraint.clause} if constraint.is_a?(SQL::ForeignKeyTableConstraint)
-      end
-      rows = [] of Array(Value)
-      keys.reverse.each_with_index do |(from_columns, clause), id|
-        on_update = action_name(clause, "UPDATE")
-        on_delete = action_name(clause, "DELETE")
-        from_columns.each_with_index do |from, sequence|
-          to = clause.columns.try { |columns| columns[sequence]?.try(&.value) }
-          declared = table.column_index(from).try { |column_index| table.list_of_column_names[column_index] } || from
-          rows << [id.to_i64, sequence.to_i64, clause.table.value, declared, to, on_update, on_delete, "NONE"] of Value
-        end
-      end
-      rows
-    end
-
-    private def self.action_name(clause : SQL::ForeignKeyClause, event : String) : String
-      action = clause.actions.reverse.find { |candidate| candidate.event.upcase == event }
-      return "NO ACTION" unless action
-      case action.action.upcase
-      when "SET NULL"    then "SET NULL"
-      when "SET DEFAULT" then "SET DEFAULT"
-      when "CASCADE"     then "CASCADE"
-      when "RESTRICT"    then "RESTRICT"
-      else                    "NO ACTION"
-      end
     end
   end
 
