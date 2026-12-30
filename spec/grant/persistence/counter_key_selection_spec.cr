@@ -64,7 +64,7 @@ private module CounterKeyWalk
   end
 end
 
-describe Grant::Counters::KeySelection do
+describe "Grant::Counters::KeySelection.decide" do
   describe ".decide" do
     it "selects only complete non-nil composite keys in declaration order within both limits" do
       CounterKeyWalk.run.should eq(CounterKeyWalk::MAX_STEPS)
@@ -106,6 +106,22 @@ describe Grant::Counters::KeySelection do
     it "names every column in the required order" do
       error = Grant::Counters::KeySelection.incomplete_key(["shop_id", "code", "part"])
       error.message.should eq("Expected a complete counter key (shop_id, code, part) with one non-nil value per column")
+    end
+
+    context "at the boundary of two columns" do
+      it "names the smallest composite key" do
+        error = Grant::Counters::KeySelection.incomplete_key(["shop_id", "code"])
+        error.message.should eq("Expected a complete counter key (shop_id, code) with one non-nil value per column")
+      end
+    end
+
+    context "just past the boundary of a single column" do
+      it "names the primary column when a tuple is given to a single-key model" do
+        message = "Expected a complete counter key (id) with one non-nil value per column"
+        expect_raises(ArgumentError, message) do
+          Grant::Counters::KeySelection.decide(["id"], [{1}], 13_u16, 1_u64, 1_u32)
+        end
+      end
     end
   end
 end
