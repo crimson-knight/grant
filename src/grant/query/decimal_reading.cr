@@ -77,6 +77,26 @@ module Grant::Query::DecimalReading
       places ? stored / (10_u64 ** places) : stored
     end
 
+    # A key matches only if the destination can store the amount exactly.
+    # Nil signals a miss. Callers handle explicit SQL NULL separately.
+    def stored_key(value : Grant::Columns::Type, on_sqlite : Bool) : Grant::Columns::Type
+      return value unless kind.fixed?
+      amount = if value.is_a?(Grant::Decimal128)
+                 value
+               elsif value.is_a?(Grant::Money)
+                 value.amount
+               elsif value.is_a?(String) || value.is_a?(Number)
+                 Grant::Decimal128.parse?(value.to_s) || return
+               else
+                 return
+               end
+      scaled = amount.rescale(scale.to_i32)
+      return if scaled.precision > precision
+      on_sqlite && integer_on_sqlite? ? scaled.coefficient.to_i64 : scaled.to_s
+    rescue Grant::Decimal128::InexactError | Grant::Decimal128::OverflowError
+      nil
+    end
+
     # Converts one amount to the units of a comparison, assignment or delta.
     # Floats take the shortest round-tripping spelling before scaling. Server
     # numeric comparisons keep extra digits. An explicit Decimal128 or Money

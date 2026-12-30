@@ -344,7 +344,8 @@ describe "a decimal primary key on #{CURRENT_ADAPTER}" do
 
     context "just past the boundary of the declared scale" do
       it "refuses to round away a nonzero digit" do
-        expect_raises(Grant::Decimal128::InexactError, "rounding would drop a nonzero digit") { KeyOwner18s2.find("1.011") }
+        KeyOwner18s2.find("1.011").should be_nil
+        expect_raises(Grant::Querying::NotFound, "No KeyOwner18s2 found where code = 1.011") { KeyOwner18s2.find!("1.011") }
       end
     end
   end
@@ -433,7 +434,7 @@ describe "a decimal primary key on #{CURRENT_ADAPTER}" do
       pair = KeyPair.find_by!(label: "20.00")
       pair.price.to_s.should eq("20.00")
       pair.update!(label: "changed")
-      KeyPair.all.to_a.map(&.label).compact.sort!.should eq(["0.20", "changed"])
+      KeyPair.all.to_a.compact_map(&.label).sort!.should eq(["0.20", "changed"])
       pair.destroy
       KeyPair.all.to_a.map(&.label).should eq(["0.20"])
     end

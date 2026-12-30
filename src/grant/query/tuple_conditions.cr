@@ -58,17 +58,15 @@ class Grant::Query::Builder(Model)
       raise ArgumentError.new("#{tuples.size} key tuples exceed in_clause_limit (#{limit}); query them in chunks")
     end
 
+    columns_sql = columns.map { |column| structured_field_sql(column) }
+    if columns.any? { |column| Grant::Query::DecimalReading.declaration(Model, column).kind.fixed? }
+      tuples = tuples.compact_map { |tuple| stored_tuple(columns, tuple) }
+    end
     if tuples.empty?
       own_where_fields << {join: :and, stmt: negated ? "1=1" : "1=0", value: nil.as(Grant::Columns::Type)}
       return self
     end
 
-    columns_sql = columns.map { |column| structured_field_sql(column) }
-    if columns.any? { |column| Grant::Query::DecimalReading.declaration(Model, column).kind.fixed? }
-      tuples = tuples.map do |tuple|
-        tuple.map_with_index { |value, index| Model.__decimal_operand(columns[index], value) }
-      end
-    end
     values = [] of Grant::Columns::Type
     statement = if use_or_expansion?(strategy, tuples)
                   tuple_or_expansion_sql(columns_sql, tuples, values, negated)
@@ -224,6 +222,7 @@ class Grant::Query::Builder(Model)
   # narrowed to their concrete type first (see `AssociationLoader.where_in`).
   @[TypeOnce]
   private def and_single_column_in(column : String, values : Array(Grant::Columns::Type), negated : Bool) : self
+    return and_in!(column, values, negated) if Model.__decimal_lookup?(column)
     case values.find { |value| !value.nil? }
     when Int64  then and_in!(column, values.map(&.as(Int64?)), negated)
     when Int32  then and_in!(column, values.map(&.as(Int32?)), negated)
@@ -265,18 +264,19 @@ class Grant::Query::Builder(Model)
 
     columns = lookup_key_columns
     wanted = keys.map { |key| tuple_values(key) }
-    by_key = {} of String => Model
+    by_key = {} of Array(Grant::Columns::Type) => Model
     chunk_size = Grant.settings.positive_in_clause_limit
     wanted.each_slice(chunk_size) do |chunk|
       chain_copy.where_tuples!(columns, chunk).select.each do |record|
-        by_key[tuple_identity(columns.map { |column| record.read_attribute(column) })] = record
+        stored = stored_tuple(columns, columns.map { |column| record.read_attribute(column) })
+        by_key[stored] = record if stored
       end
     end
 
     ordered = [] of Model
     missing = [] of String
     wanted.each do |key|
-      if record = by_key[tuple_identity(key)]?
+      if (stored = stored_tuple(columns, key)) && (record = by_key[stored]?)
         ordered << record
       else
         missing << key.join(", ")
@@ -287,8 +287,12 @@ class Grant::Query::Builder(Model)
 
   # Text identity of a key tuple, so Int32 and Int64 spellings of one key match.
   @[TypeOnce]
-  private def tuple_identity(values : Array(Grant::Columns::Type)) : String
-    values.map(&.to_s).join('\u{1f}')
+  private def stored_tuple(columns : Array(String), values : Array(Grant::Columns::Type)) : Array(Grant::Columns::Type)?
+    values.map_with_index do |value, index|
+      bound = Model.__stored_key(columns[index], value)
+      return if bound.nil? && !value.nil?
+      bound
+    end
   end
 
   @[TypeOnce]

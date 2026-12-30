@@ -8,9 +8,6 @@ module Grant::CompositeAssociation
   # Loads the target rows whose key columns match a batch of key tuples.
   alias TupleLoader = Proc(Array(Array(Grant::Columns::Type)), Array(Grant::Base))
 
-  # Separates the parts of a key tuple when it is used as a hash key.
-  IDENTITY_SEPARATOR = '\u{1f}'
-
   @@key_columns = {} of String => Proc(Array(String))
 
   # Records how to read the key columns of the model named *name*; every model
@@ -80,13 +77,6 @@ module Grant::CompositeAssociation
 
   # Text identity of a key tuple, so `Int32` and `Int64` spellings of one key
   # match and the tuple can key a `Hash`.
-  @[TypeOnce]
-  def self.identity(values : Array(Grant::Columns::Type)) : String
-    values.map(&.to_s).join(IDENTITY_SEPARATOR)
-  end
-
-  # Whether *foreign_key* is the comma-joined name list a composite
-  # association registers.
   @[TypeOnce]
   def self.composite?(foreign_key : String) : Bool
     foreign_key.includes?(',')
@@ -159,16 +149,16 @@ module Grant::CompositeAssociation
   def self.preload_belongs_to(records : Array(Grant::Base), name : String, foreign_keys : Array(String),
                               primary_keys : Array(String), loader : TupleLoader) : Nil
     tuples = distinct_tuples(records, foreign_keys)
-    lookup = {} of String => Grant::Base
+    lookup = {} of Array(Grant::Columns::Type) => Grant::Base
     tuples.each_slice(Grant.settings.positive_in_clause_limit) do |chunk|
       loader.call(chunk).each do |target|
-        lookup[identity(primary_keys.map { |column| target.read_attribute(column) })] = target
+        lookup[primary_keys.map { |column| target.read_attribute(column) }] = target
       end
     end
 
     inverse = singular_inverse(records, name)
     records.each do |record|
-      target = key_values(record, foreign_keys).try { |values| lookup[identity(values)]? }
+      target = key_values(record, foreign_keys).try { |values| lookup[values]? }
       record.set_loaded_association(name, target)
       record._adopt_strict_loading(target, false)
       target.set_loaded_association(inverse, record) if target && inverse
@@ -181,16 +171,16 @@ module Grant::CompositeAssociation
   def self.preload_has(records : Array(Grant::Base), name : String, foreign_keys : Array(String),
                        primary_keys : Array(String), loader : TupleLoader, collection : Bool) : Nil
     tuples = distinct_tuples(records, primary_keys)
-    grouped = {} of String => Array(Grant::Base)
+    grouped = {} of Array(Grant::Columns::Type) => Array(Grant::Base)
     tuples.each_slice(Grant.settings.positive_in_clause_limit) do |chunk|
       loader.call(chunk).each do |target|
-        (grouped[identity(foreign_keys.map { |column| target.read_attribute(column) })] ||= [] of Grant::Base) << target
+        (grouped[foreign_keys.map { |column| target.read_attribute(column) }] ||= [] of Grant::Base) << target
       end
     end
 
     inverse = records.first?.try(&._association_inverse(name))
     records.each do |record|
-      found = key_values(record, primary_keys).try { |values| grouped[identity(values)]? }
+      found = key_values(record, primary_keys).try { |values| grouped[values]? }
       if collection
         targets = found || [] of Grant::Base
         record.set_loaded_association(name, targets)
@@ -231,11 +221,11 @@ module Grant::CompositeAssociation
 
   @[TypeOnce]
   private def self.distinct_tuples(records : Array(Grant::Base), columns : Array(String)) : Array(Array(Grant::Columns::Type))
-    seen = Set(String).new
+    seen = Set(Array(Grant::Columns::Type)).new
     tuples = [] of Array(Grant::Columns::Type)
     records.each do |record|
       values = key_values(record, columns) || next
-      tuples << values if seen.add?(identity(values))
+      tuples << values if seen.add?(values)
     end
     tuples
   end

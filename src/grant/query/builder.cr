@@ -436,10 +436,26 @@ class Grant::Query::Builder(Model)
   # ```
   @[TypeOnce]
   def and!(field : (Symbol | String), operator : Symbol, value : Grant::Columns::Type) : self
-    value = Model.coerce_exact_decimal_value(field.to_s, value)
-    own_where_fields << {join: :and, field: field.to_s, operator: operator, value: value}
+    add_comparison(:and, field.to_s, operator, value)
 
     self
+  end
+
+  private def add_comparison(join : Symbol, field : String, operator : Symbol, value : Grant::Columns::Type) : Nil
+    if operator.in?(:eq, :neq, :ltgt, :in, :nin) && Model.__decimal_lookup?(field)
+      if value.is_a?(Array)
+        join == :and ? and_array(field, operator, value) : or_array(field, operator, value)
+        return
+      end
+      bound = Model.__stored_key(field, value)
+      if bound.nil? && !value.nil?
+        own_where_fields << {join: join, stmt: operator.in?(:neq, :ltgt, :nin) ? "1=1" : "1=0", value: nil.as(Grant::Columns::Type)}
+        return
+      end
+    else
+      bound = Model.coerce_exact_decimal_value(field, value)
+    end
+    add_field_condition(join, field, operator, bound)
   end
 
   # Adds a raw SQL AND condition *stmt*, optionally binding *value* to a `?`. Returns `self`.
@@ -581,8 +597,7 @@ class Grant::Query::Builder(Model)
   # # => WHERE active = true OR id < 10
   # ```
   def or!(field : (Symbol | String), operator : Symbol, value : Grant::Columns::Type) : self
-    value = Model.coerce_exact_decimal_value(field.to_s, value)
-    own_where_fields << {join: :or, field: field.to_s, operator: operator, value: value}
+    add_comparison(:or, field.to_s, operator, value)
 
     self
   end

@@ -691,9 +691,6 @@ module Grant::Scoping
         parsed = ::UUID.parse?(id)
         return nil unless parsed
         current_scope.where(primary_name, :eq, parsed).first
-      {% elsif pk && pk.type.union_types.reject { |type| type == Nil }.first == Grant::Decimal128 %}
-        amount = Grant::Decimal128.parse?(id) || return nil
-        current_scope.where(primary_name, :eq, amount).first
       {% else %}
         return __find_with_kept_statement(id) if __plain_lookup?
         current_scope.where(primary_name, :eq, id).first

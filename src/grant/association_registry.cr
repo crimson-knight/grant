@@ -36,6 +36,16 @@ module Grant
       @@registry[model_class]?.try(&.[association_name]?)
     end
 
+    # Identifies a foreign key even when only the parent declares the association.
+    def self.key_column?(model : String, column : String) : Bool
+      @@registry.any? do |owner, associations|
+        associations.any? do |_, meta|
+          child = meta[:type] == :belongs_to ? owner : meta[:target_class].name
+          child == model && meta[:foreign_key] == column
+        end
+      end
+    end
+
     def self.get_for_model(model : Grant::Base, association_name : String) : AssociationMeta?
       get(model.class.name, association_name)
     end

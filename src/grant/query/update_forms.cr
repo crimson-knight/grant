@@ -85,16 +85,12 @@ module Grant::Query::Batches(Model)
     end
     return [] of Model if ids.empty?
 
-    unique = ids.uniq
-    found = Hash(String, Model).new
-    where({Model.primary_name.to_s => unique}).select.each { |record| found[record.primary_key_value.to_s] = record }
-    missing = unique.reject { |id| found.has_key?(id.to_s) }
-    raise Grant::Querying::NotFound.new("No #{Model.name} found for #{Model.primary_name} in (#{missing.join(", ")})") unless missing.empty?
+    records, missing = found_records_by_key(ids)
+    raise Grant::Querying::NotFound.new("No #{Model.name} found for #{Model.primary_name} in (#{missing.uniq.join(", ")})") unless missing.empty?
 
     updated = [] of Model
     Model.transaction do
-      ids.each_with_index do |id, index|
-        record = found[id.to_s]
+      records.each_with_index do |record, index|
         bang ? record.update!(attributes_list[index]) : record.update(attributes_list[index])
         updated << record
       end

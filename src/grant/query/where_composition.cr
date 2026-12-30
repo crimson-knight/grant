@@ -95,7 +95,12 @@ class Grant::Query::Builder(Model)
 
     field = resolve_column_alias(field)
     {% if Model.class.has_method?(:coerce_where_value) %}
-      value = Model.coerce_where_value(field, value)
+      bound = Model.coerce_where_value(field, value)
+      if bound.nil? && !value.nil? && Model.__decimal_lookup?(field)
+        own_where_fields << {join: join, stmt: "1=0", value: nil.as(Grant::Columns::Type)}
+        return
+      end
+      value = bound
     {% end %}
     if value.is_a?(Array)
       add_array_condition_per_type(join, field, value)
@@ -278,7 +283,10 @@ class Grant::Query::Builder(Model)
     reflection = Grant::AssociationRegistry.reflection(Model.name, name) || raise Grant::AssociationNotFoundError.new(Model.name, name)
     entries = association_key_entries(value)
     foreign_key = reflection.foreign_key
-    entries.map! { |key, type| {Model.__stored_key(foreign_key, key), type} }
+    entries = entries.compact_map do |key, type|
+      bound = Model.__stored_key(foreign_key, key)
+      {bound, type} unless bound.nil? && !key.nil?
+    end
 
     if entries.empty?
       own_where_fields << {join: join, stmt: "1=0", value: nil.as(Grant::Columns::Type)}

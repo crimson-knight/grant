@@ -52,6 +52,10 @@ class Model
     value
   end
 
+  def self.__decimal_lookup?(field : String) : Bool
+    false
+  end
+
   # The stub has no decimal key either, so every key binds as given.
   def self.__stored_key(field : String, value : Grant::Columns::Type) : Grant::Columns::Type
     value

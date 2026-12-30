@@ -363,15 +363,15 @@ module Grant::Query::Finders(Model)
   private def found_records_by_key(ids : Array) : {Array(Model), Array(String)}
     return {[] of Model, [] of String} if ids.empty?
 
-    by_key = Hash(String, Model).new
+    by_key = Hash(Grant::Columns::Type, Model).new
     chain_copy.where!({Model.primary_name => ids}).select.each do |record|
-      by_key[record.primary_key_value.to_s] = record
+      by_key[Model.__key_identity(record.primary_key_value)] = record
     end
 
     ordered = [] of Model
     missing = [] of String
     ids.each do |id|
-      if record = by_key[id.to_s]?
+      if record = by_key[Model.__key_identity(id)]?
         ordered << record
       else
         missing << id.to_s

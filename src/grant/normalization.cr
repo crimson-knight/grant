@@ -99,6 +99,9 @@ module Grant::Normalization
       # The list and range paths convert each of their own operands. Convert a scalar
       # here so find_by and a named where use exactly the same operand.
       shape = Grant::Query::DecimalReading.declaration(self, field)
+      if shape.kind.fixed? && !value.is_a?(Array) && value.is_a?(Grant::Columns::Type) && __decimal_lookup?(field)
+        return shape.stored_key(value, decimal_sqlite?)
+      end
       if shape.integer_on_sqlite?
         return value if value.is_a?(Array)
         return shape.comparison(value, decimal_sqlite?) if value.is_a?(Grant::Columns::Type)
@@ -131,11 +134,37 @@ module Grant::Normalization
     # :nodoc:
     # collar: none, create, update, delete and find call it. decimal_primary_key_spec.cr checks each statement.
     def __stored_key(field : String, value : Grant::Columns::Type) : Grant::Columns::Type
-      shape = __decimal_declaration(field)
-      if shape.text_on_sqlite? && value.is_a?(Int32 | Int64)
-        return Grant::Decimal128.new(value.to_i128).rescale(shape.scale.to_i32)
-      end
-      shape.kind.fixed? ? shape.comparison(value, decimal_sqlite?) : value
+      shape = field.includes?('.') ? Grant::Query::DecimalReading.declaration(self, field) : __decimal_declaration(field)
+      shape.kind.fixed? ? shape.stored_key(value, decimal_sqlite?) : value
+    end
+
+    # Matches submitted IDs to loaded rows, including form values.
+    # :nodoc:
+    def __key_identity(value : Grant::Columns::Type) : Grant::Columns::Type
+      {% begin %}
+        {% pk = @type.instance_vars.find { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:primary] } %}
+        {% if pk && pk.type.union_types.includes?(Grant::Decimal128) %}
+          __stored_key(primary_name, value)
+        {% elsif pk && (pk.type.union_types.includes?(Int64) || pk.type.union_types.includes?(Int32)) %}
+          value.is_a?(String) ? value.to_i64? : value
+        {% elsif pk && pk.type.union_types.includes?(UUID) %}
+          value.is_a?(String) ? UUID.parse?(value) : value
+        {% else %}
+          value
+        {% end %}
+      {% end %}
+    end
+
+    # Keeps the strict comparison contract of ordinary narrow amount columns.
+    # :nodoc:
+    def __decimal_lookup?(field : String) : Bool
+      shape = Grant::Query::DecimalReading.declaration(self, field)
+      return false unless shape.kind.fixed?
+      return true if shape.text_on_sqlite?
+      qualifier, _, column = field.rpartition('.')
+      model = qualifier.empty? || qualifier == table_name ? self : Grant::Query::JoinedColumns.model_for(name, qualifier)
+      return false unless model
+      column == model.primary_name || Grant::AssociationRegistry.key_column?(model.name, column)
     end
 
     private def decimal_sqlite? : Bool
@@ -155,6 +184,13 @@ module Grant::Normalization
     # ```
     def coerce_exact_decimal_value(field : String, value)
       shape = Grant::Query::DecimalReading.declaration(self, field)
+      if value.is_a?(Array) && shape.kind.fixed? && __decimal_lookup?(field)
+        on_sqlite = decimal_sqlite?
+        if shape.integer_on_sqlite? && on_sqlite
+          return value.compact_map { |item| shape.stored_key(item, true).as?(Int64) if item.is_a?(Grant::Columns::Type) }
+        end
+        return value.compact_map { |item| shape.stored_key(item, on_sqlite).as?(String) if item.is_a?(Grant::Columns::Type) }
+      end
       if shape.integer_on_sqlite?
         on_sqlite = decimal_sqlite?
         if value.is_a?(Array)
