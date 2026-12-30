@@ -31,16 +31,16 @@ module Grant::SQLiteEngine::Query
     end
 
     # The rows of one function for one argument.
-    def self.rows(name : String, argument : String, session : Session) : Array(Array(Value))
+    def self.rows(name : String, argument : String, session : Session, schema : String? = nil) : Array(Array(Value))
       case name
       when "pragma_table_info", "pragma_table_xinfo"
-        table_info(argument, session, extended: name == "pragma_table_xinfo")
+        table_info(argument, session, schema, extended: name == "pragma_table_xinfo")
       when "pragma_index_list"
         index_list(argument, session)
       when "pragma_index_info", "pragma_index_xinfo"
         index_info(argument, session, extended: name == "pragma_index_xinfo")
       when "pragma_foreign_key_list"
-        foreign_key_list(argument, session)
+        foreign_key_list(argument, session, schema)
       when "pragma_database_list"
         session.database_list_rows
       when "pragma_table_list"
@@ -56,8 +56,8 @@ module Grant::SQLiteEngine::Query
       SQL::Parser.parse_schema(sql).as?(SQL::CreateTable)
     end
 
-    private def self.table_info(name : String, session : Session, extended : Bool) : Array(Array(Value))
-      table = session.table(name)
+    private def self.table_info(name : String, session : Session, schema : String?, extended : Bool) : Array(Array(Value))
+      table = session.table(name, schema)
       return [] of Array(Value) unless table
       syntax = create_table(table)
       return [] of Array(Value) unless syntax
@@ -234,8 +234,8 @@ module Grant::SQLiteEngine::Query
       rows
     end
 
-    private def self.foreign_key_list(name : String, session : Session) : Array(Array(Value))
-      table = session.table(name)
+    private def self.foreign_key_list(name : String, session : Session, schema : String?) : Array(Array(Value))
+      table = session.table(name, schema)
       return [] of Array(Value) unless table
       syntax = create_table(table)
       return [] of Array(Value) unless syntax

@@ -1,6 +1,11 @@
 require "./strict_annotations"
 
 module Grant
+  # Raised before Grant and crystal-db can start transactions on the same
+  # connection. Use `Model.transaction` for the whole block, including raw SQL.
+  class TransactionConflictError < Grant::ErrorBase
+  end
+
   # Raised when `isolation:` is passed to a transaction that would join or
   # nest inside an already-open transaction on the same connection. The
   # isolation level can only be chosen when the real transaction begins; use
@@ -13,6 +18,20 @@ module Grant
 end
 
 module Grant::Transaction
+  # The manager asking to start a transaction. Settlement starts neither.
+  # :nodoc:
+  enum Start : UInt8
+    None
+    Model
+    Driver
+
+    # Refuses only the other manager. Each manager handles its own nesting.
+    # collar: none, DB::Connection#grant_check_transaction! calls this internal rule. The 35 cases in transaction_conflict_spec.cr exercise it directly.
+    def conflicts_with?(driver_open : Bool, grant_open : Bool) : Bool
+      (model? && driver_open) || (driver? && grant_open)
+    end
+  end
+
   # Raise this inside a `transaction` block to roll the transaction back without
   # propagating an error past the block. The block returns normally and any
   # `after_rollback` callbacks fire.
@@ -233,6 +252,7 @@ module Grant::Transaction
 
     def initialize(@connection : DB::Connection, @options : Options, @adapter : Grant::Adapter::Base)
       @joinable = @options.joinable
+      @connection.grant_transaction_reserved = true
     end
 
     # The transaction's connection. Asking for it means a statement is about to
@@ -274,6 +294,7 @@ module Grant::Transaction
 
     @[TypeOnce]
     def close : Nil
+      @connection.grant_transaction_reserved = false
       @open = false
     end
 
@@ -908,7 +929,12 @@ module Grant::Transaction
 
   @[TypeOnce]
   private def self.open_real(conn : DB::Connection, adapter : Grant::Adapter::Base, options : Options) : TransactionState
-    execute_begin(conn, adapter, options) unless options.lazy_begin
+    if options.lazy_begin
+      # A save can run application callbacks before its first statement.
+      conn.grant_check_transaction!(:model)
+    else
+      execute_begin(conn, adapter, options)
+    end
     state = TransactionState.new(conn, options, adapter)
     state.defer_begin! if options.lazy_begin
     fiber_stack.push(state)
@@ -1074,6 +1100,7 @@ module Grant::Transaction
 
   @[TypeOnce]
   private def self.execute_begin(conn : DB::Connection, adapter : Grant::Adapter::Base, options : Options) : Nil
+    conn.grant_check_transaction!(:model)
     begin_statements(adapter, options).each { |statement| execute_control(conn, adapter, statement) }
     conn.grant_enter_transaction
   end
