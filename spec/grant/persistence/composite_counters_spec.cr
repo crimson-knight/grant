@@ -133,6 +133,27 @@ describe "Counters on a composite key" do
       CounterLine.find!({2, "a"}).n.should eq(5)
     end
 
+    it "fits one below and at the adapter bind limit and splits one past it" do
+      # Two reserved binds (n and seen_at), then two per key.
+      capacity = CURRENT_ADAPTER == "mysql" ? 32_766_u16 : 16_382_u16
+      previous = Grant.settings.in_clause_limit
+      begin
+        Grant.settings.in_clause_limit = 40_000
+        [capacity - 1, capacity, capacity + 1].each do |length|
+          keys = Array.new(length) { |index| {index.to_i64 + 1, "a"} }
+          keys[length - 1] = {1_i64, "b"}
+          statements = capture_statements do
+            CounterLine.update_counters(keys, {:n => 1}, touch: :seen_at).should eq(3)
+          end
+          statements.size.should eq(length > capacity ? 2 : 1)
+        end
+        CounterLine.find!({1, "b"}).n.should eq(8)
+        CounterLine.find!({2, "b"}).n.should eq(5)
+      ensure
+        Grant.settings.in_clause_limit = previous
+      end
+    end
+
     context "at the boundary of an empty list" do
       it "returns zero without sending a statement" do
         keys = [] of Tuple(Int32, String)
