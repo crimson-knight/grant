@@ -197,14 +197,14 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
     same "keeps the last value through a view", VIEW, "INSERT INTO b VALUES (0, 0)", "UPDATE v SET x = 1, x = 2", "SELECT * FROM b"
   end
 
-  describe "InsertPlan.stored_sources" do
+  describe ".stored_sources" do
     # Each step appends one of three positions, through width five. The rowid
-    # is absent, hidden (-1) or an INTEGER PRIMARY KEY (0).
+    # is hidden (-1) or an INTEGER PRIMARY KEY (0).
     it "gives the first slot of a column and the last slot of the rowid, for every list" do
       cases = 0_u16
       (0_u8..5_u8).each do |width|
         [-1, 0, 1].each_repeated_permutation(width) do |positions|
-          {nil, -1, 0}.each do |rowid|
+          {-1, 0}.each do |rowid|
             stored = Repeated405::Query::InsertPlan.stored_sources(positions, rowid)
             stored.keys.sort!.should eq(positions.uniq.sort!)
             stored.each do |position, source|
@@ -215,7 +215,7 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
           end
         end
       end
-      cases.should eq(1092)
+      cases.should eq(728)
     end
 
     it "keeps the first of a column and the last of the rowid" do
@@ -230,20 +230,44 @@ describe "SQLite engine: an INSERT that names a column twice, against C SQLite (
 
     context "just past the boundary: one position twice" do
       it "leaves the later slot out" do
-        Repeated405::Query::InsertPlan.stored_sources([1, 1], nil).should eq({1 => 0})
+        stored = Repeated405::Query::InsertPlan.stored_sources([1, 1], -1)
+        stored.values.should_not contain(1)
+        stored.should eq({1 => 0})
       end
     end
   end
 
-  describe "ViewWritePlan#write_rows" do
-    same "gives NEW the first value", VIEW, "INSERT INTO v(y, x, Y) VALUES (1, 2, 3)", "SELECT * FROM b"
+  describe "#write_rows" do
+    rows = ->(insert : String) do
+      ReplaceDifferential.with_pair do |pair|
+        VIEW.each { |sql| pair.step(sql).should be_nil }
+        reference = pair.c_step(insert).outcome.error
+        engine = pair.engine_step(insert).outcome.error
+        engine.should eq(reference)
+        read = "SELECT x, y FROM b"
+        stored = pair.engine_step(read).outcome.list_of_rows
+        stored.should eq(pair.c_step(read).outcome.list_of_rows)
+        {engine, stored}
+      end
+    end
+
+    it "gives NEW the first value" do
+      rows.call("INSERT INTO v(y, x, Y) VALUES (1, 2, 3)").should eq({nil, [[2, 1]]})
+    end
 
     context "at the boundary: each column once" do
-      same "gives NEW each value", VIEW, "INSERT INTO v(y, x) VALUES (1, 2)", "SELECT * FROM b"
+      it "gives NEW each value" do
+        rows.call("INSERT INTO v(y, x) VALUES (1, 2)").should eq({nil, [[2, 1]]})
+      end
     end
 
     context "just past the boundary: more values than names" do
-      refused "refuses the row", "3 values for 2 columns", VIEW, "INSERT INTO v(x, x) VALUES (1, 2, 3)"
+      it "refuses the row" do
+        error, stored = rows.call("INSERT INTO v(x, x) VALUES (1, 2, 3)")
+        error.should_not be_nil
+        error.should eq("3 values for 2 columns")
+        stored.should be_empty
+      end
     end
   end
 end

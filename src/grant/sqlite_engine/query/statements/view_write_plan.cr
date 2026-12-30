@@ -40,8 +40,7 @@ module Grant::SQLiteEngine::Query
     # The rows to write: the source of an INSERT, or for UPDATE and DELETE
     # the view's rows the WHERE selects, each followed by the SET values.
     @rows : CompiledSelect?
-    # Per source column (INSERT) or SET value (UPDATE), the view column it
-    # fills.
+    # For each SET value of an UPDATE, the view column it fills.
     @list_of_positions = [] of Int32
     # The source column whose value each view column gets from an INSERT.
     @stored_sources = {} of Int32 => UInt32
@@ -141,7 +140,8 @@ module Grant::SQLiteEngine::Query
       if statement.columns && supplied != positions.size
         raise SQLError.new("#{supplied} values for #{positions.size} columns")
       end
-      @stored_sources = InsertPlan.stored_sources(positions, rowid: nil)
+      # No view column is a rowid, so no position is -1.
+      @stored_sources = InsertPlan.stored_sources(positions, rowid: -1)
       @rows = compiled
     end
 

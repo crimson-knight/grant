@@ -19,8 +19,9 @@ module Grant::SQLiteEngine::Query
 
     # The source column whose value each table position stores, when the
     # source columns fill *list_of_positions*. A position named more than
-    # once stores its first value; the rowid, at position *rowid*, its last.
-    def self.stored_sources(list_of_positions : Array(Int32), rowid : Int32?) : Hash(Int32, UInt32)
+    # once stores its first value; the rowid, at position *rowid* (-1 when no
+    # column holds it), its last.
+    def self.stored_sources(list_of_positions : Array(Int32), rowid : Int32) : Hash(Int32, UInt32)
       stored = {} of Int32 => UInt32
       list_of_positions.each_with_index do |position, index|
         stored[position] = index.to_u32 if position == rowid || !stored.has_key?(position)
