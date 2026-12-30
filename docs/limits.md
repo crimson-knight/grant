@@ -130,8 +130,8 @@ already exists`.
 | Rule | Source | Spec |
 |---|---|---|
 | POSIX identity and final close | `src/grant/sqlite_engine/file_system.cr:466-481, :519-530, :630-635, :927-963`, `src/grant/sqlite_engine/byte_source.cr:40-60, :89-97` | `spec/grant/sqlite_engine/file_identity_spec.cr:82-241`, `spec/support/sqlite_engine/shared_lock_walk.cr:29-593`, `spec/grant/sqlite_engine/shared_log_processes_spec.cr:318-420, :531-546` |
-| Empty main database on FAT and exFAT | `src/grant/sqlite_engine/pager.cr:246`, `src/grant/sqlite_engine/file_system.cr:85-89, :136-140, :433-440, :532-564`, `src/grant/sqlite_engine/query/statements/vacuum_into_plan.cr:50-81` | `spec/grant/sqlite_engine/file_identity_spec.cr:24-79`, `spec/grant/sqlite_engine/shared_log_processes_spec.cr:442-528` |
-| WAL visibility through two names | `src/grant/sqlite_engine/write_ahead_log.cr:169-199, :263-277, :868-884`, `src/grant/sqlite_engine/shared_memory.cr:173-198, :310-327`, `src/grant/sqlite_engine/pager.cr:455-475` | `spec/grant/sqlite_engine/shared_log_processes_spec.cr:223-305, :318-351, :422-440` |
+| Empty main database on FAT and exFAT | `src/grant/sqlite_engine/pager.cr:246`, `src/grant/sqlite_engine/file_system.cr:85-89, :136-140, :433-440, :532-564`, `src/grant/sqlite_engine/query/statements/vacuum_into_plan.cr:57-88` | `spec/grant/sqlite_engine/file_identity_spec.cr:24-79`, `spec/grant/sqlite_engine/shared_log_processes_spec.cr:442-528` |
+| WAL visibility through two names | `src/grant/sqlite_engine/write_ahead_log.cr:169-199, :263-277, :866-882`, `src/grant/sqlite_engine/shared_memory.cr:173-198, :310-327`, `src/grant/sqlite_engine/pager.cr:455-475` | `spec/grant/sqlite_engine/shared_log_processes_spec.cr:223-305, :318-351, :422-440` |
 
 ### Automatic rowids (#391)
 
