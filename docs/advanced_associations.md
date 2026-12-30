@@ -391,18 +391,37 @@ For large associations, consider:
 
 ### Circular Dependencies
 
-Be careful with bidirectional autosave:
+A publisher can hold a book that belongs to that publisher. With autosave
+on the book's `belongs_to`, saving either record stores both and links them.
+The same rule applies to `has_one`, a self-reference and a circle of three.
 
-```crystal
-# This can cause infinite loops
-class User < Grant::Base
-  has_one :profile, autosave: true
-end
+Each call to `valid?`, `save` or `save!` checks each record reached by
+validation once. When two paths reach an invalid record, the first path
+reports its errors. Validation and a refused save leave the rows unchanged.
+Correct the record and call again to check it afresh.
 
-class Profile < Grant::Base
-  belongs_to :user, autosave: true
-end
-```
+In a circle, `valid?` and `save` return `false` for an invalid record, and
+`save!` raises `Grant::RecordInvalid`. This also holds with the default options,
+where a `has_one` or `belongs_to` partner is first checked when it is saved.
+Outside of a circle that late refusal is an exception, from `save` too: with
+three new records in a row, an invalid last one raises
+`Grant::RecordInvalid`. With `validate: true` on each association of the row it
+is checked first, and `save` returns `false`.
+
+A new record gets one row. A generated key can require a later update to
+complete a link, as when a record belongs to itself. A callback that changes
+a stored record can also require another write.
+
+A child that is saved together with its parent takes the parent's key:
+
+| The parent when the call starts | A foreign key set by hand | An empty foreign key |
+| --- | --- | --- |
+| New | gives way to the parent | is filled |
+| Changed, with `autosave: true` | gives way to the parent | is filled |
+| Nothing to save | stays | stays empty, unless the call saves the parent for another reason |
+
+It makes no difference which of the two records is saved. In a circle, a
+required parent whose `primary_key:` column is still empty counts as missing.
 
 ## Testing Associations
 
