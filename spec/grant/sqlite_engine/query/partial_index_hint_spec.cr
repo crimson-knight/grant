@@ -111,7 +111,7 @@ describe "INDEXED BY a partial index, next to C" do
     next
   end
 
-  ["k = 1", "k = 9", "b = 1", "k IS 1", "k IS NULL", "k IS NOT NULL", "k = 1 OR b = 2"].each do |condition|
+  ["k", "k = 1", "k = 9", "b = 1", "k IS 1", "k IS NULL", "k IS NOT NULL", "k = 1 OR b = 2"].each do |condition|
     it "refuses an index WHERE k > 5 for #{condition}" do
       Fixture.differences(Fixture::ABOVE_FIVE, Fixture.three_statements("WHERE #{condition}"), Fixture::REFUSED).should be_empty
     end
@@ -164,7 +164,7 @@ describe "INDEXED BY a partial index, next to C" do
     setup = ["CREATE TABLE t(k INTEGER PRIMARY KEY, b)", "CREATE INDEX i ON t(b) WHERE k > 5",
              "CREATE INDEX by_rowid ON t(b) WHERE rowid > 5", Fixture::ISSUE_ROWS]
     Fixture.differences(setup, ["SELECT b FROM t INDEXED BY i WHERE rowid > 5", "SELECT b FROM t INDEXED BY by_rowid WHERE k > 5"], Fixture::RUNS).should be_empty
-    Fixture.differences(setup, ["SELECT b FROM t INDEXED BY i WHERE rowid = 9", "SELECT b FROM t INDEXED BY by_rowid WHERE b = 2"], Fixture::REFUSED).should be_empty
+    Fixture.differences(setup, ["SELECT b FROM t INDEXED BY i WHERE rowid", "SELECT b FROM t INDEXED BY i WHERE rowid = 9", "SELECT b FROM t INDEXED BY by_rowid WHERE b = 2"], Fixture::REFUSED).should be_empty
   end
 
   it "takes a condition that a query around the hinted one hands in" do
@@ -204,26 +204,27 @@ describe "INDEXED BY a partial index, next to C" do
 
   # Terms whose proof Grant leaves to C keep running.
   {
-    "length(k) > 1"          => "length(k) > 1",
-    "k IN (1, 9)"            => "k IN (1, 9)",
-    "k BETWEEN 1 AND 9"      => "k BETWEEN 1 AND 9",
-    "length(k) IS NOT NULL"  => "length(k) IS NOT NULL",
-    "k + 1 IS NOT NULL"      => "k + 1 IS NOT NULL",
-    "k + 1 IS NULL OR k = 9" => "k = 9 AND b = 2",
-    "k + 1 IS NULL"          => "k + 1 IS NULL",
-    "k + 1 > 5"              => "k + 1 > 5",
-    "k = X'01'"              => "k = X'01'",
-    "rowid > 1"              => "1 < rowid",
-    "k = 0x9"                => "k = 9",
-    "k > -5"                 => "k > -5",
-    "k = TRUE"               => "k = TRUE",
-    "k > b"                  => "k > b",
-    "k = 1 OR k = 9"         => "k = 1 OR k = 9",
-    "k = 'a'"                => "k = 'a'",
-    "k > 1.5"                => "k > 1.5",
-    "k = 9"                  => "(k, b) = (9, 2)",
-    "k > 1"                  => "EXISTS (SELECT 1 FROM t AS o WHERE t.k > 1)",
-    "k >= 5"                 => "k = 5 OR k > 5",
+    "length(k) > 1"           => "length(k) > 1",
+    "k IN (1, 9)"             => "k IN (1, 9)",
+    "k BETWEEN 1 AND 9"       => "k BETWEEN 1 AND 9",
+    "length(k) IS NOT NULL"   => "length(k) IS NOT NULL",
+    "k + 1 IS NOT NULL"       => "k + 1 IS NOT NULL",
+    "k + 1 IS NULL OR k = 9"  => "k = 9 AND b = 2",
+    "k + 1 IS NULL"           => "k + 1 IS NULL",
+    "k + 1 > 5"               => "k + 1 > 5",
+    "k = X'01'"               => "k = X'01'",
+    "rowid > 1"               => "1 < rowid",
+    "k = 0x9"                 => "k = 9",
+    "k > -5"                  => "k > -5",
+    "k = TRUE"                => "k = TRUE",
+    "k < 9999999999999999999" => "k < 9999999999999999999",
+    "k > b"                   => "k > b",
+    "k = 1 OR k = 9"          => "k = 1 OR k = 9",
+    "k = 'a'"                 => "k = 'a'",
+    "k > 1.5"                 => "k > 1.5",
+    "k = 9"                   => "(k, b) = (9, 2)",
+    "k > 1"                   => "EXISTS (SELECT 1 FROM t AS o WHERE t.k > 1)",
+    "k >= 5"                  => "k = 5 OR k > 5",
   }.each do |index_where, condition|
     it "runs with an index WHERE #{index_where} for #{condition}" do
       setup = ["CREATE TABLE t(k, b)", "CREATE INDEX i ON t(k) WHERE #{index_where}", Fixture::ISSUE_ROWS]
