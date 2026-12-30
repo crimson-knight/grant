@@ -136,13 +136,11 @@ module Grant::Query::Finders(Model)
     @create_with_defaults = merged
   end
 
-  # Scope attributes overlaid with `create_with` defaults.
-  private def attributes_for_new_record : Hash(String, Grant::Columns::Type)
-    attrs = scope_attributes
-    if defaults = @create_with_defaults
-      attrs.merge!(defaults)
-    end
-    attrs
+  # The attributes *named* by the scope, overlaid with `create_with` defaults.
+  # collar: none, run_build and the inherited scope call it. decimal_condition_spec.cr checks both sources.
+  private def attributes_for_new_record(named : Hash(String, Grant::Columns::Type) = scope_attributes) : Hash(String, Grant::Columns::Type)
+    defaults = @create_with_defaults
+    defaults ? named.merge(defaults) : named
   end
 
   {% for name in %w[build create create! find_or_create_by find_or_create_by! find_or_initialize_by create_or_find_by create_or_find_by! first_or_create first_or_create! first_or_initialize] %}
@@ -193,8 +191,7 @@ module Grant::Query::Finders(Model)
   private def run_build(attrs : Grant::ModelArgs, block : Proc(Model, Nil)?) : Model
     merged = Grant::ModelArgs.new
     named = scope_attributes
-    named.each { |key, value| merged[key] = value }
-    @create_with_defaults.try &.each { |key, value| merged[key] = value }
+    attributes_for_new_record(named).each { |key, value| merged[key] = value }
     attrs.each { |key, value| merged[key.to_s] = value }
     named.each { |key, value| Model.__check_creation_amount(key, value) if merged[key]? == value }
 

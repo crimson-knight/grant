@@ -266,12 +266,12 @@ describe "an amount that only the owner's column can hold" do
           scope.create({ "{{ column.id }}" => text } of Symbol | String => Grant::Columns::Type),
           scope.first_or_create({{ column.id }}: text),
           scope.first_or_initialize({{ column.id }}: text),
-          scope.create_with({{ column.id }}: text).create,
-          scope.create_with({{ column.id }}: text).first_or_create,
+          scope.create_with({{ column.id }}: text).create(id: 91_i64),
+          scope.create_with({{ column.id }}: text).first_or_create(id: 91_i64),
           scope.find_or_create_by({{ column.id }}: text),
           scope.find_or_initialize_by({{ column.id }}: text),
           scope.create_or_find_by({{ column.id }}: text),
-          scope.where({{ column.id }}: text).create,
+          scope.where({{ column.id }}: text).create(id: 91_i64),
           CoarseChild.find_or_create_by(id: 91_i64, {{ column.id }}: text),
           CoarseChild.find_or_initialize_by(id: 91_i64, {{ column.id }}: text),
           CoarseChild.create(id: 91_i64, {{ column.id }}: text),
@@ -286,7 +286,7 @@ describe "an amount that only the owner's column can hold" do
         expect_raises(Grant::RecordInvalid, reason) { CoarseChild.find_or_create_by!(id: 91_i64, {{ column.id }}: text) }
       end
       CoarseChild.where(id: 91_i64).create({{ column.id }}: amount).errors.size.should eq(1)
-      CoarseChild.where(id: 91_i64).create_with({{ column.id }}: amount).create.errors.size.should eq(1)
+      CoarseChild.create_with({{ column.id }}: amount).create(id: 91_i64).errors.size.should eq(1)
       expect_raises(Grant::Decimal128::InexactError) { CoarseChild.where(id: 91_i64).find_or_create_by({{ column.id }}: amount) }
       expect_raises(Grant::Decimal128::InexactError) { CoarseChild.where({{ column.id }}: amount).create(id: 91_i64) }
       CoarseChild.order(:id).ids.should eq([1, 2, 3])
