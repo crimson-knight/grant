@@ -268,6 +268,21 @@ module Grant::NestedAttributes
         @_{{assoc_name.id}}_nested_parent_saved_key = read_attribute({{ relationship[:foreign_key].id.stringify }})
       end
 
+      # The key of a new owner ends the error of a missing parent. It can come
+      # while this record waits in its own save, after the check above.
+      private def _autosave_linked : Nil
+        {% if @type.methods.any? { |candidate| candidate.name == "_autosave_linked" } %}
+          previous_def
+        {% else %}
+          super
+        {% end %}
+        return unless error = @_{{assoc_name.id}}_nested_parent_error
+        _forget_nested_{{assoc_name.id}}_error_if_replaced
+        return if @_{{assoc_name.id}}_nested_parent_error
+        # A save that is rolled back takes the key back, and the error returns.
+        Grant::Transaction.enlist_record_rollback_action(Proc(Nil).new { @_{{assoc_name.id}}_nested_parent_error = error })
+      end
+
       # Ends the error of a missing parent once the caller gave the foreign key
       # another value.
       private def _forget_nested_{{assoc_name.id}}_error_if_replaced : Nil
