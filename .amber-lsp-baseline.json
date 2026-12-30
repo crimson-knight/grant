@@ -667,9 +667,6 @@
     "src/grant/model_name.cr": {
       "library/public-method-has-spec": 2
     },
-    "src/grant/nested_attributes.cr": {
-      "library/public-return-type": 1
-    },
     "src/grant/normalization.cr": {
       "library/public-return-type": 2
     },
