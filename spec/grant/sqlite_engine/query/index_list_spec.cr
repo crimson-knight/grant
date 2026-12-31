@@ -6,6 +6,9 @@ require "../../../support/sqlite_engine/query_oracle"
 # An IN list searches an index for each of its values. Every statement runs on
 # C SQLite as well: the same rows, and in the same order where one is asked for.
 module IndexListFixture
+  # Stops a search that never ends, so its example fails.
+  MOST_READS = 1_000_000
+
   ROWS  = 2_000
   SETUP = <<-SQL
     CREATE TABLE amounts (id INTEGER PRIMARY KEY, code TEXT, shop INTEGER, name TEXT COLLATE NOCASE, n NUMERIC, note TEXT);
@@ -243,7 +246,7 @@ describe "an IN list on an indexed column of Grant's SQLite engine" do
   IndexListFixture::QUERIES.each do |(sql, parameters, most)|
     it "answers #{sql} as C SQLite does#{", reading at most #{most} rows and entries" if most}" do
       read = 0
-      session.progress_handler(1) { (read += 1) < 0 }
+      session.progress_handler(1) { (read += 1) > IndexListFixture::MOST_READS }
       actual = SQLiteQueryOracle.engine_query(session, sql, parameters)
       session.clear_progress_handler
       SQLiteQueryOracle.difference(oracle.query(sql, parameters), actual, sql.includes?("ORDER BY")).should be_nil
@@ -329,7 +332,7 @@ describe "each kind of statement with a list, on Grant's SQLite engine" do
   # collar: none, a local block that counts what one statement reads.
   counted = ->(sql : String) do
     read = 0_u32
-    session.progress_handler(1) { (read += 1) < 0 }
+    session.progress_handler(1) { (read += 1) > IndexListFixture::MOST_READS }
     answer = SQLiteQueryOracle.engine_query(session, sql)
     session.clear_progress_handler
     {answer, read}
@@ -462,7 +465,7 @@ describe "each kind of statement with a list, on Grant's SQLite engine" do
       list_of_reads = Array.new(3) do
         query.reset
         read = 0_u32
-        session.progress_handler(1) { (read += 1) < 0 }
+        session.progress_handler(1) { (read += 1) > IndexListFixture::MOST_READS }
         while query.step
         end
         session.clear_progress_handler
@@ -550,5 +553,284 @@ describe "each kind of statement with a list, on Grant's SQLite engine" do
       {answer.error, answer.list_of_rows.size}.should eq({nil, 0})
       (least..most).should contain(read)
     end
+  end
+end
+
+# What a statement with a list can meet, each axis declared once. The examples
+# cross them, for a fault sits where two of them meet: a row of the outer table
+# that changes and a write, or a value of the list on a strict bound.
+module IndexListAxes
+  SETUP = <<-SQL
+    CREATE TABLE items (id INTEGER PRIMARY KEY, status TEXT, shop INTEGER, kind INTEGER, code TEXT, owner TEXT, name TEXT, note TEXT);
+    CREATE INDEX items_status ON items (status);
+    CREATE INDEX items_kind ON items (shop, kind);
+    CREATE UNIQUE INDEX items_code ON items (code);
+    CREATE INDEX items_owner ON items (owner, note);
+    WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 1200)
+    INSERT INTO items SELECT i * 2, CASE WHEN i % 10 = 0 THEN 'void' WHEN i % 10 < 5 THEN 'open' ELSE 'closed' END, i % 3 + 1, i % 20,
+      'c' || i, 'owner' || (i % 100), 'name' || i, 'note' || (i % 7) FROM c;
+    CREATE TABLE ranges (id INTEGER PRIMARY KEY, low INTEGER, high INTEGER);
+    INSERT INTO ranges VALUES (1, 1, 600), (2, 801, 860), (3, 1001, 2200), (4, 50, 40);
+    CREATE TABLE pair (id INTEGER PRIMARY KEY);
+    INSERT INTO pair VALUES (1), (2);
+    CREATE TABLE heavy (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER, pad TEXT);
+    CREATE INDEX heavy_b ON heavy (b);
+    CREATE INDEX heavy_ab ON heavy (a, b);
+    CREATE INDEX heavy_c ON heavy (c DESC);
+    WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 700)
+    INSERT INTO heavy SELECT i, 1, CASE WHEN i % 100 < 10 THEN i % 100 WHEN i % 2 = 0 THEN 3 ELSE 5 END, 0, 'pad' FROM c;
+    UPDATE heavy SET c = b;
+    CREATE TABLE stops (id INTEGER PRIMARY KEY, at INTEGER);
+    WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 80)
+    INSERT INTO stops SELECT i, CASE WHEN i % 4 = 1 THEN 256 ELSE 1 END FROM c;
+    CREATE TABLE few (id INTEGER PRIMARY KEY, kind INTEGER, area INTEGER);
+    CREATE INDEX few_kind ON few (kind);
+    CREATE INDEX few_area ON few (area);
+    CREATE INDEX few_both ON few (kind, area);
+    INSERT INTO few SELECT id / 2, (id / 2) % 16, 1 FROM items WHERE id <= 500;
+    CREATE TABLE spaced (id INTEGER PRIMARY KEY, fourth INTEGER, rarer INTEGER);
+    CREATE INDEX spaced_fourth ON spaced (fourth);
+    CREATE INDEX spaced_rarer ON spaced (rarer);
+    WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 6500)
+    INSERT INTO spaced SELECT i, i % 4 = 0, i % 65 % 4 = 0 AND i % 65 > 0 FROM c;
+    SQL
+
+  # Each search with its condition for one row `r` of `ranges`. The first range
+  # of *merged* ends inside a stretch that the scan reads (its first stretch comes
+  # after 256 matches), the second while the search gives the rows, and the third
+  # goes from the search to the scan and back. *gathered in turns* ends its first
+  # two ranges in the search, after rows of the plain plan; *gathered at once*
+  # reads its few whole keys before the plain plan. *along* has no scan to change to.
+  SEARCHES = {
+    "merged"            => "o.status IN ('open', 'closed') AND o.id BETWEEN r.low AND r.high",
+    "along"             => "o.shop = r.id AND o.kind IN (4, 9, 14, 17)",
+    "gathered in turns" => "o.owner IN ('owner25', 'owner41', 'owner43') AND o.id BETWEEN r.low AND r.high",
+    "gathered at once"  => "o.shop = r.id AND o.code IN ('c3', 'c4', 'c5', 'c40', 'c41', 'c42', 'c401', 'c402', 'c403', 'c1001', 'c1002', 'c1003')",
+  }
+
+  # Where the searched table stands. Behind a third table the read stands on one
+  # row for two steps. The subquery stops at its first row, at a later one (for
+  # *merged* inside a stretch) or finds none, and runs again for the next row.
+  PLACES = {
+    "a single table"                            => "SELECT o.id, 3, o.name, o.code FROM items o WHERE THIRD_RANGE",
+    "an inner table"                            => "SELECT o.id, r.id, o.name, o.code FROM ranges r CROSS JOIN items o WHERE CONDITION",
+    "an inner table with a third one behind it" => "SELECT o.id, r.id, o.name, o.code, p.id FROM ranges r CROSS JOIN items o CROSS JOIN pair p WHERE CONDITION",
+    "a subquery that stops at its first row"    => "SELECT (SELECT o.id FROM items o WHERE CONDITION LIMIT 1), r.id, p.id FROM ranges r CROSS JOIN pair p",
+    "a subquery that stops at a later row"      => "SELECT (SELECT o.id FROM items o WHERE CONDITION LIMIT 1 OFFSET 258), r.id, p.id FROM ranges r CROSS JOIN pair p",
+    "a subquery that reads to the end"          => "SELECT (SELECT max(o.id) FROM items o WHERE CONDITION), r.id, p.id FROM ranges r CROSS JOIN pair p",
+  }
+
+  # What is written after which row of the answer: here nothing.
+  NO_WRITE = {} of UInt32 => String
+
+  # What happens while the read stands on the row whose id is ROW; without a
+  # write each statement runs once before them.
+  WRITES = {
+    "a row outside the answer"      => "UPDATE items SET note = 'new' WHERE id = 2400",
+    "the row it stands on"          => "UPDATE items SET name = 'new' WHERE id = ROW",
+    "the row it stands on, deleted" => "DELETE FROM items WHERE id = ROW",
+    "a row ahead"                   => "INSERT INTO items SELECT id + 1, status, shop, kind, NULL, owner, 'ahead', note FROM items WHERE id = ROW",
+    "rows ahead, deleted"           => "DELETE FROM items WHERE id > ROW AND id < ROW + 8",
+    "a row behind"                  => "INSERT INTO items SELECT id - 1, status, shop, kind, NULL, owner, 'behind', note FROM items WHERE id = ROW",
+    "rows behind, deleted"          => "DELETE FROM items WHERE id < ROW AND id > ROW - 8",
+    "a rollback"                    => "ROLLBACK",
+    "a rollback of a new table"     => "SAVEPOINT s; CREATE TABLE added (x); ROLLBACK TO s",
+  }
+
+  # Bounds on the list's own column. The list is (1, 3, 5, 8); 3 and 5 have 300
+  # rows each, so a search that enters a group past its bound reads far too much.
+  # 2 and 4 have rows but are absent from the list.
+  LOW_BOUNDS  = {"", ">= 3", "> 3", ">= 2", "> 2", "> 3.0", "> '3'", "> 8"}
+  HIGH_BOUNDS = {"", "<= 5", "< 5", "<= 4", "< 4", "< 5.0", "< 1"}
+  # The first key column, one behind an equality, and one that lies descending.
+  BOUNDED = { {"b", "1"}, {"b", "a = 1"}, {"c", "1"} }
+  ORDERS  = {"", "ORDER BY COLUMN", "ORDER BY COLUMN DESC"}
+
+  def self.statement(place : String, search : String) : String
+    condition = SEARCHES[search]
+    third = condition.gsub("r.low", "1001").gsub("r.high", "2200").gsub("r.id", "3")
+    PLACES[place].sub("CONDITION", condition).sub("THIRD_RANGE", third)
+  end
+
+  def self.bounded(column : String, beside : String, low : String, high : String, order : String) : String
+    list_of_terms = ["#{column} IN (1, 3, 5, 8)", beside]
+    {low, high}.each { |bound| list_of_terms << "#{column} #{bound}" unless bound.empty? }
+    "SELECT id, #{column}, pad FROM heavy WHERE #{list_of_terms.join(" AND ")} #{order.sub("COLUMN", column)}"
+  end
+
+  # The rows after which a write comes: each one around the second row of the
+  # outer table, and every 61st, which meets both changes between search and scan.
+  # Each row of a short answer.
+  def self.rows_to_write_after(list_of_rows : Array(String)) : Array(UInt32)
+    return (1_u32..list_of_rows.size.to_u32).to_a if list_of_rows.size <= 40
+    outer = list_of_rows.map(&.split(",")[1])
+    second = (outer.index { |id| id != outer[0] } || 0).to_u32
+    first = second < 3 ? 1_u32 : second - 2
+    (1_u32..list_of_rows.size.to_u32).select { |row| row % 61 == 1 || first <= row <= second + 8 }
+  end
+end
+
+describe "a list search where two things meet, on Grant's SQLite engine" do
+  directory = Path[Dir.tempdir] / "grant-index-list-axes-#{Process.pid}"
+  Dir.mkdir_p(directory)
+  Spec.after_suite { FileUtils.rm_rf(directory) }
+  path = (directory / "axes.db").to_s
+  oracle = SQLiteQueryOracle::Connection.new(path)
+  if message = oracle.exec(IndexListAxes::SETUP)
+    raise "fixture setup failed: #{message}"
+  end
+  session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.open(path, read_write: true))
+
+  # collar: none, a local block that reads up to *most* rows of one statement, with
+  # a write after each row that *script* names, and counts what the read reads.
+  read_with = ->(sql : String, script : Hash(UInt32, String), most : UInt32) do
+    SQLiteQueryOracle.engine_query(session, "BEGIN").error.should be_nil
+    query = session.prepare(sql)
+    session.begin_statement_read
+    session.add_open_read(query)
+    list_of_rows = [] of String
+    read = 0_u32
+    begin
+      while list_of_rows.size < most
+        session.progress_handler(1) { (read += 1) > IndexListFixture::MOST_READS }
+        more = query.step
+        session.clear_progress_handler
+        break unless more
+        list_of_rows << query.row.join(",")
+        next unless write = script[list_of_rows.size.to_u32]?
+        write.gsub("ROW", query.row[0] || 0).split("; ").each do |statement|
+          SQLiteQueryOracle.engine_query(session, statement).error.should be_nil
+        end
+      end
+    rescue error : Grant::SQLiteEngine::SQLError
+      session.clear_progress_handler
+      list_of_rows << error.message.to_s
+    end
+    session.forget_open_read(query)
+    session.end_statement_read
+    SQLiteQueryOracle.engine_query(session, "ROLLBACK") unless script.has_value?("ROLLBACK")
+    {list_of_rows, read}
+  end
+
+  # collar: none, a local block that tells what is wrong with one statement, nil when nothing is.
+  fault_of = ->(sql : String, script : Hash(UInt32, String), most : UInt32) do
+    rows, read = read_with.call(sql, script, most)
+    plain, plain_read = read_with.call(IndexListKinds.without_search(sql), script, most)
+    different = (0...Math.max(rows.size, plain.size)).find { |index| rows[index]? != plain[index]? }
+    if different
+      "#{sql} #{script.first?}: row #{different + 1} is #{rows[different]?}, not #{plain[different]?}"
+    elsif read > IndexListKinds.most_reads(plain_read)
+      "#{sql} #{script.first?}: #{read} reads beside #{plain_read}"
+    end
+  end
+
+  IndexListAxes::SEARCHES.each_key do |search|
+    IndexListAxes::PLACES.each_key do |place|
+      it "gives the rows of the plan without a search with each kind of write, #{search} in #{place}" do
+        sql = IndexListAxes.statement(place, search)
+        rows, read = read_with.call(sql, IndexListAxes::NO_WRITE, UInt32::MAX)
+        plain, plain_read = read_with.call(IndexListKinds.without_search(sql), IndexListAxes::NO_WRITE, UInt32::MAX)
+        rows.should eq(plain)
+        rows.size.should be > 3
+        # The reads tell that a search ran.
+        read.should_not eq(plain_read)
+        read.should be <= IndexListKinds.most_reads(plain_read)
+        list_of_faults = [] of String
+        IndexListAxes::WRITES.each_value do |write|
+          IndexListAxes.rows_to_write_after(rows).each do |after|
+            fault_of.call(sql, {after => write}, after + 40).try { |fault| list_of_faults << fault }
+          end
+        end
+        list_of_faults.first(3).should be_empty
+      end
+    end
+  end
+
+  it "reads within each bound on the list's own column, strict or not, in both directions" do
+    cases = 0_u32
+    list_of_faults = [] of String
+    IndexListAxes::BOUNDED.each do |column, beside|
+      IndexListAxes::LOW_BOUNDS.each do |low|
+        IndexListAxes::HIGH_BOUNDS.each do |high|
+          IndexListAxes::ORDERS.each do |order|
+            cases += 1
+            sql = IndexListAxes.bounded(column, beside, low, high, order)
+            fault_of.call(sql, IndexListAxes::NO_WRITE, UInt32::MAX).try { |fault| list_of_faults << fault }
+            searched = SQLiteQueryOracle.engine_query(session, sql)
+            SQLiteQueryOracle.difference(oracle.query(sql), searched, !order.empty?).try { |difference| list_of_faults << "#{sql}: #{difference}" }
+          end
+        end
+      end
+    end
+    list_of_faults.first(3).should be_empty
+    cases.should eq(504)
+  end
+
+  # The strict bound starts after a write as it starts without one.
+  it "goes on within a strict bound after a write after each row" do
+    elsewhere = "UPDATE items SET note = 'new' WHERE id = 2400"
+    script = (1_u32..700_u32).to_h { |row| {row, elsewhere} }
+    IndexListAxes::BOUNDED.each do |column, beside|
+      IndexListAxes::ORDERS.each do |order|
+        fault_of.call(IndexListAxes.bounded(column, beside, "> 3", "", order), script, UInt32::MAX).should be_nil
+        fault_of.call(IndexListAxes.bounded(column, beside, "", "< 5", order), script, UInt32::MAX).should be_nil
+      end
+    end
+  end
+
+  # Each write lets the cursors of 16 keys find their places again. Rows of the
+  # plain plan pay for them first, also beside an equality on another index.
+  {"kind IN (LIST)", "kind IN (LIST) AND area = 1", "kind IN (LIST) AND id > 4", "kind IN (LIST) ORDER BY id DESC"}.each do |condition|
+    it "keeps the read limit with a write after each of 250 rows, #{condition}" do
+      sql = "SELECT id FROM few WHERE #{condition.sub("LIST", (0..15).join(", "))}"
+      {1, 2, 4}.each do |gap|
+        script = (1_u32..250_u32).select(&.divisible_by?(gap)).to_h { |row| {row, "UPDATE items SET note = 'new' WHERE id = 2400"} }
+        fault_of.call(sql, script, UInt32::MAX).should be_nil
+      end
+    end
+  end
+
+  it "goes back to the search after a write, once rows of the scan have paid for it" do
+    # 14 of 700 rows match.
+    rows, read = read_with.call("SELECT id FROM heavy WHERE b IN (1, 2)", {1_u32 => "UPDATE items SET note = 'new' WHERE id = 2400"}, UInt32::MAX)
+    rows.size.should eq(14)
+    read.should be <= 100
+  end
+
+  # Each fourth run reads 256 rows, where the matches are measured, and the ones
+  # between stop at once: they spend all that the long run has paid for.
+  it "keeps the read limit where runs that measure and runs that stop at once take turns" do
+    list = (-6..9).join(", ")
+    fault_of.call("SELECT count(*) FROM stops s WHERE EXISTS (SELECT 1 FROM heavy o WHERE o.b IN (#{list}) AND o.id >= 1 AND +o.id >= s.at)", IndexListAxes::NO_WRITE, UInt32::MAX).should be_nil
+  end
+
+  # From the match that is marked to the one that is measured lie 64 rows of
+  # `spaced`, or 65. The scan reads each row of its stretches.
+  context "at the boundary: one match in four rows" do
+    it "leaves the table to the scan" do
+      read_with.call("SELECT id FROM spaced WHERE fourth IN (1)", IndexListAxes::NO_WRITE, UInt32::MAX)[1].should be > 4_000
+    end
+  end
+
+  context "just past the boundary: 16 matches in 65 rows" do
+    it "finds each match by the index" do
+      rows, read = read_with.call("SELECT id FROM spaced WHERE rarer IN (1)", IndexListAxes::NO_WRITE, UInt32::MAX)
+      rows.size.should eq(1_600)
+      read.should_not be > 4_000
+      read.should be <= 1_900
+    end
+  end
+
+  # The second run stops in a stretch of the scan, whose test of `kind` has not
+  # decoded it, and does not read it either. The runs after it get their rows from
+  # the search and read `kind`.
+  it "reads each column of the row that a search gives after a subquery stopped on a row of the scan" do
+    sql = "SELECT (SELECT o.id || o.note || o.name || ' ' || CASE WHEN r.id = 2 THEN 'unread' ELSE o.kind END FROM items o WHERE o.status IN ('open', 'closed', 'void') AND +o.id >= r.low * (r.id = 2) AND o.kind < 90 LIMIT 1), r.id FROM ranges r"
+    rows, read = read_with.call(sql, IndexListAxes::NO_WRITE, UInt32::MAX)
+    rows.should eq(["2note1name1 1,1", "802note2name401 unread,2", "2note1name1 1,3", "2note1name1 1,4"])
+    plain, plain_read = read_with.call(IndexListKinds.without_search(sql), IndexListAxes::NO_WRITE, UInt32::MAX)
+    plain.should eq(rows)
+    read.should_not eq(plain_read)
+    read.should be <= IndexListKinds.most_reads(plain_read)
   end
 end
