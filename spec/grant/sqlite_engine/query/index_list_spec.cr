@@ -36,9 +36,9 @@ module IndexListFixture
     {"SELECT id FROM amounts WHERE code IN (?)", ["10.00"] of Value, 4},
     {"SELECT id FROM amounts WHERE code IN ('10.00')", [] of Value, 4},
     {"SELECT id FROM amounts WHERE code = ? OR code = '777' OR code = '777.0'", ["10.00"] of Value, nil},
-    {"SELECT id FROM amounts WHERE code IN ('7.00', '3.00') AND shop > 0", [] of Value, 8},
+    {"SELECT id FROM amounts WHERE code IN ('7.00', '3.00') AND shop > 0", [] of Value, 9},
     {"SELECT code FROM amounts WHERE code IN ('7.00', '30.00', '11.00')", [] of Value, 12},
-    {"SELECT id FROM amounts WHERE n IN (9, 3, 303) AND note IS NOT NULL AND shop > 100", [] of Value, 24},
+    {"SELECT id FROM amounts WHERE n IN (9, 3, 303) AND note IS NOT NULL AND shop > 100", [] of Value, 48},
     {"SELECT id FROM amounts WHERE code IN ('412.00', '101.00', '111.00') AND note = 'kept' AND shop > 100", [] of Value, 16},
     {"SELECT id FROM amounts WHERE code IN ('412.00', '1.00', '111.00') AND shop > 100 AND note = 'kept' ORDER BY name", [] of Value, 16},
     {"SELECT id FROM amounts WHERE shop = 3 AND name IN ('name3', 'name1', 'name5')", [] of Value, 24},
@@ -60,15 +60,149 @@ module IndexListFixture
     {"SELECT id FROM amounts WHERE n IN (3, '6', 9.0) AND note IS NOT NULL", [] of Value, 12},
     {"SELECT id FROM amounts WHERE n IN (3, '6', 9.0)", [] of Value, nil},
     {"SELECT id FROM amounts NOT INDEXED WHERE code IN ('9.00', '1.00')", [] of Value, nil},
-    {"SELECT id FROM amounts INDEXED BY amounts_shop WHERE shop IN (1, 2) AND code IN ('1.00')", [] of Value, 24},
+    {"SELECT id FROM amounts INDEXED BY amounts_shop WHERE shop IN (1, 2) AND code IN ('1.00')", [] of Value, 66},
     {"SELECT n FROM keyed WHERE code IN (?, '10', '10.0')", ["10.00"] of Value, 8},
     {"SELECT a.id, k.n FROM keyed k JOIN amounts a ON a.code IN (k.code, k.n) WHERE k.code = '7.00'", [] of Value, 12},
     {"SELECT id FROM amounts WHERE code IN ('1.00', '2.00') AND id > 1", [] of Value, 8},
     # The order of the index that the range reads, equal ones by rowid: 10, 3, 5.
-    {"SELECT id FROM drawn WHERE code IN ('10.00', '5.00', '3.00') AND half < 5", [] of Value, 12},
+    {"SELECT id FROM drawn WHERE code IN ('10.00', '5.00', '3.00') AND half < 5", [] of Value, 13},
     # The range reads backward by a column that no row holds.
     {"SELECT id FROM drawn WHERE code IN ('1.00', '3.00', '2.00') AND back > 5", [] of Value, nil},
     {"SELECT id, (SELECT k.n FROM keyed k WHERE k.code IN (amounts.code, 'x')) FROM amounts WHERE id IN (3, 4)", [] of Value, 16},
+  ]
+end
+
+# Every kind of statement in which a list can meet an index, on groups large
+# enough to tell a search from a scan: 6,000 rows, 1,500 for each shop, half of
+# them 'open', 60 of them 'void'.
+module IndexListKinds
+  ROWS  = 6_000
+  SETUP = <<-SQL
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT, shop INTEGER, name TEXT COLLATE NOCASE, code TEXT, owner TEXT, n NUMERIC, note TEXT);
+    CREATE INDEX orders_status ON orders (status);
+    CREATE INDEX orders_shop ON orders (shop, name);
+    CREATE UNIQUE INDEX orders_code ON orders (code);
+    CREATE INDEX orders_owner ON orders (owner, note);
+    CREATE INDEX orders_number ON orders (n) WHERE note IS NOT NULL;
+    CREATE INDEX orders_back ON orders (name DESC);
+    WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < #{ROWS})
+    INSERT INTO orders SELECT i, CASE WHEN i % 100 = 0 THEN 'void' WHEN i % 10 < 5 THEN 'open' ELSE 'closed' END,
+      CASE WHEN i % 4 = 0 THEN NULL ELSE i % 4 END, 'name' || (i % 1000), 'c' || i, 'owner' || (i % 200), i % 3000,
+      CASE WHEN i % 5 = 0 THEN NULL ELSE 'note' || (i % 7) END FROM c;
+    CREATE TABLE pairs (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);
+    CREATE UNIQUE INDEX pairs_both ON pairs (a, b);
+    INSERT INTO pairs SELECT id, id % 3, id FROM orders WHERE id <= 60;
+    INSERT INTO pairs VALUES (101, NULL, 4), (102, NULL, 4), (103, NULL, 9);
+    CREATE TABLE twins (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER, d INTEGER);
+    CREATE INDEX twins_both ON twins (a, b);
+    CREATE UNIQUE INDEX twins_null ON twins (c, b);
+    CREATE INDEX twins_d ON twins (d);
+    INSERT INTO twins (id, a, b, d) SELECT id, id, CASE WHEN id % 1000 = 0 THEN id ELSE 0 END, id FROM orders;
+    CREATE TABLE tiny (id INTEGER PRIMARY KEY, code TEXT);
+    CREATE INDEX tiny_code ON tiny (code);
+    INSERT INTO tiny VALUES (1, 'v1'), (2, 'v2'), (3, 'x'), (4, 'y'), (5, NULL);
+    CREATE TABLE keyed (code TEXT PRIMARY KEY, n INTEGER) WITHOUT ROWID;
+    INSERT INTO keyed SELECT code, id FROM orders WHERE id <= 300;
+    CREATE TABLE drawn (id INTEGER PRIMARY KEY, code TEXT UNIQUE, back INTEGER AS (9000 - id) VIRTUAL);
+    CREATE INDEX drawn_back ON drawn (back);
+    INSERT INTO drawn (id, code) SELECT id, code FROM orders WHERE id <= 300;
+    CREATE TABLE long (id INTEGER PRIMARY KEY, code INTEGER);
+    CREATE INDEX long_code ON long (code);
+    WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 20000) INSERT INTO long SELECT i, i FROM c;
+    SQL
+
+  # *count* texts of which the table holds the first ones.
+  def self.list(prefix : String, count : Int32) : String
+    Array.new(count) { |key| "'#{prefix}#{key + 1}'" }.join(", ")
+  end
+
+  # *sql* with `OR 0` after each list. That changes no answer, but such a term is
+  # not searched for.
+  def self.without_search(sql : String) : String
+    String.build do |plain|
+      start = 0
+      while list = sql.index(" IN (", start)
+        depth = 0
+        finish = (list + 4...sql.size).find! do |index|
+          depth += 1 if sql[index] == '('
+          depth -= 1 if sql[index] == ')'
+          depth == 0
+        end
+        operand = sql[start...list].match!(/[\w.]+(?: COLLATE \w+)?(?: NOT)?$/).begin + start
+        plain << sql[start...operand] << '(' << sql[operand..finish] << " OR 0)"
+        start = finish + 1
+      end
+      plain << sql[start..]
+    end
+  end
+
+  # What meets the list, the statement, and the most rows and index entries it
+  # reads. The first word names the way: *merged* reads one place of the index
+  # for each value side by side, in rowid order; *along* follows the index that
+  # the statement reads anyway and leaps from value to value; *gathered* collects
+  # the matches and sorts them, while the plan without a list goes on; *plain* is
+  # that plan alone.
+  KINDS = [
+    {"merged: a list alone", "SELECT id, note FROM orders WHERE status IN ('void', 'gone')", 70},
+    {"merged: a list whose columns the index holds", "SELECT status, id FROM orders WHERE status IN ('void', 'gone')", 70},
+    {"merged: a repeated value and NULL", "SELECT id, note FROM orders WHERE status IN ('void', NULL, 'void')", 70},
+    {"merged: only NULL", "SELECT id FROM orders WHERE status IN (NULL)", 0},
+    {"merged: the first row", "SELECT * FROM orders WHERE status IN ('open', 'closed') LIMIT 1", 3},
+    {"merged: the first row by id", "SELECT * FROM orders WHERE status IN ('open', 'closed') ORDER BY id LIMIT 1", 3},
+    {"merged: the last row by id", "SELECT * FROM orders WHERE status IN ('open', 'closed') ORDER BY id DESC LIMIT 1", 3},
+    {"merged: EXISTS", "SELECT EXISTS (SELECT 1 FROM orders WHERE status IN ('open', 'closed'))", 3},
+    {"merged: a page", "SELECT * FROM orders WHERE status IN ('open', 'closed') ORDER BY id LIMIT 20 OFFSET 40", 70},
+    {"merged: beside a range of ids", "SELECT id, note FROM orders WHERE status IN ('void', 'gone') AND id > 3000 AND id <= 3500", 10},
+    {"merged: beside a range of ids, backward", "SELECT id, note FROM orders WHERE status IN ('void', 'gone') AND id > 3000 AND id <= 3500 ORDER BY id DESC", 10},
+    {"merged: a batch", "SELECT * FROM orders WHERE status IN ('open', 'closed') AND id > 3000 ORDER BY id LIMIT 1000", 4_700},
+    {"merged: a list with most rows, counted", "SELECT count(*) FROM orders WHERE status IN ('open', 'closed')", 6_700},
+    {"merged: a list with most rows, summed", "SELECT sum(n) FROM orders WHERE status IN ('open', 'closed')", 6_700},
+    {"merged: DISTINCT", "SELECT DISTINCT shop FROM orders WHERE status IN ('void', 'gone')", 70},
+    {"merged: bare columns", "SELECT max(n), note, id FROM orders WHERE status IN ('void', 'gone')", 70},
+    {"merged: ORDER BY with ties and no index", "SELECT id FROM orders WHERE status IN ('void', 'gone') ORDER BY note LIMIT 9", 70},
+    {"merged: a correlated EXISTS", "SELECT t.id FROM tiny t WHERE EXISTS (SELECT 1 FROM orders o WHERE o.status IN ('void', 'gone') AND o.id = t.id * 100)", 20},
+    {"merged: two lists on one index", "SELECT id, note FROM orders WHERE shop IN (1, 2) AND name IN ('NAME1', 'name5')", 24},
+    {"merged: a list before an equality", "SELECT id, note FROM orders WHERE shop IN (1, '2', 3.0) AND name = 'name1'", 12},
+    {"merged: values of other types", "SELECT id FROM orders WHERE n IN (7, '8', 9.0, x'39') AND note IS NOT NULL", 12},
+    {"merged: a descending index", "SELECT id, note FROM orders WHERE name IN ('name3', 'NAME7')", 14},
+    {"merged: a join by the outer row", "SELECT t.id, o.id FROM tiny t JOIN orders o ON o.code IN ('c' || t.id, t.code)", 30},
+    {"merged: a LEFT JOIN", "SELECT t.id, o.id FROM tiny t LEFT JOIN orders o ON o.code IN ('c' || t.id, 'gone') AND o.id > 2", 30},
+    {"merged: a subquery without the outer row as a value", "SELECT id FROM orders WHERE code IN ((SELECT max(code) FROM tiny), 'c4')", 14},
+    {"along: beside an equality", "SELECT id, note FROM orders WHERE shop = 3 AND name IN ('name3', 'name7')", 14},
+    {"along: beside IS NULL", "SELECT id, note FROM orders WHERE shop IS NULL AND name IN ('name4', 'name8')", 14},
+    {"along: beside IS NULL on a unique index", "SELECT id FROM pairs WHERE a IS NULL AND b IN (4, 9)", 4},
+    {"along: in the order of the index", "SELECT name, id, note FROM orders WHERE shop = 3 AND name IN ('name3', 'name7') ORDER BY name DESC", 14},
+    {"along: a long list beside an equality", "SELECT id, note FROM orders WHERE shop = 3 AND name IN (#{list("name", 1_000)})", 1_501},
+    {"along: beside an equality and a range on the list's column", "SELECT id, note FROM orders WHERE shop = 3 AND name IN ('name3', 'name7', 'name11') AND name > 'name2' AND name < 'name5'", 8},
+    {"along: a list and a range on one column", "SELECT id, code FROM orders WHERE code IN ('c10', 'c500', 'c90') AND code > 'c4'", 4},
+    {"along: a full read in the order of the index", "SELECT id, name FROM orders WHERE name IN ('name3', 'name7') ORDER BY name LIMIT 3", 4},
+    {"along: a join by an equality and a list", "SELECT t.id, o.id FROM tiny t JOIN orders o ON o.shop = t.id AND o.name IN ('name1', 'name2', 'name3')", 36},
+    {"gathered: the first column of a longer index", "SELECT id, code FROM orders WHERE owner IN ('owner3', 'owner7')", 700},
+    {"gathered: the same, one row", "SELECT id, code FROM orders WHERE owner IN ('owner3', 'owner7') LIMIT 1", 5},
+    {"gathered: a list of a hundred keys", "SELECT id FROM orders WHERE code IN (#{list("c", 100)})", 1_100},
+    {"gathered: whole keys beside an equality", "SELECT id FROM orders WHERE shop = 3 AND code IN ('c3', 'c4', 'c7')", 13},
+    {"gathered: IS NULL on a unique index with many such rows", "SELECT id, a FROM twins WHERE d = 7 AND c IS NULL AND b IN (0)", 12},
+    {"gathered: whole keys in the order of another index", "SELECT id FROM orders WHERE code IN ('c13', 'c9', 'c1009') ORDER BY name LIMIT 2", 12},
+    {"gathered: GROUP BY by another index", "SELECT shop, group_concat(id) FROM orders WHERE code IN ('c13', 'c9', 'c1009', 'c4') GROUP BY shop", 17},
+    {"gathered: ORDER BY with ties by another index", "SELECT id FROM orders WHERE code IN ('c13', 'c9', 'c1009', 'c4') ORDER BY shop DESC LIMIT 2", 17},
+    {"gathered: common values in the order of another index", "SELECT id FROM orders WHERE status IN ('open', 'closed') ORDER BY name LIMIT 1", 7},
+    {"gathered: a join of a long list with a short table", "SELECT o.id, t.id FROM orders o JOIN tiny t ON t.code IN (#{list("v", 4_096)}) WHERE o.id <= 20", 160},
+    {"plain: a list of more than 4,096 values", "SELECT id FROM orders WHERE code IN (#{list("c", 4_097)}) AND id < 9", nil},
+    {"plain: OR", "SELECT id FROM orders WHERE code IN ('c1', 'c2') OR id = 4", nil},
+    {"plain: NOT IN", "SELECT count(*) FROM orders WHERE code NOT IN ('c1', 'c2')", nil},
+    {"plain: a value from the row itself", "SELECT id FROM twins WHERE a IN (b, 1)", nil},
+    {"plain: only a value from the row itself", "SELECT id FROM twins WHERE a IN (b)", nil},
+    {"plain: a value from the row itself, read again for each outer row", "SELECT t.id, (SELECT count(*) FROM twins WHERE a IN (b, 1) AND id <> t.id) FROM tiny t", nil},
+    {"plain: only a value from the row itself, read again for each outer row", "SELECT t.id, (SELECT count(*) FROM twins WHERE a IN (b) AND id <> t.id) FROM tiny t", nil},
+    {"plain: another collation than the index", "SELECT id FROM orders WHERE code COLLATE NOCASE IN ('C1', 'c2')", nil},
+    {"plain: a partial index that the statement does not imply", "SELECT id FROM orders WHERE n IN (7, 8)", nil},
+    {"plain: NOT INDEXED", "SELECT id FROM orders NOT INDEXED WHERE code IN ('c1', 'c2')", nil},
+    {"plain: WITHOUT ROWID", "SELECT n FROM keyed WHERE code IN ('c1', 'c2')", nil},
+    {"plain: an empty list", "SELECT id FROM orders WHERE code IN ()", nil},
+    {"plain: the order of an index on a VIRTUAL column", "SELECT id FROM drawn WHERE code IN ('c1', 'c3', 'c2') AND back > 5", nil},
+    {"plain: a value that raises an error on a table without rows", "SELECT id FROM drawn WHERE id < 0 AND code IN (abs(-9223372036854775807 - 1), 1)", nil},
+    {"rowid: ids", "SELECT id FROM orders WHERE id IN (5, 3, 3, NULL) AND status IN ('open')", 0},
+    {"INDEXED BY: the index that is named, not a better one", "SELECT id FROM orders INDEXED BY orders_owner WHERE owner IN ('owner3') AND code IN ('c3')", nil},
   ]
 end
 
@@ -127,19 +261,6 @@ describe "an IN list on an indexed column of Grant's SQLite engine" do
     walked.should eq(560)
   end
 
-  # The limits, with values that no row holds: a search then reads nothing.
-  { {"", 4_096, 0}, {"", 4_097, IndexListFixture::ROWS}, {" AND shop = 3", 64, 0}, {" AND shop = 3", 65, 5} }.each do |other, keys, rows|
-    it "reads #{rows} rows for a list of #{keys} values#{other}" do
-      list = Array.new(keys) { |key| "'none#{key}'" }.join(", ")
-      read = 0
-      session.progress_handler(1) { (read += 1) < 0 }
-      answer = SQLiteQueryOracle.engine_query(session, "SELECT id FROM amounts WHERE code IN (#{list})#{other}")
-      session.clear_progress_handler
-      {answer.error, answer.list_of_rows.size}.should eq({nil, 0})
-      rows == 0 ? read.should(eq(0)) : read.should(be >= rows)
-    end
-  end
-
   # The second write breaks the unique index and FAIL keeps the first, so the row
   # that holds 'same' is the first that was written.
   {"code = 'same'", "code = 'same', name = 'moved'", "code = 'same', shop = 9"}.each do |assignments|
@@ -169,5 +290,154 @@ describe "an IN list on an indexed column of Grant's SQLite engine" do
     read.call("DELETE FROM amounts WHERE code IN ('1.000', '2.000')")
     read.call("SELECT count(*) FROM amounts").should eq([1_998_i64])
     read.call("ROLLBACK")
+  end
+end
+
+describe "each kind of statement with a list, on Grant's SQLite engine" do
+  directory = Path[Dir.tempdir] / "grant-index-list-kinds-#{Process.pid}"
+  Dir.mkdir_p(directory)
+  Spec.after_suite { FileUtils.rm_rf(directory) }
+  path = (directory / "kinds.db").to_s
+  oracle = SQLiteQueryOracle::Connection.new(path)
+  if message = oracle.exec(IndexListKinds::SETUP)
+    raise "fixture setup failed: #{message}"
+  end
+  session = Grant::SQLiteEngine::Query::Session.new(Grant::SQLiteEngine::Database.open(path, read_write: true))
+  # collar: none, a local block that counts what one statement reads.
+  counted = ->(sql : String) do
+    read = 0_u32
+    session.progress_handler(1) { (read += 1) < 0 }
+    answer = SQLiteQueryOracle.engine_query(session, sql)
+    session.clear_progress_handler
+    {answer, read}
+  end
+
+  IndexListKinds::KINDS.each do |(kind, sql, most)|
+    it "gives the rows and the order of the plan without a search, #{kind}" do
+      plain = IndexListKinds.without_search(sql)
+      searched, read = counted.call(sql)
+      expected, plain_read = counted.call(plain)
+      searched.error.should be_nil
+      searched.list_of_rows.should eq(expected.list_of_rows)
+      # C chooses its own order, and so its own rows under LIMIT.
+      unless sql.matches?(/LIMIT|group_concat|807/)
+        SQLiteQueryOracle.difference(oracle.query(sql), searched, false).should be_nil
+      end
+      read.should be <= most if most
+      # Never much more than the plan without a search: a quarter of its reads,
+      # one check of how close the matches are, and the first places.
+      read.should be <= plain_read + plain_read // 4 + 160
+    end
+  end
+
+  # One statement of each way, stopped after some rows for a write that takes
+  # away, moves or adds rows on both sides of its place.
+  it "goes on after a write between two rows as the plan without a search does" do
+    selects = {"SELECT id, note FROM orders WHERE status IN ('void', 'gone') AND id < 900",
+               "SELECT id, note FROM orders WHERE status IN ('open', 'closed') AND id < 900 ORDER BY id DESC",
+               "SELECT id, note FROM orders WHERE shop = 3 AND name IN ('name3', 'name7', 'name11')",
+               "SELECT id, note FROM orders WHERE owner IN ('owner3', 'owner7') AND id < 3000",
+               "SELECT id, note FROM orders WHERE code IN ('c3', 'c803', 'c7', 'c807', 'c603', 'c607')",
+               "SELECT id, note FROM orders WHERE code IN ('c3', 'c803', 'c7', 'c807', 'c603', 'c607') ORDER BY name"}
+    writes = {"DELETE FROM orders WHERE id > 100 AND id < 700 AND id % 4 = 3", "DELETE FROM orders WHERE id IN (3, 7, 200, 807)",
+              "UPDATE orders SET note = 'new', name = 'name5' WHERE id > 500 AND id < 700", "UPDATE orders SET status = 'gone', owner = 'owner3' WHERE id IN (50, 650, 660)",
+              "INSERT INTO orders (id, status, shop, name, code, owner) SELECT id + 10000, 'open', shop, name, 'd' || id, owner FROM orders WHERE id < 50",
+              "INSERT INTO orders (id, status, shop, name, code, owner) VALUES (-5, 'void', 3, 'name7', 'e', 'owner7')", "ROLLBACK", "DROP INDEX orders_number"}
+    # collar: none, a local block that reads one statement around a write.
+    read_around = ->(sql : String, write : String, before : UInt32) do
+      SQLiteQueryOracle.engine_query(session, "BEGIN").error.should be_nil
+      SQLiteQueryOracle.engine_query(session, "DELETE FROM pairs WHERE id = 60").error.should be_nil
+      query = session.prepare(sql)
+      session.begin_statement_read
+      session.add_open_read(query)
+      list_of_rows = [] of String
+      begin
+        before.times { list_of_rows << query.row.join(",") if query.step }
+        SQLiteQueryOracle.engine_query(session, write).error.should be_nil
+        while query.step
+          list_of_rows << query.row.join(",")
+        end
+      rescue error : Grant::SQLiteEngine::SQLError
+        list_of_rows << error.message.to_s
+      end
+      session.forget_open_read(query)
+      session.end_statement_read
+      SQLiteQueryOracle.engine_query(session, "ROLLBACK") unless write == "ROLLBACK"
+      list_of_rows
+    end
+    list_of_differences = [] of {String, String, UInt32}
+    selects.to_a.cartesian_product(writes.to_a).each do |(sql, write)|
+      {0_u32, 1_u32, 3_u32, 6_u32, 200_u32}.each do |before|
+        searched = read_around.call(sql, write, before)
+        plain = read_around.call(IndexListKinds.without_search(sql), write, before)
+        list_of_differences << {sql, write, before} unless searched == plain
+      end
+    end
+    list_of_differences.should be_empty
+  end
+
+  it "computes a value that changes from call to call for each row" do
+    sql = "SELECT count(*) FROM orders WHERE status IN (CASE abs(random()) % 2 WHEN 0 THEN 'open' ELSE 'closed' END)"
+    # Half of 5,940 rows, with a spread of 39. One value for all rows gives 1,500.
+    (2_600_i64..3_340_i64).should contain(counted.call(sql)[0].list_of_rows[0][0].should(be_a(Int64)))
+  end
+
+  it "ends once, also when it is asked for another row" do
+    list = IndexListKinds.list("none", 17)
+    # The first turn of the search comes after 72 rows: 60 to 90 are around it.
+    (60..90).each do |rows|
+      query = session.prepare("SELECT id FROM orders WHERE id <= #{rows} AND (note, 1) IS NOT (1, 1) AND code IN (#{list}, 'c2')")
+      list_of_ids = [] of Grant::SQLiteEngine::Value
+      while query.step
+        list_of_ids << query.row[0]
+      end
+      list_of_ids.should eq([2_i64])
+    end
+    # A sorter asks again after the last row.
+    (60..90).each do |rows|
+      sql = "SELECT id FROM orders WHERE id <= #{rows} AND status IN (#{list}, 'open') ORDER BY note, id LIMIT 200"
+      counted.call(sql)[0].list_of_rows.should eq(counted.call(IndexListKinds.without_search(sql))[0].list_of_rows)
+    end
+  end
+
+  # Each write finds its rows by a list, and reads the table that it changes.
+  {"INSERT INTO orders (id, status, code) SELECT id + 10000, status, 'd' || id FROM orders WHERE status IN ('void', 'gone')",
+   "INSERT INTO orders (id, status, code) SELECT id - 10000, 'open', 'd' || id FROM orders WHERE owner IN ('owner3', 'owner7')",
+   "REPLACE INTO orders (id, status, code) SELECT id + 4, 'void', 'c' || (id + 8) FROM orders WHERE code IN ('c4', 'c8', 'c12')",
+   "UPDATE orders SET shop = 3, name = 'name9' WHERE shop IN (1, 2) AND name IN ('name1', 'name2', 'name5')",
+   "UPDATE orders SET status = 'open' WHERE status IN ('void', 'gone') AND id > 700",
+   "UPDATE orders SET note = t.id FROM tiny t WHERE orders.code IN ('c' || t.id, t.code)",
+   "DELETE FROM orders WHERE owner IN ('owner3', 'owner7')",
+   "DELETE FROM orders WHERE id IN (SELECT id FROM orders o WHERE o.code IN ('c9', orders.code)) AND status IN ('void')",
+  }.each do |write|
+    it "leaves the table that the plan without a search leaves after #{write}" do
+      list_of_tables = {write, IndexListKinds.without_search(write)}.map do |sql|
+        SQLiteQueryOracle.engine_query(session, "BEGIN").error.should be_nil
+        SQLiteQueryOracle.engine_query(session, sql).error.should be_nil
+        rows = SQLiteQueryOracle.engine_query(session, "SELECT * FROM orders ORDER BY id").list_of_rows
+        SQLiteQueryOracle.engine_query(session, "PRAGMA integrity_check").list_of_rows.should eq([["ok"]])
+        SQLiteQueryOracle.engine_query(session, "ROLLBACK").error.should be_nil
+        rows
+      end
+      list_of_tables[0].should eq(list_of_tables[1])
+      list_of_tables[0].size.should_not eq(0)
+    end
+  end
+
+  # On both sides of each limit, with values that no row holds.
+  { {"a list of 16 whole keys goes first", "orders WHERE shop = 3 AND code IN (#{IndexListKinds.list("none", 16)})", 0, 4},
+   {"a list of 17 waits for 72 rows", "orders WHERE shop = 3 AND code IN (#{IndexListKinds.list("none", 17)})", 72, 76},
+   {"16 keys are read side by side", "orders WHERE status IN (#{IndexListKinds.list("none", 16)})", 0, 16},
+   {"17 keys are gathered", "orders WHERE status IN (#{IndexListKinds.list("none", 17)})", 72, 76},
+   {"4,096 keys are searched", "long WHERE code IN (#{(1..4_096).join(", ") { |key| -key }})", 16_388, 16_392},
+   {"INDEXED BY searches the index that it names, not a quicker one", "orders INDEXED BY orders_owner WHERE owner IN ('owner3') AND code IN ('none')", 30, 200},
+   {"NOT INDEXED reads the table", "orders NOT INDEXED WHERE code IN ('none')", 6_000, 6_001},
+   {"4,097 keys are not", "long WHERE code IN (#{(1..4_097).join(", ") { |key| -key }})", 20_000, 20_002},
+  }.each do |limit, from, least, most|
+    it "keeps the limit that #{limit}" do
+      answer, read = counted.call("SELECT id FROM #{from}")
+      {answer.error, answer.list_of_rows.size}.should eq({nil, 0})
+      (least..most).should contain(read)
+    end
   end
 end

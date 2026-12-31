@@ -1,0 +1,530 @@
+module Grant::SQLiteEngine::Query
+  # The rows of a rowid table that an index holds for the keys of IN lists, in
+  # place of a plain source: the one that the statement has without the search.
+  #
+  # The rows come in the order of the plain source, for its order shows: in rows
+  # that tie in ORDER BY, in group_concat, in the bare columns of a group and
+  # under LIMIT. So a search never changes an answer. It may leave rows out only
+  # because the WHERE or ON terms reject them, which are still checked on each row.
+  #
+  # Three searches keep that order, each at its price:
+  # - `AlongIndexSource`: the plain source reads the same index. The search leaps
+  #   from key to key and never reads an entry that the plain source does not.
+  # - `MergedListSource`: the plain source gives rowid order, which the entries of
+  #   one whole key have too. One cursor for each of a few keys gives it at once.
+  # - `GatheredListSource`: any other order needs all matches before the first
+  #   row. The plain source goes on meanwhile, so a statement that stops early,
+  #   or a list with common values, never waits for them.
+  abstract class IndexListSource < TableSource
+    # What a search reads: the index at *root_page* of the table, and the key
+    # columns when they hold every column that the statement reads.
+    record Target, database : Database, table : TableInfo, slot : Int32, use : ColumnUse, order : IndexOrder,
+      root_page : UInt32, covering : Array(Int32)?
+
+    @table_cursor : TableCursor? = nil
+    @buffer = [] of Value
+    @entry = [] of Value
+    # The rowid of the row in the slot when the search put it there.
+    @given_rowid : Int64? = nil
+    @registered = false
+    @saved = false
+    @aborted = false
+    # Whether the plain source gives the rows now.
+    @plain = true
+
+    # *condition* is the filter that the plain source applies by itself; nil when
+    # it is applied around this source.
+    def initialize(@target : Target, @keys : ListedKeys, @condition : Expr?)
+    end
+
+    def open(frame : Frame) : Nil
+      unless @registered
+        @registered = true
+        frame.add_table_source(self)
+      end
+      forget_position
+      plain_source.open(frame)
+      @plain = !@keys.read(frame)
+    end
+
+    protected abstract def plain_source : RestartableSource
+
+    protected def rows_cursor : TableCursor?
+      @table_cursor
+    end
+
+    protected def entries_cursor : IndexCursor?
+    end
+
+    def save_position : Nil
+      @saved = true
+    end
+
+    def forget_position : Nil
+      @saved = false
+      @aborted = false
+      @given_rowid = nil
+    end
+
+    def abort_position : Nil
+      @aborted = @saved
+    end
+
+    # Reads the row again that the search gave last. The plain source restores
+    # its own.
+    def restore_row(frame : Frame) : Nil
+      return unless @saved
+      @saved = false
+      return unless rowid = @given_rowid
+      raise SQLError.new("abort due to ROLLBACK", SQLError::ABORT, SQLError::ABORT_ROLLBACK) if @aborted
+      cursor = table_cursor
+      found = cursor.seek(rowid) && cursor.rowid == rowid
+      cursor.row(@target.table, @target.use, @buffer) if found
+      put_restored_row(frame, @target.slot, rowid, found ? @buffer : nil)
+    end
+
+    private def table_cursor : TableCursor
+      @table_cursor ||= TableCursor.new(@target.database, @target.table.root_page)
+    end
+
+    private def new_index_cursor : IndexCursor
+      IndexCursor.new(@target.database, @target.root_page, @target.order, plain_source.is_reverse_scan?)
+    end
+
+    private def advance_plain(frame : Frame) : Bool
+      @given_rowid = nil
+      source = plain_source
+      return true if source.advance(frame)
+      # A pause after the end would have no row to go on from.
+      source.pause_after(UInt32::MAX) unless source.paused?
+      false
+    end
+
+    @covers : Bool? = nil
+
+    # Rechecks at run time that the key columns hold every column read.
+    private def covers?(positions : Array(Int32)) : Bool
+      covers = @covers
+      return covers unless covers.nil?
+      @covers = entry_holds_all?(@target.table, @target.use, positions)
+    end
+
+    # Puts the row at *rowid* in its slot, from the index *entry* when that holds
+    # all that the statement reads. False when the condition rejects it.
+    private def put_row?(frame : Frame, rowid : Int64, entry : Array(Value)?) : Bool
+      target = @target
+      covering = target.covering
+      if entry && covering && covers?(covering)
+        target.table.row_from_index(rowid, entry, covering, @buffer)
+      else
+        cursor = table_cursor
+        return false unless cursor.seek(rowid) && cursor.rowid == rowid
+        cursor.row(target.table, target.use, @buffer)
+      end
+      frame.list_of_pending[target.slot] = nil
+      frame.list_of_rows[target.slot] = @buffer
+      frame.list_of_rowids[target.slot] = rowid
+      @given_rowid = rowid
+      condition = @condition
+      condition.nil? || condition.holds?(frame)
+    end
+  end
+
+  # A search of the index that the plain source reads, in its order and within
+  # its bounds. Each entry it meets either holds a key or shows the next one.
+  class AlongIndexSource < IndexListSource
+    @index_cursor : IndexCursor? = nil
+    @started = false
+    @done = false
+
+    def initialize(target : Target, keys : ListedKeys, @lookup : IndexLookupSource)
+      super(target, keys, nil)
+    end
+
+    protected def plain_source : RestartableSource
+      @lookup
+    end
+
+    protected def entries_cursor : IndexCursor?
+      @index_cursor
+    end
+
+    def open(frame : Frame) : Nil
+      super
+      @started = false
+      @done = @lookup.matches_nothing?
+    end
+
+    def save_position : Nil
+      super
+      @index_cursor.try &.save_position
+    end
+
+    def forget_position : Nil
+      super
+      @index_cursor.try &.forget_position
+    end
+
+    def abort_position : Nil
+      super
+      @index_cursor.try &.abort_position
+    end
+
+    def advance(frame : Frame) : Bool
+      return advance_plain(frame) if @plain
+      cursor = @index_cursor ||= new_index_cursor
+      until @done
+        return true if move_to_key(frame, cursor) && put_entry?(frame)
+      end
+      false
+    end
+
+    private def put_entry?(frame : Frame) : Bool
+      rowid = @entry.last?
+      rowid.is_a?(Int64) && put_row?(frame, rowid, @entry)
+    end
+
+    # Moves to the next entry that holds a key; false when there is none.
+    private def move_to_key(frame : Frame, cursor : IndexCursor) : Bool
+      if @started
+        moved = cursor.advance
+      else
+        @started = true
+        first = @keys.at_or_after(@lookup.first_place)
+        moved = first ? cursor.seek(first) : false
+      end
+      while moved
+        frame.session.tick
+        entry = cursor.record(@entry)
+        key = @keys.at_or_after(entry)
+        break if key.nil? || @lookup.past_last?(key)
+        return true if @target.order.compare(entry, key) == 0
+        moved = cursor.seek(key)
+      end
+      @done = true
+      false
+    end
+  end
+
+  # A search for a few whole keys of an index at once, in rowid order. Where the
+  # matches lie close, the scan of the table reads that stretch (`DensityPace`).
+  class MergedListSource < IndexListSource
+    # The entries of one key: they are in rowid order.
+    private class Run
+      getter cursor : IndexCursor
+      getter key = [] of Value
+      getter entry = [] of Value
+      # The rowid of the entry it is on; nil when none is left.
+      property rowid : Int64? = nil
+
+      def initialize(@cursor : IndexCursor)
+      end
+    end
+
+    @list_of_runs = [] of Run
+    @run_count = 0
+    @placed = false
+    # The run whose entry was used last: it moves on before the next row.
+    @used : Run? = nil
+    @bounds : {Int64, Int64} = {Int64::MIN, Int64::MAX}
+    @pace = DensityPace.new
+    @mark = 0_i64
+    @measuring_cursor : TableCursor? = nil
+
+    # *measured*: the plain source reads the whole table or a range of rowids, not
+    # the entries of an equality.
+    def initialize(target : Target, keys : ListedKeys, condition : Expr?, @source : RestartableSource, @measured : Bool)
+      super(target, keys, condition)
+    end
+
+    protected def plain_source : RestartableSource
+      @source
+    end
+
+    def open(frame : Frame) : Nil
+      super
+      @placed = false
+      @used = nil
+      return if @plain
+      @pace.restart
+      @bounds = @source.rowid_bounds
+      @run_count = 0
+      @keys.each do |key|
+        run = @list_of_runs[@run_count]? || Run.new(new_index_cursor).tap { |added| @list_of_runs << added }
+        ValueBuffer.refill(run.key, key)
+        @run_count += 1
+      end
+    end
+
+    # After a write the runs find their places again behind the last row.
+    def save_position : Nil
+      super
+      return if @plain
+      @placed = false
+      if rowid = @used.try(&.rowid)
+        start_after(rowid)
+      end
+      @used = nil
+    end
+
+    def advance(frame : Frame) : Bool
+      loop do
+        if @plain
+          return true if advance_plain(frame)
+          return false unless @source.paused?
+          last = @source.last_place.last?
+          @source.forget_position
+          return false unless last.is_a?(Int64)
+          start_after(last)
+          @plain = @placed = false
+        end
+        run = next_run(frame)
+        return false unless run && (rowid = run.rowid)
+        next if @measured && left_to_scan?(frame, rowid)
+        @used = run
+        return true if put_row?(frame, rowid, run.entry)
+      end
+    end
+
+    # The run with the nearest rowid.
+    private def next_run(frame : Frame) : Run?
+      if used = @used
+        @used = nil
+        settle(frame, used, used.cursor.advance)
+      elsif !@placed
+        @placed = true
+        place_runs(frame)
+      end
+      nearest = nil
+      reverse = @source.is_reverse_scan?
+      @run_count.times do |index|
+        run = @list_of_runs.unsafe_fetch(index)
+        next unless rowid = run.rowid
+        best = nearest.try(&.rowid)
+        nearest = run if best.nil? || (reverse ? rowid > best : rowid < best)
+      end
+      nearest
+    end
+
+    private def place_runs(frame : Frame) : Nil
+      low, high = @bounds
+      @run_count.times do |index|
+        run = @list_of_runs.unsafe_fetch(index)
+        run.rowid = nil
+        next if low > high
+        run.cursor.forget_position
+        run.key << (@source.is_reverse_scan? ? high : low)
+        moved = run.cursor.seek(run.key)
+        run.key.pop
+        settle(frame, run, moved)
+      end
+    end
+
+    private def settle(frame : Frame, run : Run, moved : Bool) : Nil
+      run.rowid = nil
+      return unless moved
+      frame.session.tick
+      entry = run.cursor.record(run.entry)
+      rowid = entry.last?
+      return unless rowid.is_a?(Int64) && @bounds[0] <= rowid <= @bounds[1]
+      run.rowid = rowid if @target.order.compare(entry, run.key) == 0
+    end
+
+    # Narrows the bounds to the rowids after *rowid*.
+    private def start_after(rowid : Int64) : Nil
+      following = RowidStep.after(rowid, @source.is_reverse_scan?)
+      low, high = @bounds
+      @bounds = if following.nil?
+                  {Int64::MAX, Int64::MIN}
+                else
+                  @source.is_reverse_scan? ? {low, following} : {following, high}
+                end
+    end
+
+    # Whether the scan reads the next stretch of the table, from *rowid* on.
+    private def left_to_scan?(frame : Frame, rowid : Int64) : Bool
+      case @pace.next_match
+      in .go?      then return false
+      in .mark?    then @mark = rowid
+      in .measure? then return leave_to_scan(rowid) if close?(frame, rowid)
+      end
+      false
+    end
+
+    private def leave_to_scan(rowid : Int64) : Bool
+      @source.resume_at(rowid)
+      @source.pause_after(@pace.dense)
+      @plain = true
+    end
+
+    # Whether few enough rows lie between the mark and *rowid*.
+    private def close?(frame : Frame, rowid : Int64) : Bool
+      cursor = @measuring_cursor ||= TableCursor.new(@target.database, @target.table.root_page)
+      cursor.forget_position
+      last = Math.max(@mark, rowid)
+      moved = cursor.seek(Math.min(@mark, rowid))
+      DensityPace::DENSE_ROWS.times do
+        return true if !moved || cursor.rowid >= last
+        frame.session.tick
+        moved = cursor.advance
+      end
+      @pace.sparse
+      false
+    end
+  end
+
+  # A search whose matches are sorted into the order of the plain source. It takes
+  # turns with that source (`ListPace`) and gives the rows as soon as it has found
+  # all of them.
+  class GatheredListSource < IndexListSource
+    # The key columns of the index that gives the order; none: rowid order.
+    record RowOrder, columns : Array(Int32), order : IndexOrder
+
+    @index_cursor : IndexCursor? = nil
+    @list_of_rowids = [] of Int64
+    # The matches after the plain source's last row, each by its place in the order.
+    @list_of_places = [] of Array(Value)
+    @position = 0
+    @started = false
+    @complete = false
+    @rows = 0_u64
+    @steps = 0_u64
+
+    # *at_once*: each key has one row at most and they are few, so the search
+    # goes first.
+    def initialize(target : Target, keys : ListedKeys, condition : Expr?, @source : RestartableSource, @row_order : RowOrder,
+                   @at_once : Bool)
+      super(target, keys, condition)
+    end
+
+    protected def plain_source : RestartableSource
+      @source
+    end
+
+    def open(frame : Frame) : Nil
+      super
+      @has_keys = !@plain
+      @last_place = nil
+      restart_search
+      @plain = true
+    end
+
+    @has_keys = false
+    # Where the plain source stood when the search was complete.
+    @last_place : Array(Value)? = nil
+
+    private def restart_search : Nil
+      @list_of_rowids.clear
+      @started = @complete = false
+      @rows = @steps = 0_u64
+      return unless @has_keys
+      rows = @at_once ? 0_u32 : ListPace.rows_before_first_turn(@keys.size)
+      @source.pause_after(rows)
+      @rows = rows.to_u64
+    end
+
+    # The write can move entries that the search has passed, so it starts again,
+    # and the plain source goes on after the last row.
+    def save_position : Nil
+      super
+      unless @plain
+        place = @position > 0 ? @list_of_places[@position - 1] : @last_place
+        @source.resume_after(place) if place
+        @last_place = place
+        @plain = true
+      end
+      restart_search
+    end
+
+    def advance(frame : Frame) : Bool
+      while @plain
+        return true if advance_plain(frame)
+        return false unless @source.paused?
+        take_turn(frame)
+      end
+      while place = @list_of_places[@position]?
+        @position += 1
+        frame.session.tick
+        rowid = place.last?
+        return true if rowid.is_a?(Int64) && put_row?(frame, rowid, nil)
+      end
+      false
+    end
+
+    private def take_turn(frame : Frame) : Nil
+      gather(frame, @at_once ? UInt64::MAX : ListPace.steps_allowed(@rows, @steps))
+      if @complete
+        @last_place = @source.last_place if @rows > 0
+        @source.forget_position
+        sort_places(frame)
+        @plain = false
+      else
+        rows = ListPace.rows_before_next_turn(@rows)
+        @source.pause_after(rows)
+        @rows += rows
+      end
+    end
+
+    # Reads up to *steps* more entries.
+    private def gather(frame : Frame, steps : UInt64) : Nil
+      cursor = @index_cursor ||= new_index_cursor
+      wanted = nil
+      unless @started
+        cursor.forget_position
+        wanted = @keys.at_or_after([] of Value)
+      end
+      while steps > 0
+        moved = if wanted
+                  cursor.seek(wanted)
+                else
+                  @started && cursor.advance
+                end
+        @started = true
+        return @complete = true unless moved
+        steps &-= 1
+        @steps += 1
+        frame.session.tick
+        entry = cursor.record(@entry)
+        wanted = @keys.at_or_after(entry)
+        return @complete = true unless wanted
+        next unless @target.order.compare(entry, wanted) == 0
+        wanted = nil
+        rowid = entry.last?
+        @list_of_rowids << rowid if rowid.is_a?(Int64)
+      end
+    end
+
+    private def sort_places(frame : Frame) : Nil
+      @position = 0
+      @list_of_places.clear
+      last = @last_place
+      @list_of_rowids.each do |rowid|
+        next unless place = place_of(frame, rowid)
+        @list_of_places << place if last.nil? || compare(place, last) > 0
+      end
+      @list_of_places.sort! { |left, right| compare(left, right) }
+    end
+
+    # Compares two places in the order of the plain source, the rowid last.
+    private def compare(left : Array(Value), right : Array(Value)) : Int32
+      comparison = @row_order.order.compare(left, right)
+      @source.is_reverse_scan? ? -comparison : comparison
+    end
+
+    @place_use : ColumnUse? = nil
+
+    private def place_of(frame : Frame, rowid : Int64) : Array(Value)?
+      columns = @row_order.columns
+      place = Array(Value).new(columns.size + 1)
+      unless columns.empty?
+        frame.session.tick
+        cursor = table_cursor
+        return unless cursor.seek(rowid) && cursor.rowid == rowid
+        use = @place_use ||= ColumnUse.new.tap { |wanted| columns.each { |column| wanted.mark(column) } }
+        cursor.row(@target.table, use, @buffer)
+        columns.each { |column| place << @buffer[column] }
+      end
+      place << rowid
+    end
+  end
+end

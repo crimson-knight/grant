@@ -1,0 +1,113 @@
+module Grant::SQLiteEngine::Query
+  # The keys that IN lists and equalities name for the first columns of an index:
+  # each combination of one value for each column, in the order of a scan of the
+  # index. A combination is made when it is asked for.
+  class ListedKeys
+    @columns : Array(Array(Value))
+    @places : Array(Int32)
+    @key = [] of Value
+    @constant : Array(Bool)
+    @read_for : Frame? = nil
+    @read_run = 0
+
+    # *list_of_values* holds the values of each key column, each with the
+    # affinity to convert it with. A reverse scan meets the keys backward.
+    def initialize(@list_of_values : Array(Array({Expr, ExpressionAffinity})), @order : IndexOrder, @is_reverse_scan : Bool)
+      @columns = Array.new(@list_of_values.size) { [] of Value }
+      @places = Array.new(@list_of_values.size, 0)
+      @constant = @list_of_values.map(&.all? { |(value, _)| ExpressionWalk.constant_term?(value) })
+    end
+
+    # Evaluates the values, those of a constant list once for each run. False
+    # when one raises an error: the plain plan then runs alone, which raises it
+    # when it reads a row, as it does without a search.
+    def read(frame : Frame) : Bool
+      again = frame.same_run?(@read_for, @read_run)
+      @read_for = nil
+      @list_of_values.each_with_index do |values, column|
+        read_column(values, column, frame) unless again && @constant.unsafe_fetch(column)
+      end
+      @read_for = frame
+      @read_run = frame.run_number
+      true
+    rescue SQLError
+      false
+    end
+
+    private def read_column(values : Array({Expr, ExpressionAffinity}), column : Int32, frame : Frame) : Nil
+      found = @columns[column]
+      found.clear
+      values.each do |expression, affinity|
+        converted = ValueSemantics.apply_record_affinity(Expr.value_of(expression, frame), affinity)
+        # `=` and IN never match a NULL; IS does.
+        found << converted unless converted.nil? && !expression.is_a?(IsKeyExpr)
+      end
+      return if found.size < 2
+      found.sort! { |left, right| compare(left, right, column) }
+      kept = 1
+      (1...found.size).each do |index|
+        next if compare(found[index], found[kept - 1], column) == 0
+        found[kept] = found[index]
+        kept += 1
+      end
+      found.truncate(0, kept)
+    end
+
+    # The number of different keys.
+    def size : UInt32
+      @columns.product(1_u32, &.size.to_u32)
+    end
+
+    # The first key at or after *entry* in the order of the scan, compared by the
+    # key's columns; *entry* may hold fewer. Nil when there is none. The array is
+    # filled again by the next call.
+    def at_or_after(entry : Array(Value)) : Array(Value)?
+      return if @columns.any?(&.empty?)
+      column = 0
+      while column < @columns.size && column < entry.size
+        values = @columns.unsafe_fetch(column)
+        place = first_place(values, entry.unsafe_fetch(column), column)
+        return after_column(column) if place == values.size
+        @places[column] = place
+        column += 1
+        break unless compare(values.unsafe_fetch(place), entry.unsafe_fetch(column - 1), column - 1) == 0
+      end
+      key_from(column)
+    end
+
+    # The next combination by the columns before *column*.
+    private def after_column(column : Int32) : Array(Value)?
+      while column > 0
+        column -= 1
+        @places[column] += 1
+        return key_from(column + 1) if @places[column] < @columns[column].size
+      end
+    end
+
+    # The key at the current places, the columns from *column* on at their first.
+    private def key_from(column : Int32) : Array(Value)
+      (column...@places.size).each { |later| @places[later] = 0 }
+      @key.clear
+      @columns.each_with_index { |values, index| @key << values[@places[index]] }
+      @key
+    end
+
+    # Yields each key in the order of the scan, in the array of `at_or_after`.
+    def each(& : Array(Value) ->) : Nil
+      Indexable.each_cartesian(@columns) do |key|
+        ValueBuffer.refill(@key, key)
+        yield @key
+      end
+    end
+
+    private def first_place(values : Array(Value), wanted : Value, column : Int32) : Int32
+      values.bsearch_index { |value, _| compare(value, wanted, column) >= 0 } || values.size
+    end
+
+    # Compares two values of one key column in the order of the scan.
+    private def compare(left : Value, right : Value, column : Int32) : Int32
+      comparison = ValueSemantics.compare(left, right, @order.collations[column]? || Collation::Binary)
+      @order.descending[column]? == !@is_reverse_scan ? -comparison : comparison
+    end
+  end
+end

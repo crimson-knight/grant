@@ -115,8 +115,8 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    # The root page of the index whose order the captured table is read in
-    # (nil: rowid order).
+    # The root page of the index the captured table is read through (nil:
+    # the table b-tree, in rowid order).
     getter captured_index_root : UInt32? = nil
 
     private def choose_access(step : JoinStep, terms : Array(Expr), available : Set(Int32), context : QueryContext) : AccessChoice
@@ -127,8 +127,6 @@ module Grant::SQLiteEngine::Query
       source = choice.source
       if source.is_a?(IndexLookupSource) && source.slot == @captured_slot
         @captured_index_root = source.root_page
-      elsif source.is_a?(IndexListSource) && source.slot == @captured_slot
-        @captured_index_root = source.row_order.try(&.root_page)
       end
       choice
     end
