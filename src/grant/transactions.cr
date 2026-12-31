@@ -13,10 +13,11 @@ module Grant
   end
 end
 
-module Grant::Transactions
+module Grant::Bulk
   # An import adapter reads attributes by string key, which gives the model
   # value. Supply the same storage units as a structured assignment instead.
-  private record DecimalImportRow(Model), model : Model do
+  # :nodoc:
+  record DecimalImportRow(Model), model : Model do
     delegate set_timestamps, to_h, to: @model
 
     # Reads one declared value in database units.
@@ -25,7 +26,9 @@ module Grant::Transactions
       Model.__decimal_operand(field, @model.read_attribute(field))
     end
   end
+end
 
+module Grant::Transactions
   # Opt-out macro: `partial_updates false` makes `save` write every column of
   # an existing record again, as older Grant versions did.
   macro partial_updates(value)
@@ -187,10 +190,10 @@ module Grant::Transactions
 
     # Only SQLite needs to turn these model amounts into coefficients.
     # collar: none, the three import overloads pass this slice into the adapter. decimal_comparison_spec.cr checks the public calls.
-    private def __import_rows(records : Array(self)) : Array(self) | Array(DecimalImportRow(self))
+    private def __import_rows(records : Array(self)) : Array(self) | Array(Grant::Bulk::DecimalImportRow(self))
       {% if @type.instance_vars.any? { |var| (ann = var.annotation(Grant::Column)) && ann[:exact_decimal] } %}
         if adapter.sqlite?
-          return records.map { |record| DecimalImportRow(self).new(record) }
+          return records.map { |record| Grant::Bulk::DecimalImportRow(self).new(record) }
         end
       {% end %}
       records
@@ -353,7 +356,7 @@ module Grant::Transactions
   def __check_default_currency : Nil
     {% for column in @type.instance_vars %}
       {% if column.has_default_value? && (ann = column.annotation(Grant::Column)) && ann[:money_currency] %}
-        Grant::MoneyWrite.check_fixed!({{ column.name.stringify }}, @{{ column.id }}.try(&.currency.code), {{ ann[:money_currency] }})
+        Grant::Bulk::MoneyWrite.check_fixed!({{ column.name.stringify }}, @{{ column.id }}.try(&.currency.code), {{ ann[:money_currency] }})
       {% end %}
     {% end %}
   end
@@ -624,7 +627,7 @@ module Grant::Transactions
   # ```
   def save(*, validate : Bool = true, skip_timestamps : Bool = false, context : (Symbol | Array(Symbol))? = nil) : Bool
     previous = @_autosave_operation
-    operation = previous && previous.take_over?(object_id) ? previous : Grant::Autosave::Operation.new
+    operation = previous && previous.take_over?(object_id) ? previous : Grant::Bulk::AutosaveCall::Operation.new
     @_autosave_operation = operation
     operation.saving << object_id
     _autosave_arrive(operation)
@@ -1004,36 +1007,44 @@ module Grant::Transactions
     self
   end
 
-  # Returns the amount for the row. A pending edit of a decimal is read before
-  # the assignment, which can clear it, and becomes part of that amount.
+  # Returns the amount for the row, with the rule that rounds it. A pending
+  # edit of a decimal is read before the assignment, which can clear it, and
+  # becomes part of that amount.
   private def __add_to_attribute(attribute_name : String, by)
     self.class.__check_counter_name(attribute_name)
     current = read_attribute(attribute_name)
     raise ArgumentError.new("Cannot increment non-numeric attribute #{attribute_name}") unless current.is_a?(Number) || current.nil?
     {% if Grant::BIG_DECIMAL_SUPPORT %}
       if self.class.__decimal_declaration(attribute_name).kind.big?
-        decimal = self.class.__decimal_column(attribute_name)
+        # The scale that the setter of this record rounds to now.
+        scale = nil
+        {% for ivar in @type.instance_vars %}
+          {% if ivar.annotation(Grant::Column) && @type.has_method?("__decimal_scale_of_#{ivar.name}") %}
+            scale = __decimal_scale_of_{{ ivar.name.id }} if attribute_name == {{ ivar.name.stringify }}
+          {% end %}
+        {% end %}
+        decimal = Grant::Counters::DecimalColumn.for(scale, self.class.adapter)
         amount = Grant::Counters::DecimalColumn.amount(attribute_name, by)
         decimal.checked(amount) if decimal
         value = current.as?(BigDecimal)
         change = attribute_change_to_be_saved(attribute_name)
         stored = change ? Grant::Converters::Decimal.from_db(change[0]) : value
         edit = Grant::Counters::DecimalStep::Edit.new(value) if change
-        step = Grant::Counters::DecimalStep.decide(self.class.__decimal_scale(attribute_name), stored, edit, amount)
+        step = Grant::Counters::DecimalStep.decide(scale, stored, edit, amount)
         write_attribute(attribute_name, step.remembered)
-        return step.difference || by
+        return {step.difference || by, Grant::Bulk::RecordStep.new(decimal)}
       end
       raise ArgumentError.new("Cannot add the BigDecimal #{by} to #{attribute_name}, which is not a BigDecimal column") if by.is_a?(BigDecimal)
     {% end %}
     write_attribute(attribute_name, (current.nil? ? __zero_of(attribute_name) : current) + by)
-    by
+    {by, Grant::Bulk::RecordStep.new(nil)}
   end
 
   # The number that an empty *column* counts from: the zero of its own type, so
   # that the sum has this type too. Every other column counts from an `Int32`.
   private def __zero_of(column : String) : Int8 | Int16 | Int32 | Int64 | Float32 | Float64
     {% for number in [Int8, Int16, Int64, Float32, Float64] %}
-      {% columns = @type.instance_vars.select { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:setter_type].resolve == number.resolve } %}
+      {% columns = @type.instance_vars.select { |ivar| ivar.annotation(Grant::Column) && ivar.type.union_types.includes?(number.resolve) } %}
       {% unless columns.empty? %}
         return {{number}}.zero if { {{columns.map(&.name.stringify).splat}} }.includes?(column)
       {% end %}
@@ -1107,13 +1118,13 @@ module Grant::Transactions
     touch_time = Grant::Timestamps.current_time
     touched_columns = self.class.__counter_touch_columns(touch)
     __keep_decimal_when_step_fails(attribute_name) do
-      delta = __add_to_attribute(attribute_name, by)
+      delta, step = __add_to_attribute(attribute_name, by)
       affected = self.class.__apply_counter_update(
         query.where(self.class.primary_name, :eq, primary_key_value),
         {attribute_name => delta},
         touch,
         touch_time,
-        from_record: true
+        from_record: step
       )
       if affected == 0 && self.class.__multitenant? && !self.class._unscoped?
         row_is_in_scope = self.class.__tenant_write_scope

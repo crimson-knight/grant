@@ -134,7 +134,8 @@ module Grant::Columns
         {% for column in @type.instance_vars.select(&.annotation(Grant::Column)) %}
           {% ann = column.annotation(Grant::Column) %}
           {% converter = ann[:converter] %}
-          {% family = converter.is_a?(Generic) ? converter.name.stringify : converter.stringify %}
+          # The converter may be written as `::Grant::...` or through an alias.
+          {% family = converter ? converter.resolve.name(generic_args: false).stringify : "" %}
           {% if ["Grant::Converters::Decimal128Column", "Grant::Converters::MoneyColumn"].includes?(family) %}
             when {{column.name.stringify}}
               Grant::Query::DecimalReading::Declaration.new(:fixed, {{ann[:precision]}}_u8, {{ann[:scale]}}_u8)
@@ -499,6 +500,38 @@ module Grant::Columns
     def {{decl.var.id}}_will_change! : Nil
       attribute_will_change!({{decl.var.stringify}})
     end
+
+    {% if options[:scale] && converter && parse_type(converter.stringify).resolve.name(generic_args: false).stringify == "Grant::Converters::Decimal" %}
+      # :nodoc:
+      # The scale of this column, for its counters. It stands in the record,
+      # like the setter, so every name means the same in both.
+      # collar: none, a counter step calls it. decimal_scale_forms_spec.cr walks every form of a scale.
+      def __decimal_scale_of_{{decl.var.id}} : Int32
+        ({{options[:scale]}}).to_i32
+      end
+
+      # A number, a constant and arithmetic on them give each model below this
+      # one the same scale, because a constant is looked up from here. Of
+      # everything else an abstract model cannot know that.
+      {% scale_is_shared = true; scale_nodes = [options[:scale]] %}
+      {% for node in scale_nodes %}
+        {% if node.is_a?(Expressions) %}
+          {% node.expressions.each { |part| scale_nodes << part } %}
+        {% elsif node.is_a?(Call) && node.receiver && !node.named_args && !node.block && !node.block_arg && %w(+ - * / // % **).includes?(node.name.stringify) %}
+          {% scale_nodes << node.receiver; node.args.each { |part| scale_nodes << part } %}
+        {% elsif !node.is_a?(NumberLiteral) && !node.is_a?(Path) %}
+          {% scale_is_shared = false %}
+        {% end %}
+      {% end %}
+      {% if scale_is_shared %}
+        # :nodoc:
+        # The scale of this column in every model below this one.
+        # collar: none, a counter of an abstract model calls it. decimal_scale_forms_spec.cr walks every form of a scale.
+        def self.__shared_decimal_scale_of_{{decl.var.id}} : Int32
+          ({{options[:scale]}}).to_i32
+        end
+      {% end %}
+    {% end %}
 
     # Assignment hook applied by the setter (see `normalizes`).
     private def __assign_hook_{{decl.var.id}}(value)

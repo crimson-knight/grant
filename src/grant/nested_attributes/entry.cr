@@ -1,4 +1,6 @@
-module Grant::NestedAttributes
+# What one submitted form remembers until it is stored.
+# :nodoc:
+module Grant::Bulk::NestedSubmission
   # Keeps a submitted record's position and progress together.
   #
   # :nodoc:

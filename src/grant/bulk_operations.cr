@@ -1,5 +1,10 @@
 require "./sql/fragment"
 
+# The classes that only Grant's own writes need stand in this module. An app's
+# code finds a constant of `Grant` itself, of a module that a model includes and
+# of the modules around those before the app's own class of that name (#771). No
+# model includes this module or a module inside of it, and no code of an app is
+# written out here. `class_names_spec.cr` keeps it so.
 module Grant::Bulk
   # How a bulk write treats a row that collides with a unique key. The adapter
   # turns it into `ON CONFLICT` (PostgreSQL, SQLite) or `ON DUPLICATE KEY`
@@ -31,6 +36,17 @@ module Grant::Bulk
                    @update_sql : Grant::Sql::Fragment? = nil,
                    @guard_column : String? = nil)
     end
+  end
+end
+
+# :nodoc:
+# Marks a counter statement for one record, and holds the rule that the record
+# read from its own scale, or nil.
+struct Grant::Bulk::RecordStep(D)
+  getter decimal : D
+
+  # Holds the rule of one step.
+  def initialize(@decimal : D)
   end
 end
 
@@ -133,7 +149,7 @@ module Grant::BulkOperations
       when {{ ivar.name.stringify }}
         {% if ann[:money] %}
           if value.is_a?(Grant::Columns::Type)
-            Grant::MoneyWrite.code(column, value)
+            Grant::Bulk::MoneyWrite.code(column, value)
           end
         {% end %}
         {% if ann[:converter] %}

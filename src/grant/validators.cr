@@ -1064,7 +1064,7 @@ module Grant::Validators
   # ```
   def valid?(skip_normalization : Bool = false, context : (Symbol | Array(Symbol))? = nil) : Bool
     previous = @_autosave_operation
-    operation = previous && previous.take_over_check?(object_id) ? previous : Grant::Autosave::Operation.new
+    operation = previous && previous.take_over_check?(object_id) ? previous : Grant::Bulk::AutosaveCall::Operation.new
     operation.checked << object_id
     @_autosave_operation = operation
     # A value that could not be converted to its column's type was recorded
