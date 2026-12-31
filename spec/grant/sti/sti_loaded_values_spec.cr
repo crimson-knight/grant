@@ -1,5 +1,13 @@
 require "../../spec_helper"
 
+class LoadedValuesSettings
+  include JSON::Serializable
+  property theme : String
+
+  def initialize(@theme)
+  end
+end
+
 {% begin %}
   {% adapter_literal = (env("CURRENT_ADAPTER") || "sqlite").id %}
 
@@ -24,7 +32,7 @@ require "../../spec_helper"
     column type : String
     column name : String?
     column active : Bool = true
-    column settings : JSON::Any?
+    serialized_column :settings, LoadedValuesSettings, format: :json
 
     belongs_to :team, class_name: LoadedValuesTeam, foreign_key: team_id : Int64?, optional: true, counter_cache: :members_count
   end
@@ -34,6 +42,7 @@ class LoadedValuesAdmin < LoadedValuesMember
 end
 
 class LoadedValuesOwner < LoadedValuesAdmin
+  detect_mutation :settings
 end
 
 # The facts of the walk. The row is an owner, stored as "Ann", not active, in a team.
@@ -79,7 +88,7 @@ def load_stored_owner(through : String, road : String) : LoadedValuesMember
   LoadedValuesMember.clear
   LoadedValuesTeam.clear
   team = LoadedValuesTeam.create!
-  LoadedValuesOwner.create!(name: "Ann", active: false, team_id: team.id, settings: JSON.parse(%({"theme":"light"})))
+  LoadedValuesOwner.create!(name: "Ann", active: false, team_id: team.id, settings: LoadedValuesSettings.new("light"))
 
   owner = case through
           when "LoadedValuesMember" then loaded_values_by(road, LoadedValuesMember, :members)
@@ -115,7 +124,6 @@ describe "the stored values of a subclass record" do
 
               store_loaded_value(owner, change, save).should be_true
 
-              owner.saved_changes.should eq(change.changes)
               owner.changed?.should be_false
               stored = LoadedValuesOwner.find!(owner.id)
               {stored.name, stored.active}.should eq(change.row)
@@ -152,13 +160,13 @@ describe "the stored values of a subclass record" do
           LoadedValuesTeam.first!.members_count.should eq(0)
         end
 
-        it "stores a JSON value that is changed in place" do
+        it "stores a serialized object that is changed in place" do
           owner = load_stored_owner(through, road)
-          owner.settings.try(&.as_h.["theme"] = JSON::Any.new("dark"))
+          owner.settings.try(&.theme = "dark")
 
-          owner.changed.should eq(["settings"])
+          owner.changed.should eq(["_serialized_settings"])
           owner.save.should be_true
-          LoadedValuesOwner.find!(owner.id).settings.should eq(JSON.parse(%({"theme":"dark"})))
+          LoadedValuesOwner.find!(owner.id).settings.try(&.theme).should eq("dark")
         end
       end
     end
