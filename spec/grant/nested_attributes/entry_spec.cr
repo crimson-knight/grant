@@ -100,6 +100,13 @@ describe Grant::NestedAttributes::Entry do
       list.map(&.continues?).should eq([true, true, false])
     end
 
+    it "starts at the list that created the child last when a key was given twice" do
+      gone = form.call("b", [second], nil)
+      gone.first.last.took_away(2_i64)
+      lists = [form.call("a", [none, none], [1_i64, 2_i64]), gone, form.call("c", [none], [2_i64]), form.call("d", [second], nil)]
+      Grant::NestedAttributes::Entry.joined(lists).map(&.pending_copy).should eq([{"c" => "yes", "d" => "yes"}])
+    end
+
     it "leaves an edit of a removed child alone" do
       gone = form.call("b", [first], nil)
       gone.first.last.took_away(1_i64)

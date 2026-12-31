@@ -311,6 +311,19 @@ describe "nested attributes: whose submission it is" do
       end
     end
 
+    it "gives back the key that stood beside a built publisher which a submission removed" do
+      leaflet = SubmissionOwner::Leaflet.create!(title: "Leaflet")
+      given = SubmissionOwner::Pub.create!(name: "Given")
+      leaflet.pub = SubmissionOwner::Pub.new(name: "Built")
+      leaflet.write_attribute("pub_id", given.id)
+      leaflet.pub_attributes = {"_destroy" => true}
+      leaflet.pub_id.should be_nil
+      leaflet.reset_pub
+      leaflet.save.should be_true
+      SubmissionOwner.link_of(leaflet).should eq("Given")
+      SubmissionOwner.pubs.should eq(["Given"])
+    end
+
     it "gives the link back when the submission was saved, reset and rolled back" do
       book = SubmissionOwner.stored_book
       SubmissionOwner.rolled_back do
@@ -646,6 +659,24 @@ describe "nested attributes: whose submission it is" do
       end
     end
 
+    it "updates a child that was there before, beside a new one, with every field of its edits" do
+      book = SubmissionOwner.stored_book
+      old = SubmissionOwner::Note.create!(book_id: book.id, text: "Old")
+      SubmissionOwner.rolled_back do
+        book.notes_attributes = {text: "New"}
+        book.save.should be_true
+        new_id = SubmissionOwner::Note.find_by!(text: "New").id
+        book.notes_attributes = [{id: new_id, text: "Newer"}, {id: old.id, text: "Older"}]
+        book.save.should be_true
+        book.notes_attributes = [{id: new_id, page: "1"}, {id: old.id, page: "2"}]
+      end
+      book.save.should be_true
+      book.errors.should be_empty
+      notes = SubmissionOwner::Note.where(book_id: book.id).order(id: :asc).to_a
+      notes.map { |note| {note.text, note.page} }.should eq([{"Older", "2"}, {"Newer", "1"}])
+      notes.first.id.should eq(old.id)
+    end
+
     it "stores only the newest list for a child that was there before" do
       book = SubmissionOwner.stored_book
       note = SubmissionOwner::Note.create!(book_id: book.id, text: "Old")
@@ -794,6 +825,22 @@ describe "nested attributes: whose submission it is" do
       end
     end
 
+    it "says the same when the row of a removed child was used again by hand" do
+      book = SubmissionOwner.stored_book
+      SubmissionOwner.rolled_back do
+        book.notes_attributes = {text: "One"}
+        book.save.should be_true
+        book.notes_attributes = {"id" => SubmissionOwner::Note.first!.id, "_destroy" => true}
+        book.save.should be_true
+        # SQLite gives the free key again, a server the next one.
+        by_hand = SubmissionOwner::Note.create!(book_id: book.id, text: "By hand")
+        book.notes_attributes = {id: by_hand.id, text: "Edited"}
+      end
+      book.save.should be_false
+      book.errors.first.to_s.should contain("is not associated with this record")
+      SubmissionOwner.notes_of(book).should be_empty
+    end
+
     it "says the same for a has_one" do
       folder = SubmissionOwner::Folder.create!(title: "Folder")
       id = nil
@@ -850,6 +897,21 @@ describe "nested attributes: whose submission it is" do
       book.save.should be_true
       book.errors.should be_empty
       SubmissionOwner.covers_of(book).should eq(["Blue"])
+    end
+
+    it "still gives the edited child to an owner whose first save refused it" do
+      book = SubmissionOwner::Book.new(title: "Book")
+      book.cover_attributes = {color: "Blue", size: "A4"}
+      SubmissionOwner::Cover.refusing = true
+      book.save
+      SubmissionOwner::Cover.refusing = false
+      SubmissionOwner.rolled_back do
+        book.save.should be_true
+        book.cover_attributes = {color: "Red"}
+      end
+      book.save.should be_true
+      book.errors.should be_empty
+      SubmissionOwner::Cover.where(book_id: book.id).to_a.map { |cover| {cover.color, cover.size} }.should eq([{"Red", "A4"}])
     end
 
     it "treats a list and a parent the same way" do
