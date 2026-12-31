@@ -399,6 +399,8 @@ describe "each kind of statement with a list, on Grant's SQLite engine" do
     sql = "SELECT count(*) FROM orders WHERE status IN (CASE abs(random()) % 2 WHEN 0 THEN 'open' ELSE 'closed' END)"
     # Half of 5,940 rows, with a spread of 39. One value for all rows gives 1,500.
     (2_600_i64..3_340_i64).should contain(counted.call(sql)[0].list_of_rows[0][0].should(be_a(Int64)))
+    # A search for one value would read 60 entries or none.
+    counted.call("SELECT id FROM orders WHERE status IN (CASE abs(random()) % 2 WHEN 0 THEN 'void' ELSE 'gone' END)")[1].should be >= IndexListKinds::ROWS
   end
 
   it "searches for the values bound now when a prepared statement runs again" do
