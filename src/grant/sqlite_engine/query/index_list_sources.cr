@@ -48,6 +48,9 @@ module Grant::SQLiteEngine::Query
         frame.add_table_source(self)
       end
       forget_position
+      # Its cursor can rest where a stretch of the run before ended. A write would
+      # put that row in the slot again, over the one that the search gives now.
+      plain_source.forget_position
       plain_source.open(frame)
       @keys_read = false
       @balance.restart unless frame.same_run?(@balance_for, @balance_run)
