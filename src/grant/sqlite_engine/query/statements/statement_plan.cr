@@ -33,20 +33,25 @@ module Grant::SQLiteEngine::Query
     @journal_choices : Tuple(Bool, Bool, Bool)? = nil
     @journal_settings = {false, false, false}
 
-    # The PRAGMA foreign_keys and defer_foreign_keys settings the plan's
-    # foreign key preparation last passed for. C expires a statement when
-    # either changes and prepares it again before it runs, so `run`
-    # repeats the preparation for new settings.
-    @foreign_key_settings : Tuple(Bool, Bool)? = nil
+    # The PRAGMA foreign_keys, defer_foreign_keys and recursive_triggers
+    # settings the plan's foreign key preparation last passed for. C expires a
+    # statement when one changes and prepares it again before it runs, so
+    # `run` repeats the preparation for new settings.
+    @foreign_key_settings : Tuple(Bool, Bool, Bool)? = nil
 
     # Runs the plan's foreign key preparation (`ForeignKeyPreparation`)
     # unless it passed already for the session's settings; raises C's
     # "foreign key mismatch" or "no such table" error.
     def prepare_foreign_keys(session : Session) : Nil
-      settings = {session.foreign_keys?, session.defer_foreign_keys?}
+      settings = {session.foreign_keys?, session.defer_foreign_keys?, session.recursive_triggers?}
       return if settings == @foreign_key_settings
-      ForeignKeyPreparation.check(session) { |preparation| prepare_foreign_keys_with(preparation) }
+      ForeignKeyPreparation.check(session, row_writer(session)) { |preparation| prepare_foreign_keys_with(preparation) }
       @foreign_key_settings = settings
+    end
+
+    # What changes the rows the plan writes itself.
+    protected def row_writer(session : Session) : RowWriter
+      session.trigger_compilation ? RowWriter::TriggerStep : RowWriter::Statement
     end
 
     # The plan's foreign key work, as C codes it; a plan that writes no

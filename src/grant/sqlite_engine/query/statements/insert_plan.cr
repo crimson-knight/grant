@@ -117,7 +117,7 @@ module Grant::SQLiteEngine::Query
     def prepare_foreign_keys_with(preparation : ForeignKeyPreparation) : Nil
       # A trigger's statement never counts as the single row C checks at once.
       multi_write = !@session.trigger_compilation.nil? || insert_choices[0]
-      preparation.insert(@table, multi_write, list_of_conflict_programs)
+      preparation.insert(@table, multi_write, list_of_conflict_programs, @override)
     end
 
     # The programs sqlite3GenerateConstraintChecks codes for the

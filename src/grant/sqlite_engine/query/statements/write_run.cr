@@ -48,9 +48,8 @@ module Grant::SQLiteEngine::Query
 
     # Rows CREATE TABLE ... AS SELECT copies count nowhere.
     property? silent = false
-    # True while an action (CASCADE, SET NULL) or REPLACE runs a nested
-    # write: it changes no counters the statement reports.
-    property nested = 0
+    # Depth of foreign key actions inside the current statement or trigger.
+    property nested = 0_u32
 
     # AUTOINCREMENT: the largest rowid per table (memMax), written to
     # sqlite_sequence when the statement ends.
@@ -160,16 +159,13 @@ module Grant::SQLiteEngine::Query
       returning.capture(rowid, row)
     end
 
-    # A row the statement changed counts in changes(); a row a trigger step
-    # changed counts in total_changes() when the step ends (OP_ResetCount);
-    # a row a foreign key action changed counts there at once, as the rows
-    # of C's action programs do, even when the statement then fails.
+    # A row the statement changed counts in changes(). A row a trigger step
+    # or a foreign key action changed counts in total_changes() when the step
+    # or the action ends (OP_ResetCount), even when the statement then fails.
     private def count_change : Nil
       return if @silent
-      if @nested > 0
-        @session.total_changes += 1
-      elsif @trigger_depth > 0
-        @step_changes += 1
+      if @nested > 0 || @trigger_depth > 0
+        @step_changes += 1_u64
       else
         @changes += 1
       end
@@ -1154,11 +1150,11 @@ module Grant::SQLiteEngine::Query
         @session.give_back_index_entry_list(entry_list)
       end
       give_up_lock_of_empty_table(table) if holds_lock
+      # OP_Delete counts the row, so a RAISE(FAIL) below an action finds it
+      # counted.
+      count_change unless replace
       parent_actions(table, row, nil) if foreign_keys?
-      unless replace
-        count_change
-        capture_returning(rowid, original_row)
-      end
+      capture_returning(rowid, original_row) unless replace
       fire_table_triggers(table, SQL::TriggerEvent::Delete, false, rowid, original_row, nil, nil, override) if fires
     end
 
@@ -1314,7 +1310,9 @@ module Grant::SQLiteEngine::Query
         if action == "RESTRICT"
           raise ConstraintError.new("FOREIGN KEY constraint failed")
         end
-        @nested += 1
+        outer_step_changes = @step_changes
+        @step_changes = 0_u64
+        @nested += 1_u32
         begin
           children.each do |child_rowid, child_row|
             current = refreshed(child_table, child_rowid, child_row)
@@ -1344,8 +1342,10 @@ module Grant::SQLiteEngine::Query
             # (codeRowTrigger's ignoreJump): the action goes on with the next
             # child, and the outer row with its own triggers.
           end
+          @session.total_changes += @step_changes.to_i64
         ensure
-          @nested -= 1
+          @nested -= 1_u32
+          @step_changes = outer_step_changes
         end
       end
     end

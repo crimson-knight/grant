@@ -271,6 +271,23 @@ describe "DROP TABLE of a table that refers to itself against C SQLite (item 3 o
   ])
 end
 
+describe "The audit row of a DROP TABLE against C SQLite (#465)" do
+  parent = ["PRAGMA foreign_keys = 1", "CREATE TABLE t(a INTEGER PRIMARY KEY, b)", "INSERT INTO t VALUES (1, 1)", "CREATE TABLE log(z)"]
+  child = "CREATE TABLE k(x REFERENCES t(a) ON DELETE CASCADE)"
+  audit = "CREATE TRIGGER g AFTER DELETE ON k BEGIN INSERT INTO log VALUES (old.x); END"
+  setup = parent + [child, "INSERT INTO k VALUES (1)", audit]
+  drop = ["DROP TABLE t", "SELECT * FROM log", "SELECT changes(), total_changes()", "SELECT * FROM k"]
+
+  ForeignKeyDifferential.check("logs the deleted key and counts all three writes", setup + drop)
+  ForeignKeyDifferential.check("restores both tables and removes the audit row on rollback",
+    setup + ["BEGIN"] + drop + ["ROLLBACK", "SELECT * FROM t", "SELECT * FROM k", "SELECT * FROM log"])
+  ForeignKeyDifferential.check("keeps the child without logging when keys are off", setup + ["PRAGMA foreign_keys = OFF"] + drop)
+  ForeignKeyDifferential.check("refuses an empty child whose audit table is missing",
+    parent + [child, "CREATE TRIGGER g AFTER DELETE ON k BEGIN INSERT INTO gone VALUES (old.x); END"] + drop + ["SELECT * FROM t"])
+  ForeignKeyDifferential.check("keeps both rows when RESTRICT stops the drop",
+    parent + ["CREATE TABLE k(x REFERENCES t(a) ON DELETE RESTRICT)", "INSERT INTO k VALUES (1)", audit] + drop + ["SELECT * FROM t"])
+end
+
 describe "The triggers of the child tables of a dropped table against C SQLite (item 3 of #355)" do
   on = "PRAGMA foreign_keys = ON"
   left = ["SELECT changes(), total_changes()", "SELECT x FROM log ORDER BY rowid", "SELECT * FROM c ORDER BY 1", "SELECT * FROM g ORDER BY 1",
@@ -296,12 +313,152 @@ describe "The triggers of the child tables of a dropped table against C SQLite (
     end
   end
 
-  # C refuses it while it prepares the statement, and changes() keeps its value.
-  # It also refuses it without a child row, as it does a DELETE.
-  ForeignKeyDifferential.check("refuse the DROP when one that fires names a missing table", [
-    "CREATE TABLE p(a UNIQUE)", "CREATE TABLE c(y REFERENCES p(a) ON DELETE CASCADE)", "CREATE TRIGGER m AFTER DELETE ON c BEGIN INSERT INTO missing VALUES (1); END",
-    on, "INSERT INTO p VALUES (1)", "INSERT INTO c VALUES (1)", "DROP TABLE p", "SELECT * FROM p", "SELECT * FROM c",
-  ], compares_counts: false)
+  ForeignKeyDifferential.check("end the open transaction with RAISE(ROLLBACK)", [
+    "CREATE TABLE log(x)", "CREATE TABLE p(a UNIQUE)", "CREATE TABLE c(b UNIQUE, y REFERENCES p(a) ON DELETE CASCADE)", "CREATE TABLE g(z)",
+    "CREATE TRIGGER r AFTER DELETE ON c WHEN old.b = 11 BEGIN SELECT RAISE(ROLLBACK, 'no'); END", on, "INSERT INTO p VALUES (1), (2)", "INSERT INTO c VALUES (10, 1), (11, 2)",
+    "BEGIN", "INSERT INTO g VALUES (7)", "DROP TABLE p",
+  ] + left + ["COMMIT"])
+
+  # The rows that a trigger step writes wait like any other for the COMMIT.
+  {"INSERT INTO c VALUES (20, 9)", "INSERT INTO p VALUES (9)"}.each do |step|
+    ForeignKeyDifferential.check("leave the COMMIT to judge what #{step} wrote under a deferred key", [
+      "CREATE TABLE log(x)", "CREATE TABLE p(a INTEGER PRIMARY KEY)", "CREATE TABLE g(z)",
+      "CREATE TABLE c(b UNIQUE, y REFERENCES p(a) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED)",
+      "CREATE TRIGGER r AFTER DELETE ON c WHEN old.b = 10 BEGIN #{step}; END", on, "INSERT INTO p VALUES (1), (2)", "INSERT INTO c VALUES (10, 1), (11, 2)",
+      "BEGIN", "DROP TABLE p",
+    ] + left + ["COMMIT", "ROLLBACK"] + left)
+  end
+
+  ForeignKeyDifferential.check("have their work undone by ROLLBACK TO", [
+    "CREATE TABLE log(x)", "CREATE TABLE p(a UNIQUE)", "CREATE TABLE c(b UNIQUE, y REFERENCES p(a) ON DELETE SET NULL)", "CREATE TABLE g(z)",
+    "CREATE TRIGGER r AFTER UPDATE ON c BEGIN INSERT INTO log VALUES (old.y); END", on, "INSERT INTO p VALUES (1), (2)", "INSERT INTO c VALUES (10, 1), (11, 2)",
+    "SAVEPOINT s", "DROP TABLE p",
+  ] + left + ["ROLLBACK TO s"] + left + ["DROP TABLE p", "RELEASE s"] + left)
+end
+
+# A row counts as it is deleted, before the actions run for it, and the rows of an
+# action count when the action ends (OP_Delete, OP_ResetCount). A trigger that
+# raises stops the action at its second row, so the first of them never counts.
+describe "The counts of a statement that a child's trigger stops, against C SQLite (#465)" do
+  tables = ["CREATE TABLE log(x)", "CREATE TABLE p(a INTEGER PRIMARY KEY)",
+            "CREATE TABLE c(b UNIQUE, y REFERENCES p(a) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED)", "PRAGMA foreign_keys = ON",
+            "INSERT INTO p VALUES (1), (2), (3)", "INSERT INTO c VALUES (10, 1), (11, 2), (12, 2), (13, 3)"]
+  after = ["SELECT changes(), total_changes()", "SELECT * FROM c ORDER BY 1", "ROLLBACK", "SELECT changes(), total_changes()", "SELECT * FROM p"]
+
+  ["DROP TABLE p", "DELETE FROM p"].each do |statement|
+    {"RAISE(ABORT, 'no')", "RAISE(FAIL, 'no')", "RAISE(ROLLBACK, 'no')", "RAISE(IGNORE)"}.each do |raises|
+      ForeignKeyDifferential.check_each("are C's for #{statement} with #{raises}", ["BEFORE", "AFTER"].map do |time|
+        trigger = "CREATE TRIGGER r #{time} DELETE ON c WHEN old.b = 12 BEGIN INSERT INTO log VALUES (total_changes()); SELECT #{raises}; END"
+        tables + [trigger, "BEGIN", statement, "SELECT * FROM log"] + after
+      end)
+    end
+  end
+end
+
+# C codes the actions, and the triggers of their tables, while it prepares the
+# DROP. A trigger that cannot compile refuses it before the first row goes, so
+# changes() and total_changes() keep their values. Each script runs without a
+# row, with a row of p alone, and with a row of c that refers to it.
+describe "A trigger that cannot compile, below a DROP TABLE, against C SQLite (#465)" do
+  on = "PRAGMA foreign_keys = ON"
+  p = "CREATE TABLE p(a INTEGER PRIMARY KEY)"
+  cascade = "CREATE TABLE c(k UNIQUE, y REFERENCES p(a) ON DELETE CASCADE)"
+  set_null = "CREATE TABLE c(k UNIQUE, y REFERENCES p(a) ON DELETE SET NULL)"
+  broken = ->(name : String, event : String) { "CREATE TRIGGER #{name}_broken AFTER #{event} BEGIN INSERT INTO gone_#{name} VALUES (1); END" }
+  # p2 is another parent, which the steps of c's trigger write to.
+  second = [p, cascade, "CREATE TABLE p2(a INTEGER PRIMARY KEY, b)", "CREATE TABLE c2(y REFERENCES p2(a) ON DELETE CASCADE ON UPDATE CASCADE)", "INSERT INTO p2 VALUES (1, 1), (2, 2)"]
+  step = ->(sql : String) { "CREATE TRIGGER s AFTER DELETE ON c BEGIN #{sql}; END" }
+  # A REPLACE into p3 can fire p3's DELETE trigger, with recursive_triggers on.
+  # A body takes the OR clause of the statement that fires it, so the trigger x
+  # of p2 replaces in p3 only below a REPLACE.
+  third = second + ["CREATE TABLE p3(a INTEGER PRIMARY KEY)", broken.call("p3", "DELETE ON p3")]
+  x = ->(event : String, sql : String) { "CREATE TRIGGER x #{event} ON p2 BEGIN #{sql} INTO p3 VALUES (1); END" }
+  upsert = "INSERT INTO p2 VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET"
+
+  {
+    "DELETE, under CASCADE"                                      => [p, cascade, broken.call("c", "DELETE ON c")],
+    "DELETE, under CASCADE, BEFORE the row goes"                 => [p, cascade, "CREATE TRIGGER r BEFORE DELETE ON c BEGIN INSERT INTO gone VALUES (1); END"],
+    "DELETE, in a WHEN that names a missing column"              => [p, cascade, "CREATE TRIGGER r AFTER DELETE ON c WHEN old.nope = 1 BEGIN SELECT 1; END"],
+    "DELETE, a TEMP trigger"                                     => [p, cascade, "CREATE TEMP TRIGGER r AFTER DELETE ON main.c BEGIN INSERT INTO gone VALUES (1); END"],
+    "UPDATE, under CASCADE, where none fires"                    => [p, cascade, broken.call("c", "UPDATE ON c")],
+    "UPDATE, under SET NULL"                                     => [p, set_null, broken.call("c", "UPDATE ON c")],
+    "UPDATE OF the key, under SET NULL"                          => [p, set_null, broken.call("c", "UPDATE OF y ON c")],
+    "UPDATE OF another column, where none fires"                 => [p, set_null, broken.call("c", "UPDATE OF k ON c")],
+    "DELETE, under SET NULL, where none fires"                   => [p, set_null, broken.call("c", "DELETE ON c")],
+    "UPDATE OF the key, under SET DEFAULT"                       => [p, "CREATE TABLE c(k UNIQUE, y DEFAULT 5 REFERENCES p(a) ON DELETE SET DEFAULT)", broken.call("c", "UPDATE OF y ON c")],
+    "both events, under RESTRICT, which changes no row"          => [p, "CREATE TABLE c(k UNIQUE, y REFERENCES p(a) ON DELETE RESTRICT)", broken.call("c", "UPDATE ON c"), "CREATE TRIGGER d AFTER DELETE ON c BEGIN INSERT INTO gone VALUES (1); END"],
+    "both events, under NO ACTION"                               => [p, "CREATE TABLE c(k UNIQUE, y REFERENCES p(a))", broken.call("c", "UPDATE ON c"), "CREATE TRIGGER d AFTER DELETE ON c BEGIN INSERT INTO gone VALUES (1); END"],
+    "DELETE on the dropped table itself"                         => [p, cascade, broken.call("p", "DELETE ON p")],
+    "DELETE on the grandchild"                                   => [p, cascade, "CREATE TABLE g(z REFERENCES c(k) ON DELETE CASCADE)", broken.call("g", "DELETE ON g")],
+    "DELETE on a table that a step deletes from"                 => second + [broken.call("p2", "DELETE ON p2"), step.call("DELETE FROM p2")],
+    "DELETE on the child of a table a step deletes from"         => second + [broken.call("c2", "DELETE ON c2"), step.call("DELETE FROM p2 WHERE a = 9")],
+    "UPDATE on the child of a table a step updates"              => second + [broken.call("c2", "UPDATE ON c2"), step.call("UPDATE p2 SET a = a + 10")],
+    "UPDATE on the child, where the step leaves the key"         => second + [broken.call("c2", "UPDATE ON c2"), step.call("UPDATE p2 SET b = 3")],
+    "DELETE on the child of a table a step replaces in"          => second + [broken.call("c2", "DELETE ON c2"), step.call("REPLACE INTO p2 VALUES (1, 5)")],
+    "UPDATE on the child of a table a step upserts"              => second + [broken.call("c2", "UPDATE ON c2"), step.call("INSERT INTO p2 VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET a = 7")],
+    "INSERT on a table that a step inserts into"                 => second + [broken.call("p2", "INSERT ON p2"), step.call("INSERT INTO p2 VALUES (6, 6)")],
+    "DELETE on a table a step replaces in"                       => second + [broken.call("p2", "DELETE ON p2"), step.call("REPLACE INTO p2 VALUES (1, 5)")],
+    "none, while two triggers fire each other"                   => second + [step.call("DELETE FROM c2"), "CREATE TRIGGER back AFTER DELETE ON c2 BEGIN DELETE FROM c; END"],
+    "UPDATE OF a key that a step sets by the name rowid"         => second + [broken.call("p2", "UPDATE OF a ON p2"), step.call("UPDATE p2 SET rowid = rowid + 5")],
+    "DELETE below a REPLACE that a trigger of SET NULL makes"    => [p, set_null, "CREATE TABLE p3(a INTEGER PRIMARY KEY)", broken.call("p3", "DELETE ON p3"), "CREATE TRIGGER s AFTER UPDATE ON c BEGIN REPLACE INTO p3 VALUES (1); END"],
+    "DELETE below a REPLACE that a trigger of CASCADE makes"     => third + [step.call("REPLACE INTO p3 VALUES (1)")],
+    "DELETE below a REPLACE that a trigger of a DO UPDATE makes" => third + [x.call("AFTER UPDATE", "REPLACE"), step.call("#{upsert} b = 3")],
+    "DELETE below a REPLACE that a trigger of an UPDATE makes"   => third + [x.call("AFTER UPDATE", "REPLACE"), step.call("UPDATE p2 SET b = 3")],
+    "DELETE below an INSERT that takes the REPLACE of its step"  => third + [x.call("AFTER DELETE", "INSERT"), step.call("REPLACE INTO p2 VALUES (1, 5)")],
+    "DELETE below an INSERT that a DELETE makes"                 => third + [x.call("AFTER DELETE", "INSERT"), step.call("DELETE FROM p2")],
+  }.each do |event, tables|
+    [on, "#{on}; PRAGMA recursive_triggers = ON"].each do |settings|
+      list_of_settings = settings.split("; ")
+      ForeignKeyDifferential.check_each("for #{event}#{list_of_settings.size == 2 ? ", with recursive_triggers" : ""}", [
+        [] of String, ["INSERT INTO p VALUES (1), (2)"], ["INSERT INTO p VALUES (1), (2)", "INSERT INTO c VALUES (10, 1), (11, NULL)"],
+      ].map do |rows|
+        tables + list_of_settings + rows + ["DROP TABLE p", "SELECT name FROM sqlite_schema ORDER BY name", "SELECT * FROM c"]
+      end)
+    end
+  end
+
+  {"CASCADE", "SET NULL"}.each do |action|
+    {"DELETE", "UPDATE"}.each do |event|
+      ForeignKeyDifferential.check("for #{event} on the dropped table, which refers to itself with #{action}", [
+        "CREATE TABLE p(a INTEGER PRIMARY KEY, y REFERENCES p(a) ON DELETE #{action})", broken.call("p", "#{event} ON p"), on,
+        "INSERT INTO p VALUES (1, NULL)", "DROP TABLE p", "SELECT name FROM sqlite_schema",
+      ])
+    end
+  end
+
+  # An error of the program itself is reported before one of a program below it.
+  {
+    "the child's before the grandchild's"                          => [p, cascade, "CREATE TABLE g(z REFERENCES c(k) ON DELETE CASCADE)", broken.call("g", "DELETE ON g"), broken.call("c", "DELETE ON c")],
+    "a key of the child before its trigger"                        => [p, "CREATE TABLE n(a)", "CREATE TABLE c(k REFERENCES n(a), y REFERENCES p(a) ON DELETE CASCADE)", broken.call("c", "DELETE ON c")],
+    "a key of the grandchild before a child trigger"               => [p, set_null, "CREATE TABLE g(z REFERENCES c(y) ON UPDATE CASCADE)", broken.call("c", "UPDATE ON c")],
+    "a step's table before the child of that table"                => second + [broken.call("p2", "DELETE ON p2"), broken.call("c2", "DELETE ON c2"), step.call("DELETE FROM p2")],
+    "a BEFORE INSERT trigger before the child of the replaced row" => third + [broken.call("c2", "DELETE ON c2"), x.call("BEFORE INSERT", "INSERT"), step.call("REPLACE INTO p2 VALUES (1, 5)")],
+    "a BEFORE UPDATE trigger before the child of the replaced row" => third + [broken.call("c2", "DELETE ON c2"), x.call("BEFORE UPDATE", "INSERT"), step.call("UPDATE OR REPLACE p2 SET a = 2")],
+    "the child of an upsert before an AFTER INSERT trigger"        => second + [broken.call("c2", "UPDATE ON c2"), broken.call("p2", "INSERT ON p2"), step.call("#{upsert} a = 3")],
+    "a BEFORE INSERT trigger before the child of an upsert"        => second + [broken.call("c2", "UPDATE ON c2"), "CREATE TRIGGER x BEFORE INSERT ON p2 BEGIN INSERT INTO gone VALUES (1); END", step.call("#{upsert} a = 3")],
+    "the newest child's of two"                                    => [p, cascade, "CREATE TABLE d(y REFERENCES p(a) ON DELETE CASCADE)", broken.call("c", "DELETE ON c"), broken.call("d", "DELETE ON d")],
+    "the newest trigger's of two"                                  => [p, cascade, broken.call("c", "DELETE ON c"), "CREATE TRIGGER r BEFORE DELETE ON c BEGIN INSERT INTO gone VALUES (1); END"],
+  }.each do |order, tables|
+    ForeignKeyDifferential.check_each("reports #{order}", ["OFF", "ON"].map do |recursive|
+      tables + [on, "PRAGMA recursive_triggers = #{recursive}", "INSERT INTO p VALUES (1)", "DROP TABLE p", "SELECT * FROM p"]
+    end)
+  end
+
+  ForeignKeyDifferential.check("refuses it in a transaction, which goes on", [
+    p, cascade, broken.call("c", "DELETE ON c"), on, "INSERT INTO p VALUES (1)", "INSERT INTO c VALUES (10, 1)", "BEGIN", "PRAGMA defer_foreign_keys = ON", "INSERT INTO p VALUES (2)",
+    "DROP TABLE IF EXISTS p", "INSERT INTO p VALUES (3)", "SAVEPOINT s", "DROP TABLE p", "RELEASE s", "COMMIT", "SELECT * FROM p", "SELECT * FROM c",
+  ])
+
+  ForeignKeyDifferential.check("lets it through once the table is there, and refuses it again once it is gone", [
+    p, cascade, broken.call("c", "DELETE ON c"), on, "INSERT INTO p VALUES (1)", "INSERT INTO c VALUES (10, 1)", "DROP TABLE p", "CREATE TABLE gone_c(x)", "BEGIN", "DROP TABLE p",
+    "SELECT * FROM gone_c", "ROLLBACK", "DROP TABLE gone_c", "DROP TABLE p", "DROP TRIGGER c_broken", "DROP TABLE p", "SELECT name FROM sqlite_schema ORDER BY name",
+  ])
+
+  ForeignKeyDifferential.check("lets it through with foreign_keys off", [p, cascade, broken.call("c", "DELETE ON c"), "INSERT INTO p VALUES (1)", "INSERT INTO c VALUES (10, 1)", "DROP TABLE p", "SELECT * FROM c"])
+
+  ForeignKeyDifferential.check("reports a generated child column that an action cannot set", [
+    p, "CREATE TABLE c(k, y AS (k) STORED REFERENCES p(a) ON DELETE SET NULL)", broken.call("c", "UPDATE ON c"), on, "INSERT INTO p VALUES (1)", "DROP TABLE p", "SELECT * FROM p",
+  ])
 end
 
 # With foreign_keys on, DROP TABLE runs a hidden DELETE of the rows, and changes()

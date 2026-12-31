@@ -7,13 +7,20 @@ require "../../../../src/grant/sqlite_engine"
 # with C SQLite 3.51.0.
 module ForeignKeyPreparationSpecFixture
   # p.b has no UNIQUE index, so c's key has no parent key; p.a is the
-  # rowid alias, a parent key k refers to.
+  # rowid alias, a parent key k refers to. The triggers of n, the child of m,
+  # name a table that is missing.
   SCHEMA = [
     "PRAGMA foreign_keys = ON",
     "CREATE TABLE p(a INTEGER PRIMARY KEY, b, d)",
     "CREATE TABLE c(x REFERENCES p(b))",
     "CREATE TABLE k(y REFERENCES p)",
     "CREATE TABLE q(a)",
+    "CREATE TABLE m(a INTEGER PRIMARY KEY, b)",
+    "CREATE TABLE n(y REFERENCES m ON DELETE CASCADE ON UPDATE CASCADE)",
+    "CREATE TRIGGER ni BEFORE INSERT ON n BEGIN INSERT INTO gone_i VALUES (1); END",
+    "CREATE TRIGGER nu AFTER UPDATE OF y ON n BEGIN INSERT INTO gone_u VALUES (1); END",
+    "CREATE TRIGGER nd AFTER DELETE ON n BEGIN INSERT INTO gone_d VALUES (1); END",
+    "CREATE TRIGGER mi AFTER INSERT ON m BEGIN INSERT INTO gone_m VALUES (1); END",
   ]
 
   def self.session : Grant::SQLiteEngine::Query::Session
@@ -33,10 +40,13 @@ module ForeignKeyPreparationSpecFixture
     session.write_table(name) || raise "no table #{name}"
   end
 
-  # The messages a preparation of the block records, in order.
-  def self.messages(& : Grant::SQLiteEngine::Query::ForeignKeyPreparation, Grant::SQLiteEngine::Query::Session ->) : Array(String)
+  # The messages a preparation of the block records, in order. *writer* is a
+  # `TriggerStep` or a `DropTable` below a DROP TABLE, whose triggers compile
+  # with it.
+  def self.messages(writer : Grant::SQLiteEngine::Query::RowWriter = :statement, & : Grant::SQLiteEngine::Query::ForeignKeyPreparation, Grant::SQLiteEngine::Query::Session ->) : Array(String)
     session = self.session
-    preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, false)
+    programs = writer.statement? ? nil : Grant::SQLiteEngine::Query::TriggerProgramCache.for_drop
+    preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, writer, programs)
     yield preparation, session
     preparation.list_of_messages
   end
@@ -53,7 +63,7 @@ describe Grant::SQLiteEngine::Query::ForeignKeyPreparation do
     it "raises the last message the block records" do
       session = ForeignKeyPreparationSpecFixture.session
       expect_raises(Grant::SQLiteEngine::SQLError, ForeignKeyPreparationSpecFixture::MISMATCH) do
-        Grant::SQLiteEngine::Query::ForeignKeyPreparation.check(session) do |preparation|
+        Grant::SQLiteEngine::Query::ForeignKeyPreparation.check(session, :statement) do |preparation|
           preparation.delete(ForeignKeyPreparationSpecFixture.table(session, "p"))
         end
       end
@@ -64,7 +74,7 @@ describe Grant::SQLiteEngine::Query::ForeignKeyPreparation do
         session = ForeignKeyPreparationSpecFixture.session
         ForeignKeyPreparationSpecFixture.run(session, "PRAGMA foreign_keys = OFF")
         ran = false
-        Grant::SQLiteEngine::Query::ForeignKeyPreparation.check(session) { ran = true }
+        Grant::SQLiteEngine::Query::ForeignKeyPreparation.check(session, :statement) { ran = true }
         ran.should be_false
       end
     end
@@ -72,10 +82,33 @@ describe Grant::SQLiteEngine::Query::ForeignKeyPreparation do
     context "just past the boundary: foreign keys on, a statement that records nothing" do
       it "raises nothing" do
         session = ForeignKeyPreparationSpecFixture.session
-        Grant::SQLiteEngine::Query::ForeignKeyPreparation.check(session) do |preparation|
+        Grant::SQLiteEngine::Query::ForeignKeyPreparation.check(session, :statement) do |preparation|
           preparation.delete(ForeignKeyPreparationSpecFixture.table(session, "q"))
         end
         session.prepare("DELETE FROM q WHERE 0").should_not be_nil
+      end
+    end
+
+    context "at the boundary: a DROP TABLE whose child has a trigger that cannot compile" do
+      it "raises the trigger's error" do
+        session = ForeignKeyPreparationSpecFixture.session
+        expect_raises(Grant::SQLiteEngine::SQLError, "no such table: main.gone_d") do
+          Grant::SQLiteEngine::Query::ForeignKeyPreparation.check(session, :drop_table) do |preparation|
+            preparation.delete(ForeignKeyPreparationSpecFixture.table(session, "m"))
+          end
+        end
+      end
+    end
+
+    context "just past the boundary: a DELETE of the same table" do
+      it "leaves the trigger until it fires" do
+        session = ForeignKeyPreparationSpecFixture.session
+        list_of_messages = ["the block did not run"]
+        Grant::SQLiteEngine::Query::ForeignKeyPreparation.check(session, :statement) do |preparation|
+          preparation.delete(ForeignKeyPreparationSpecFixture.table(session, "m"))
+          list_of_messages = preparation.list_of_messages
+        end
+        list_of_messages.should eq([] of String)
       end
     end
   end
@@ -117,6 +150,54 @@ describe Grant::SQLiteEngine::Query::ForeignKeyPreparation do
         expect_raises(Grant::SQLiteEngine::SQLError, ForeignKeyPreparationSpecFixture::MISMATCH) do
           session.prepare("INSERT INTO p VALUES (1, 2, 3), (2, 3, 4)")
         end
+      end
+    end
+  end
+
+  describe "#insert, in a trigger step below a DROP TABLE" do
+    it "compiles the BEFORE INSERT triggers of the table" do
+      ForeignKeyPreparationSpecFixture.messages(:trigger_step) do |preparation, session|
+        preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "n"), true, [] of Grant::SQLiteEngine::Query::ConflictProgram)
+      end.should eq(["no such table: main.gone_i"])
+    end
+
+    context "at the boundary: a REPLACE with recursive_triggers off" do
+      it "leaves the DELETE trigger, which does not fire, alone" do
+        ForeignKeyPreparationSpecFixture.messages(:trigger_step) do |preparation, session|
+          preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "n"), true, [Grant::SQLiteEngine::Query::ConflictProgram.replace_delete])
+        end.should_not contain("no such table: main.gone_d")
+      end
+    end
+
+    context "just past the boundary: an AFTER INSERT trigger alone" do
+      it "leaves it to the plan of the step, which compiles it next" do
+        ForeignKeyPreparationSpecFixture.messages(:trigger_step) do |preparation, session|
+          preparation.insert(ForeignKeyPreparationSpecFixture.table(session, "m"), true, [] of Grant::SQLiteEngine::Query::ConflictProgram)
+        end.should be_empty
+      end
+    end
+  end
+
+  describe "#update, in a trigger step below a DROP TABLE" do
+    it "compiles the UPDATE triggers of the table and of the child that ON UPDATE CASCADE updates" do
+      ForeignKeyPreparationSpecFixture.messages(:trigger_step) do |preparation, session|
+        preparation.update(ForeignKeyPreparationSpecFixture.table(session, "m"), [0], codes_replace: false)
+      end.should eq(["no such table: main.gone_u"])
+    end
+
+    context "at the boundary: a column that no key names" do
+      it "changes no child, so its trigger stays out" do
+        ForeignKeyPreparationSpecFixture.messages(:trigger_step) do |preparation, session|
+          preparation.update(ForeignKeyPreparationSpecFixture.table(session, "m"), [1], codes_replace: false)
+        end.should eq([] of String)
+      end
+    end
+
+    context "just past the boundary: SET names that leave out the trigger's column" do
+      it "does not fire the UPDATE OF trigger" do
+        ForeignKeyPreparationSpecFixture.messages(:trigger_step) do |preparation, session|
+          preparation.update(ForeignKeyPreparationSpecFixture.table(session, "n"), [0], codes_replace: false, list_of_changed_names: ["rowid"])
+        end.should be_empty
       end
     end
   end
@@ -165,6 +246,22 @@ describe Grant::SQLiteEngine::Query::ForeignKeyPreparation do
         ForeignKeyPreparationSpecFixture.messages do |preparation, session|
           preparation.delete(ForeignKeyPreparationSpecFixture.table(session, "c"))
         end.should_not eq([] of String)
+      end
+    end
+
+    context "at the boundary: a DROP TABLE of a table with a trigger of its own" do
+      it "leaves that trigger, which does not fire, alone" do
+        ForeignKeyPreparationSpecFixture.messages(:drop_table) do |preparation, session|
+          preparation.delete(ForeignKeyPreparationSpecFixture.table(session, "n"))
+        end.should eq([] of String)
+      end
+    end
+
+    context "just past the boundary: a DROP TABLE of its parent" do
+      it "records the error of the child's trigger" do
+        ForeignKeyPreparationSpecFixture.messages(:drop_table) do |preparation, session|
+          preparation.delete(ForeignKeyPreparationSpecFixture.table(session, "m"))
+        end.should eq(["no such table: main.gone_d"])
       end
     end
   end

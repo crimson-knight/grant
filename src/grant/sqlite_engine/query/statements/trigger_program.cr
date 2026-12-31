@@ -144,11 +144,23 @@ module Grant::SQLiteEngine::Query
   class TriggerProgramCache
     @programs = {} of {TriggerDefinition, ConflictAction} => TriggerProgram
     # Why programs did not compile, for a cache that asks after many of them
-    # (*remembers_failures*). Such a cache lives as long as one analysis, so a
-    # table created later is never missed.
+    # (*remembers_failures*). Such a cache lives as long as one analysis, or as
+    # the plan of one DROP, so a table created later is never missed.
     @failures = {} of {TriggerDefinition, ConflictAction} => Exception
 
-    def initialize(@remembers_failures : Bool = false)
+    # The foreign key actions whose programs are coded already, each once
+    # (getRowTrigger): *true* for ON UPDATE. Only the programs of a DROP TABLE
+    # have the list. It says that the triggers of an action's table compile
+    # with them, before the statement runs (`RowWriter`).
+    getter list_of_coded_actions : Set({ForeignKeyRule, Bool})?
+
+    # Creates a cache for one analysis, preparation or execution.
+    def initialize(@remembers_failures : Bool = false, @list_of_coded_actions : Set({ForeignKeyRule, Bool})? = nil)
+    end
+
+    # The programs of one DROP TABLE.
+    def self.for_drop : TriggerProgramCache
+      new(remembers_failures: true, list_of_coded_actions: Set({ForeignKeyRule, Bool}).new)
     end
 
     # Compiles, or finds, the programs of the triggers in *list* that
@@ -333,7 +345,7 @@ module Grant::SQLiteEngine::Query
 
   # What a trigger program saves of the statement that fired it, and
   # gives back when it ends (sqlite3VdbeFrameRestore).
-  record TriggerFrameState, nested : Int32, step_changes : Int64, last_insert_rowid : Int64, changes : Int64
+  record TriggerFrameState, nested : UInt32, step_changes : UInt64, last_insert_rowid : Int64, changes : UInt64
 
   class WriteTable
     @list_of_triggers : Array(TriggerDefinition)? = nil
@@ -353,15 +365,16 @@ module Grant::SQLiteEngine::Query
 
   class WriteRun
     # SQLITE_MAX_TRIGGER_DEPTH.
-    MAX_TRIGGER_DEPTH = 1000
+    MAX_TRIGGER_DEPTH = 1000_u16
 
     # The trigger programs the statement compiled; programs for triggers
     # it did not foresee (a foreign key action's table) are added.
     property trigger_programs : TriggerProgramCache? = nil
     # How many trigger programs are running.
-    getter trigger_depth = 0
-    # Rows the running trigger step changed (Vdbe.nChange of its frame).
-    @step_changes = 0_i64
+    getter trigger_depth = 0_u16
+    # Rows in this trigger step or foreign key action. Publish the count
+    # through SQLite's signed 64-bit interface only on completion.
+    @step_changes = 0_u64
     # Made when the first trigger fires: most statements fire none.
     private getter list_of_running_triggers : Array(TriggerDefinition) { [] of TriggerDefinition }
 
@@ -369,7 +382,7 @@ module Grant::SQLiteEngine::Query
     def fire_table_triggers(table : WriteTable, event : SQL::TriggerEvent, before : Bool, old_rowid : Int64?,
                             old : Array(Value)?, new_rowid : Int64?, new : Array(Value)?, override : ConflictAction,
                             list_of_changed_names : Array(String)? = nil) : Nil
-      return if @silent || own_triggers_off?
+      return if @silent || !row_writer.fires_triggers?
       list = table.list_of_triggers(@session)
       return if list.empty?
       fire_triggers(list, table.trigger_target, event, before, old_rowid, old, new_rowid, new, override, list_of_changed_names)
@@ -395,21 +408,23 @@ module Grant::SQLiteEngine::Query
     # (sqlite3FkDropTable sets disableTriggers).
     property? triggers_disabled = false
 
-    # Whether the row under way is one DROP TABLE deletes itself. The rows a
-    # foreign key action changes for it fire their triggers: C codes the action
-    # with a parser of its own (fkActionTrigger), where disableTriggers is 0.
-    private def own_triggers_off? : Bool
-      @triggers_disabled && @nested == 0 && @trigger_depth == 0
+    # What changes the row under way. The switch of a DROP TABLE holds for the
+    # rows it deletes itself: C codes the action with a parser of its own
+    # (fkActionTrigger), where disableTriggers is 0.
+    private def row_writer : RowWriter
+      return RowWriter::ForeignKeyAction if @nested > 0
+      return RowWriter::TriggerStep if @trigger_depth > 0
+      @triggers_disabled ? RowWriter::DropTable : RowWriter::Statement
     end
 
     # Whether *table* has a trigger for *event*, in a run that fires them.
     def triggers_for?(table : WriteTable, event : SQL::TriggerEvent) : Bool
-      !@silent && !own_triggers_off? && table.has_triggers_for?(@session, event)
+      !@silent && row_writer.fires_triggers? && table.has_triggers_for?(@session, event)
     end
 
     # Whether a trigger fires for *event* at this time on *table*.
     def triggers_fire?(table : WriteTable, event : SQL::TriggerEvent, before : Bool) : Bool
-      return false if @silent || own_triggers_off?
+      return false if @silent || !row_writer.fires_triggers?
       table.list_of_triggers(@session).any? { |trigger| trigger.event == event && trigger.before? == before }
     end
 
@@ -419,28 +434,29 @@ module Grant::SQLiteEngine::Query
       if @trigger_depth >= MAX_TRIGGER_DEPTH
         raise SQLError.new("too many levels of trigger recursion")
       end
-      state = TriggerFrameState.new(@nested, @step_changes, @session.last_insert_rowid, @session.changes)
-      @nested = 0
-      @step_changes = 0_i64
-      @trigger_depth += 1
+      state = TriggerFrameState.new(@nested, @step_changes, @session.last_insert_rowid, @session.changes.to_u64)
+      @nested = 0_u32
+      @step_changes = 0_u64
+      @trigger_depth += 1_u16
       list_of_running_triggers << trigger
       state
     end
 
+    # Restores the enclosing statement or action, including its unfinished writes.
     def leave_trigger(state : TriggerFrameState) : Nil
       list_of_running_triggers.pop
-      @trigger_depth -= 1
+      @trigger_depth -= 1_u16
       @nested = state.nested
       @step_changes = state.step_changes
       @session.last_insert_rowid = state.last_insert_rowid
-      @session.changes = state.changes
+      @session.changes = state.changes.to_i64
     end
 
     # OP_ResetCount after a trigger step.
     def finish_trigger_step : Nil
-      @session.total_changes += @step_changes
-      @session.changes = @step_changes
-      @step_changes = 0_i64
+      @session.total_changes += @step_changes.to_i64
+      @session.changes = @step_changes.to_i64
+      @step_changes = 0_u64
     end
 
     # NEW of a BEFORE INSERT trigger: the row with its columns' affinity

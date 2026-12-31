@@ -106,6 +106,101 @@ describe Grant::SQLiteEngine::Query::WriteRun do
     end
   end
 
+  describe "#enter_trigger" do
+    it "saves the action depth and restores the outer count on return" do
+      session = fixture.session
+      trigger = fixture.table(session, "c").list_of_triggers(session).first
+      fixture.dropping(session) do |run, parent|
+        run.nested = 1
+        state = run.enter_trigger(trigger)
+        state.nested.should eq(1_u32)
+        state.step_changes.should eq(0_u64)
+        state.changes.should eq(session.changes)
+        run.nested.should eq(0_u32)
+        run.triggers_for?(parent, delete).should be_true
+        run.leave_trigger(state)
+        run.nested.should eq(1_u32)
+        run.nested = 0
+        run.triggers_for?(parent, delete).should be_false
+      end
+    end
+
+    context "at the boundary: the last trigger frame" do
+      it "accepts 1,000 frames and restores the DROP after the last return" do
+        session = fixture.session
+        trigger = fixture.table(session, "c").list_of_triggers(session).first
+        fixture.dropping(session) do |run, parent|
+          frames = Array.new(1000_u16) { run.enter_trigger(trigger) }
+          run.trigger_depth.should eq(1000_u16)
+          run.triggers_for?(parent, delete).should be_true
+          frames.reverse_each { |frame| run.leave_trigger(frame) }
+          run.trigger_depth.should eq(0_u16)
+          run.triggers_for?(parent, delete).should be_false
+        end
+      end
+    end
+
+    context "just past the boundary: one more trigger" do
+      it "refuses frame 1,001 without changing the stack" do
+        session = fixture.session
+        trigger = fixture.table(session, "c").list_of_triggers(session).first
+        fixture.dropping(session) do |run, parent|
+          frames = Array.new(1000_u16) { run.enter_trigger(trigger) }
+          expect_raises(Grant::SQLiteEngine::SQLError, "too many levels of trigger recursion") { run.enter_trigger(trigger) }
+          run.trigger_depth.should eq(1000_u16)
+          frames.reverse_each { |frame| run.leave_trigger(frame) }
+          run.trigger_depth.should eq(0_u16)
+          run.triggers_for?(parent, delete).should be_false
+        end
+      end
+    end
+  end
+
+  describe "#leave_trigger" do
+    it "restores the silent DROP after both child triggers see only completed writes" do
+      session = fixture.session
+      fixture.rows(session, "DROP TRIGGER cd")
+      fixture.rows(session, "INSERT INTO c VALUES (2)")
+      fixture.rows(session, "CREATE TRIGGER cd AFTER DELETE ON c BEGIN INSERT INTO log VALUES (total_changes()); END")
+      before = session.total_changes.to_u64
+      fixture.dropping(session) do |run, parent|
+        run.triggers_for?(parent, delete).should be_false
+        run.delete_row(parent, 2_i64, [2_i64] of Grant::SQLiteEngine::Value)
+        run.trigger_depth.should eq(0_u16)
+        run.triggers_for?(parent, delete).should be_false
+        session.total_changes.should eq(before + 4_u64)
+        run.delete_row(parent, 1_i64, [1_i64] of Grant::SQLiteEngine::Value)
+      end
+      fixture.rows(session, "SELECT x FROM log ORDER BY rowid").should eq([before.to_s, (before + 1_u64).to_s])
+      session.total_changes.should eq(before + 6_u64)
+    end
+
+    context "at the boundary: no child matches" do
+      it "counts only the parent" do
+        session = fixture.session
+        before = session.total_changes.to_u64
+        fixture.drop_row(session, 1_i64)
+        session.total_changes.should eq(before + 1_u64)
+        fixture.rows(session, "SELECT x FROM log").should be_empty
+      end
+    end
+
+    context "just past the boundary: the second child refuses the action" do
+      it "keeps completed steps and discards the action count" do
+        session = fixture.session
+        fixture.rows(session, "DROP TRIGGER cd")
+        fixture.rows(session, "INSERT INTO c VALUES (2)")
+        fixture.rows(session, "CREATE TRIGGER cd AFTER DELETE ON c BEGIN INSERT INTO log VALUES (old.x); SELECT RAISE(ABORT, 'second child') WHERE old.rowid = 2; END")
+        before = session.total_changes.to_u64
+        expect_raises(Grant::SQLiteEngine::Query::ConstraintError, "second child") { fixture.drop_row(session, 2_i64) }
+        session.changes.should eq(0_u8)
+        session.total_changes.should eq(before + 2_u64)
+        fixture.rows(session, "SELECT x FROM c").should eq(["2", "2"])
+        fixture.rows(session, "SELECT x FROM log").should be_empty
+      end
+    end
+  end
+
   describe "#fire_table_triggers" do
     it "fires the triggers of a deleted row" do
       session = fixture.session
@@ -128,6 +223,134 @@ describe Grant::SQLiteEngine::Query::WriteRun do
         expect_raises(Grant::SQLiteEngine::Error, "the child refuses") { fixture.drop_row(session, 2_i64) }
         fixture.rows(session, "SELECT x FROM c").should eq(["2"])
         fixture.rows(session, "SELECT x FROM log").should be_empty
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::TriggerProgramCache do
+  fixture = DropTableTriggerFixture
+  cache = Grant::SQLiteEngine::Query::TriggerProgramCache
+
+  describe ".for_drop" do
+    it "remembers why a trigger did not compile" do
+      session = fixture.session
+      fixture.rows(session, "CREATE TRIGGER broken AFTER DELETE ON log BEGIN INSERT INTO gone VALUES (1); END")
+      table = fixture.table(session, "log")
+      trigger = table.list_of_triggers(session).first
+      programs = cache.for_drop
+      programs.compiles?(session, trigger, table.trigger_target, :default).should be_false
+      fixture.rows(session, "CREATE TABLE gone(x)")
+      programs.compiles?(session, trigger, table.trigger_target, :default).should be_false
+      cache.for_drop.compiles?(session, trigger, table.trigger_target, :default).should be_true
+    end
+
+    context "at the boundary: a DROP that has coded no action yet" do
+      it "has an empty list of them" do
+        cache.for_drop.list_of_coded_actions.should eq(Set({Grant::SQLiteEngine::Query::ForeignKeyRule, Bool}).new)
+      end
+    end
+
+    context "just past the boundary: the next DROP" do
+      it "starts with a list of its own" do
+        session = fixture.session
+        programs = cache.for_drop
+        Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, :drop_table, programs).delete(fixture.table(session, "p"))
+        cache.for_drop.list_of_coded_actions.try(&.size).should_not eq(programs.list_of_coded_actions.try(&.size))
+      end
+    end
+  end
+
+  describe "#list_of_coded_actions" do
+    it "holds each action once that a DROP TABLE prepared" do
+      session = fixture.session
+      programs = cache.for_drop
+      preparation = Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, :drop_table, programs)
+      2.times { preparation.delete(fixture.table(session, "p")) }
+      programs.list_of_coded_actions.try(&.size).should eq(1_u8)
+    end
+
+    context "at the boundary: a table no key refers to" do
+      it "stays empty" do
+        session = fixture.session
+        programs = cache.for_drop
+        Grant::SQLiteEngine::Query::ForeignKeyPreparation.new(session, :drop_table, programs).delete(fixture.table(session, "log"))
+        programs.list_of_coded_actions.try(&.size).should eq(0_u8)
+      end
+    end
+
+    context "just past the boundary: the programs of any other statement" do
+      it "is nil, so an action's triggers compile as they fire" do
+        cache.new.list_of_coded_actions.should be_nil
+      end
+    end
+  end
+end
+
+describe Grant::SQLiteEngine::Query::SchemaPlan do
+  fixture = DropTableTriggerFixture
+
+  # The step of c's trigger replaces a row of q, which fires q's DELETE trigger
+  # only with recursive_triggers on.
+  tables = ["CREATE TABLE q(a INTEGER PRIMARY KEY)", "CREATE TRIGGER qd AFTER DELETE ON q BEGIN INSERT INTO gone VALUES (1); END",
+            "DROP TRIGGER cd", "CREATE TRIGGER cd AFTER DELETE ON c BEGIN REPLACE INTO q VALUES (1); END"]
+
+  describe "#prepare_foreign_keys" do
+    it "matches fresh preparation across every ordered change of the three settings" do
+      session = fixture.session
+      tables.each { |sql| fixture.rows(session, sql) }
+      sql = "DROP TABLE p"
+      statement = Grant::SQLiteEngine::SQL::Parser.parse(sql)
+      raise "expected DROP" unless statement.is_a?(Grant::SQLiteEngine::SQL::Drop)
+      plan = Grant::SQLiteEngine::Query::SchemaPlan.new(session, statement, sql)
+      settings = ["foreign_keys", "recursive_triggers", "defer_foreign_keys"]
+      # Indexable#each_permutation counts down to -1 using the argument's type.
+      orders = [0_u8, 1_u8, 2_u8, 3_u8].flat_map { |size| settings.permutations(size.to_i32) }
+      orders.size.should eq(16_u8)
+      orders.first.should be_empty
+      orders.each do |before|
+        orders.each do |after|
+          [before, after, before].each do |enabled|
+            (settings - enabled).each { |key| fixture.rows(session, "PRAGMA #{key} = OFF") }
+            enabled.each { |key| fixture.rows(session, "PRAGMA #{key} = ON") }
+            if enabled.includes?("foreign_keys") && enabled.includes?("recursive_triggers")
+              expect_raises(Grant::SQLiteEngine::SQLError, "no such table: main.gone") { session.prepare(sql) }
+              expect_raises(Grant::SQLiteEngine::SQLError, "no such table: main.gone") { plan.prepare_foreign_keys(session) }
+            else
+              session.prepare(sql).should_not be_nil
+              plan.prepare_foreign_keys(session).should be_nil
+            end
+          end
+        end
+      end
+      fixture.rows(session, "SELECT x FROM c").should eq(["2"])
+    end
+
+    it "compiles the triggers below a DROP TABLE for the settings of the moment" do
+      session = fixture.session
+      tables.each { |sql| fixture.rows(session, sql) }
+      session.prepare("DROP TABLE p").step.should be_false
+      fixture.rows(session, "SELECT x FROM c").should be_empty
+    end
+
+    context "at the boundary: recursive_triggers goes on before the DROP is prepared" do
+      it "refuses the DROP while it is prepared" do
+        session = fixture.session
+        (tables + ["PRAGMA recursive_triggers = ON"]).each { |sql| fixture.rows(session, sql) }
+        expect_raises(Grant::SQLiteEngine::SQLError, "no such table: main.gone") { session.prepare("DROP TABLE p") }
+      end
+    end
+
+    context "just past the boundary: recursive_triggers goes on after the DROP was prepared" do
+      it "prepares it again and refuses it before a row goes" do
+        session = fixture.session
+        tables.each { |sql| fixture.rows(session, sql) }
+        query = session.prepare("DROP TABLE p")
+        fixture.rows(session, "PRAGMA recursive_triggers = ON")
+        before = {session.changes, session.total_changes}
+        expect_raises(Grant::SQLiteEngine::SQLError, "no such table: main.gone") { query.step }
+        {session.changes, session.total_changes}.should eq(before)
+        fixture.rows(session, "SELECT x FROM c").should eq(["2"])
       end
     end
   end
