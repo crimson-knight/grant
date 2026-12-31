@@ -77,8 +77,13 @@ struct Grant::Counters::DecimalColumn
     if @sqlite
       {"grant_decimal_add(COALESCE(#{quoted}, 0), #{placeholder}, #{@scale})", amount.to_s}
     elsif @postgres
-      # The amount takes the type of the column, as it does in a plain sum.
-      {"ROUND(COALESCE(#{quoted}, 0)::text::numeric + COALESCE(#{placeholder}, #{quoted})::text::numeric, #{@scale})", amount.to_s}
+      # The amount keeps all its digits, so the sum is rounded once. A column of
+      # whole numbers refuses a fraction, as it does in a plain sum. The empty
+      # text keeps PostgreSQL from reading the amount as a whole number earlier.
+      stored = "COALESCE(#{quoted}, 0)"
+      whole = "(#{placeholder}::text || left(#{stored}::text, 0))::bigint"
+      added = "CASE WHEN pg_typeof(#{stored})::text IN ('integer', 'bigint') THEN #{whole} ELSE #{placeholder}::text::numeric END"
+      {"ROUND(#{stored}::text::numeric + #{added}, #{@scale})", amount.to_s}
     else
       mysql_assignment(quoted, placeholder, amount)
     end
@@ -87,6 +92,7 @@ struct Grant::Counters::DecimalColumn
   # MySQL has to be told how many places a decimal has, and it has 30 at most.
   # An amount with more places is added in tenths or hundredths of the last one,
   # so that the sum is rounded once.
+  # collar: none, assignment calls it. decimal_table_types_spec.cr checks the last place that MySQL has and the ones past it.
   private def mysql_assignment(quoted : String, placeholder : String, amount : BigDecimal) : {String, String}
     # Half of the 30th place is a 31st one. Of all digits past it the sum only needs to know that there are some.
     if amount.scale > MYSQL_SCALE + 1

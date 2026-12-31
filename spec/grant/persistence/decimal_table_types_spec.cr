@@ -74,7 +74,7 @@ describe "A counter of a BigDecimal column with a scale, by the type in the tabl
           {"1", "0.12673", "1.13"}, {"1", "0.005", "1.01"}, {"-1", "-0.005", "-1.01"}, {"NULL", "2.125", "2.13"},
           {"1.004", "0.004", "1.01"},
           # A sum in a floating-point type lies below the half in some of these.
-          {"1.1", "0.005", "1.11"}, {"1.13", "0.005", "1.14"}, {"1.3", "0.005", "1.31"}, {"0.7", "0.005", "0.71"}, {"-1.1", "-0.005", "-1.11"},
+          {"1.1", "0.005", "1.11"}, {"1.13", "0.005", "1.14"}, {"1.3", "0.005", "1.31"}, {"0.7", "0.005", "0.71"}, {"-1.1", "-0.005", "-1.11"}, {"-1.3", "-0.005", "-1.31"},
         }.each do |start, amount, sum|
           DecimalTableTypes.add(call, "c#{index}", start, amount).should eq(BigDecimal.new(sum))
         end
@@ -94,19 +94,24 @@ describe "A counter of a BigDecimal column with a scale, by the type in the tabl
     end
   end
 
-  if CURRENT_ADAPTER == "mysql"
-    it "rounds once with an amount of more places than MySQL keeps" do
+  unless CURRENT_ADAPTER == "sqlite"
+    it "rounds once with an amount of more places than the column keeps" do
       {
         {"1", "0.00499999999999999999", "1"}, {"1", "0.004#{"9" * 40}", "1"}, {"1", "0.005#{"0" * 40}1", "1.01"}, {"NULL", "0.004#{"9" * 28}", "0"},
         {"-1.01", "0.005", "-1.01"}, {"-1.01", "0.005#{"0" * 40}1", "-1"}, {"-1.01", "0.004#{"9" * 40}", "-1.01"}, {"-1", "-0.005#{"0" * 40}1", "-1.01"},
+        # More digits than a type of four bytes has.
+        {"0", "1234.5649", "1234.56"}, {"0", "10000.0049", "10000"}, {"0", "1234567", "1234567"},
       }.each do |start, amount, sum|
-        {"DOUBLE", "DECIMAL(65,30)"}.each do |type|
-          column = "c#{DecimalTableTypes::TYPES.index!({type, true})}"
+        DecimalTableTypes::TYPES.each_with_index do |(type, takes_a_fraction), index|
+          next unless takes_a_fraction
+          column = "c#{index}"
           {"update_counters", "increment!"}.each { |call| DecimalTableTypes.add(call, column, start, amount).should eq(BigDecimal.new(sum)) }
         end
       end
     end
+  end
 
+  if CURRENT_ADAPTER == "mysql"
     it "refuses a sum that MySQL cannot hold" do
       column = "c#{DecimalTableTypes::TYPES.index!({"DOUBLE", true})}"
       # MySQL keeps 17 places while it adds, so 48 of the 65 digits are left.

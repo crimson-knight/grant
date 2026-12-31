@@ -26,8 +26,13 @@ module DecimalScaleForms
     end
   end
 
-  # Adds a number that the caller names or works out.
+  # Adds a number that the caller names or works out. `/` of two numbers gives a
+  # fraction, which no record takes as a scale, so this one gives a whole number.
   struct Step
+    def /(other : Int32) : Int32
+      other
+    end
+
     def +(other : Int32) : Int32
       other
     end
@@ -112,6 +117,11 @@ module DecimalScaleForms
     {"STEP.+(other: digits)", 2, true},
     {"STEP.+(1) { digits }", 2, true},
     {"STEP.+(1, &add_one)", 2, true},
+    {"STEP / 2", 2, false},
+    {"WIDE // 2", 1, false},
+    {"WIDE % 2", 1, false},
+    # The class of a method's answer is not the class of the record.
+    {"(digits.class == Int32 ? 2 : 3)", 2, true},
   ]
 
   # The scales of the two tables here that an abstract model knows: numbers,
@@ -121,6 +131,7 @@ module DecimalScaleForms
     "AROUND", "Name::SCALE", "DECIMAL_FORM_SCALE + 1", "DECIMAL_FORM_SCALE, precision: FROM_PARENT",
     "FROM_PARENT, converter: ::Grant::Converters::Decimal", "FROM_PARENT, converter: DecimalScaleForms::StoredAsText",
     "3", "::DecimalScaleForms::AROUND", "(WIDE - 1) * -1 + 2 ** 2",
+    "STEP / 2", "WIDE // 2", "WIDE % 2",
   }
 
   # The scales of the two tables here that ask the class of the record. A model
@@ -217,6 +228,8 @@ module DecimalScaleForms
     column by_state : BigDecimal?, precision: 20, scale: 10
     column only_below : BigDecimal?, precision: 20, scale: 10
     column by_class : BigDecimal?, precision: 20, scale: 10
+    column by_record : BigDecimal?, precision: 20, scale: 10
+    column plain_below : Int32?
     {% for form, index in FORMS %}
       column form_{{ index }} : BigDecimal?, precision: 20, scale: 10
     {% end %}
@@ -246,6 +259,44 @@ module DecimalScaleForms
     table decimal_scale_form_rows
     column id : Int64, primary: true
     column handed_down : BigDecimal?, scale: 3
+    column by_class : BigDecimal?, scale: self.class.places
+
+    def self.places : Int32
+      2
+    end
+  end
+
+  # One model inherits from it.
+  abstract class OnlyOneBelow < Grant::Base
+    connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+    table decimal_scale_form_rows
+    column id : Int64, primary: true
+    column handed_down : BigDecimal?, scale: 3
+    column by_class : BigDecimal?, scale: self.class.places
+
+    def self.places : Int32
+      2
+    end
+  end
+
+  class TheOneBelow < OnlyOneBelow
+    table decimal_scale_form_rows
+  end
+
+  # A row whose key has two columns.
+  class RowWithTwoKeys < Grant::Base
+    include Grant::CompositePrimaryKey
+
+    connection {{ (env("CURRENT_ADAPTER") || "sqlite").id }}
+    table decimal_scale_form_rows
+    column id : Int64, primary: true, auto: false
+    column state : String, primary: true, auto: false
+    column by_record : BigDecimal?, scale: digits
+    composite_primary_key id, state
+
+    def digits : Int32
+      state == "Open" ? 2 : 3
+    end
   end
 
   # Declares every form. The models below it inherit the columns.
@@ -363,6 +414,7 @@ module DecimalScaleForms
   class Below < Above
     table decimal_scale_form_rows
     column only_below : BigDecimal?, scale: 1
+    column plain_below : Int32?
   end
 
   # A row whose *column* holds 1.
@@ -604,6 +656,38 @@ describe "The scale of a BigDecimal column" do
     DecimalScaleForms.without_a_record(DecimalScaleForms::Below, "only_below").should eq(DecimalScaleForms.rounded_or_refused("only_below", 1))
   end
 
+  it "adds to a column without a scale that only a model below declares" do
+    id = DecimalScaleForms.start("plain_below")
+    DecimalScaleForms::Above.update_counters(id, {"plain_below" => 1})
+    DecimalScaleForms::TableMaker.find!(id).plain_below.should eq(2)
+  end
+
+  it "refuses a scale that asks the class for a model with one model below it" do
+    DecimalScaleForms.without_a_record(DecimalScaleForms::Above, "by_class").should eq({BigDecimal.new(1), DecimalScaleForms.of_the_class("by_class", "DecimalScaleForms::Above")})
+    DecimalScaleForms.without_a_record(DecimalScaleForms::Below, "by_class").should eq(DecimalScaleForms.rounded_or_refused("by_class", 4))
+  end
+
+  it "refuses a scale that asks the class for an abstract model with one model below it, or none" do
+    DecimalScaleForms.without_a_record(DecimalScaleForms::OnlyOneBelow, "by_class").should eq({BigDecimal.new(1), DecimalScaleForms.unknown("by_class", "DecimalScaleForms::OnlyOneBelow")})
+    DecimalScaleForms.without_a_record(DecimalScaleForms::OnlyOneBelow, "handed_down").should eq(DecimalScaleForms.rounded_or_refused("handed_down", 3))
+    DecimalScaleForms.without_a_record(DecimalScaleForms::TheOneBelow, "by_class").should eq(DecimalScaleForms.rounded_or_refused("by_class", 2))
+    DecimalScaleForms.without_a_record(DecimalScaleForms::Heirless, "by_class").should eq({BigDecimal.new(1), DecimalScaleForms.unknown("by_class", "DecimalScaleForms::Heirless")})
+  end
+
+  it "asks the record of a whole key for its scale" do
+    amount = BigDecimal.new(DecimalScaleForms::AMOUNT)
+    {"Open" => 2, "Closed" => 3}.each do |state, places|
+      sums = {amount, -amount}.flat_map do |by|
+        id = DecimalScaleForms.start("by_record")
+        DecimalScaleForms::TableMaker.where(id: id).update_all("state = '#{state}'")
+        row = DecimalScaleForms::RowWithTwoKeys.find!({id, state})
+        by > 0 ? row.increment!(:by_record, by) : row.decrement!(:by_record, -by)
+        [row.by_record!, DecimalScaleForms::TableMaker.find!(id).by_record!]
+      end
+      sums.to_a.should eq(DecimalScaleForms.rounded_to(places))
+    end
+  end
+
   it "rounds a row for an abstract model, unless its models can give other scales" do
     amount = BigDecimal.new(DecimalScaleForms::AMOUNT)
     id = DecimalScaleForms.start("handed_down")
@@ -639,14 +723,15 @@ describe "The scale of a BigDecimal column" do
 
   it "stops the build for a scale that Grant cannot judge" do
     {
-      "(alignof(Int32) - 2)" => "it holds `alignof(Int32)` (AlignOf)",
-      "places_by_macro"      => "it finds no method `places_by_macro`, or a private one",
+      {"(alignof(Int32) - 2)", "((alignof(Int32)) - 2)", "it holds `alignof(Int32)` (AlignOf)"},
+      {"places_by_macro", "places_by_macro", "it finds no method `places_by_macro`, or a private one"},
+      # The compiler writes this part on several lines, and the message on one.
+      {"(typeof(begin; 1; 2; end) == Int32 ? 2 : 3)", "((typeof(begin; 1; 2; end)) == Int32 ? 2 : 3)", "it holds `typeof(begin; 1; 2; end)` (TypeOf)"},
       # A part without a text of its own.
-      "(case 3 when .>(2) then 3 else 2 end)" => "it holds a part (ImplicitObj)",
-    }.each do |form, reason|
+      {"(case 3 when .>(2) then 3 else 2 end)", "(case 3; when .>(2); 3; else; 2; end)", "it holds a part (ImplicitObj)"},
+    }.each do |form, written, reason|
       answer = DecimalScaleForms.compiler_answer(form)
-      answer.should contain("Grant cannot tell whether `scale: ")
-      answer.should contain("of Item#price asks the record: #{reason}. Give the scale as a number, a constant or a class method")
+      answer.should contain("Grant cannot tell whether `scale: #{written}` of Item#price asks the record: #{reason}. Give the scale as a number, a constant or a class method")
     end
     DecimalScaleForms.compiler_answer("[2].first").should eq("compiles")
   end

@@ -76,6 +76,11 @@ struct DecimalReading
   getter id : Int64
 end
 
+struct LabeledReading(T)
+  include DB::Serializable
+  getter id : Int64
+end
+
 {% begin %}
   {% adapter_literal = (env("CURRENT_ADAPTER") || "sqlite").id %}
 
@@ -399,6 +404,11 @@ describe "the class names of an app" do
     it "plucks as the app's own type" do
       block = ClassNameBlocks.create!
       ClassNameBlocks.where(id: block.id).pluck_as(id: DecimalReading).map(&.first.id).should eq([block.id])
+    end
+
+    it "plucks as a type of the app with a capitalized key in its name" do
+      block = ClassNameBlocks.create!
+      ClassNameBlocks.where(id: block.id).pluck_as(id: LabeledReading(NamedTuple(Text: DecimalReading))).map(&.first.id).should eq([block.id])
     end
 
     context "at the boundary of the last row" do
