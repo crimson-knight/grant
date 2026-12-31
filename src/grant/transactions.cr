@@ -1007,29 +1007,37 @@ module Grant::Transactions
     self
   end
 
-  # Returns the amount for the row. A pending edit of a decimal is read before
-  # the assignment, which can clear it, and becomes part of that amount.
+  # Returns the amount for the row, with the rule that rounds it. A pending
+  # edit of a decimal is read before the assignment, which can clear it, and
+  # becomes part of that amount.
   private def __add_to_attribute(attribute_name : String, by)
     self.class.__check_counter_name(attribute_name)
     current = read_attribute(attribute_name)
     raise ArgumentError.new("Cannot increment non-numeric attribute #{attribute_name}") unless current.is_a?(Number) || current.nil?
     {% if Grant::BIG_DECIMAL_SUPPORT %}
       if self.class.__decimal_declaration(attribute_name).kind.big?
-        decimal = self.class.__decimal_column(attribute_name)
+        # The scale that the setter of this record rounds to now.
+        scale = nil
+        {% for ivar in @type.instance_vars %}
+          {% if ivar.annotation(Grant::Column) && @type.has_method?("__decimal_scale_of_#{ivar.name}") %}
+            scale = __decimal_scale_of_{{ ivar.name.id }} if attribute_name == {{ ivar.name.stringify }}
+          {% end %}
+        {% end %}
+        decimal = Grant::Counters::DecimalColumn.for(scale, self.class.adapter)
         amount = Grant::Counters::DecimalColumn.amount(attribute_name, by)
         decimal.checked(amount) if decimal
         value = current.as?(BigDecimal)
         change = attribute_change_to_be_saved(attribute_name)
         stored = change ? Grant::Converters::Decimal.from_db(change[0]) : value
         edit = Grant::Counters::DecimalStep::Edit.new(value) if change
-        step = Grant::Counters::DecimalStep.decide(self.class.__decimal_scale(attribute_name), stored, edit, amount)
+        step = Grant::Counters::DecimalStep.decide(scale, stored, edit, amount)
         write_attribute(attribute_name, step.remembered)
-        return step.difference || by
+        return {step.difference || by, Grant::Bulk::RecordStep.new(decimal)}
       end
       raise ArgumentError.new("Cannot add the BigDecimal #{by} to #{attribute_name}, which is not a BigDecimal column") if by.is_a?(BigDecimal)
     {% end %}
     write_attribute(attribute_name, (current.nil? ? __zero_of(attribute_name) : current) + by)
-    by
+    {by, Grant::Bulk::RecordStep.new(nil)}
   end
 
   # The number that an empty *column* counts from: the zero of its own type, so
@@ -1110,13 +1118,13 @@ module Grant::Transactions
     touch_time = Grant::Timestamps.current_time
     touched_columns = self.class.__counter_touch_columns(touch)
     __keep_decimal_when_step_fails(attribute_name) do
-      delta = __add_to_attribute(attribute_name, by)
+      delta, step = __add_to_attribute(attribute_name, by)
       affected = self.class.__apply_counter_update(
         query.where(self.class.primary_name, :eq, primary_key_value),
         {attribute_name => delta},
         touch,
         touch_time,
-        from_record: true
+        from_record: step
       )
       if affected == 0 && self.class.__multitenant? && !self.class._unscoped?
         row_is_in_scope = self.class.__tenant_write_scope

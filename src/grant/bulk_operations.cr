@@ -39,6 +39,17 @@ module Grant::Bulk
   end
 end
 
+# :nodoc:
+# Marks a counter statement for one record, and holds the rule that the record
+# read from its own scale, or nil.
+struct Grant::Bulk::RecordStep(D)
+  getter decimal : D
+
+  # Holds the rule of one step.
+  def initialize(@decimal : D)
+  end
+end
+
 # Class methods for bulk writes. Rows go to the database in multi-row `INSERT`
 # statements, with no validations, callbacks or per-row round trips; this is
 # ActiveRecord's `insert_all` family.

@@ -503,15 +503,11 @@ module Grant::Columns
 
     {% if options[:scale] && converter && parse_type(converter.stringify).resolve.name(generic_args: false).stringify == "Grant::Converters::Decimal" %}
       # :nodoc:
-      # The scale of this column, for its counters. It is written out here
-      # because its names mean what they mean in this model. A scale that asks
-      # the record has no single value for the column and gives nil.
-      # collar: none, __decimal_scale calls it. decimal_scale_forms_spec.cr walks every form of a scale.
-      def self.__decimal_scale_of_{{decl.var.id}} : Int32?
-        {% names = options[:scale].stringify.gsub(/\bself\.class\b/, "Self").gsub(/\b(if|else|end|nil|true|false)\b/, "0") %}
-        {% unless names =~ /@|(^|[^.:\w])[a-z_]/ %}
-          ({{options[:scale].stringify.gsub(/\bself\.class\b/, "self").id}}).to_i32
-        {% end %}
+      # The scale of this column, for its counters. It stands in the record,
+      # like the setter, so every name means the same in both.
+      # collar: none, a counter step calls it. decimal_scale_forms_spec.cr walks every form of a scale.
+      def __decimal_scale_of_{{decl.var.id}} : Int32
+        ({{options[:scale]}}).to_i32
       end
     {% end %}
 

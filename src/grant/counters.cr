@@ -162,7 +162,7 @@ module Grant::Counters
     # scope *query* to a single primary key.
     #
     # :nodoc:
-    def __apply_counter_update(query, counters : Hash(K, T), touch : Bool | Symbol | Array(Symbol) = false, time : Time = Grant::Timestamps.current_time, *, from_record : Bool = false) : Int64 forall K, T
+    def __apply_counter_update(query, counters : Hash(K, T), touch : Bool | Symbol | Array(Symbol) = false, time : Time = Grant::Timestamps.current_time, *, from_record : R = nil) : Int64 forall K, T, R
       return 0_i64 if counters.empty?
 
       assembler = query.assembler
@@ -181,7 +181,9 @@ module Grant::Counters
         placeholder_index += 1
         placeholder = adapter.parameter_placeholder(placeholder_index)
         {% if Grant::BIG_DECIMAL_SUPPORT %}
-          if !delta.is_a?(Grant::Decimal128) && (decimal = __decimal_column(field))
+          # A record has read its own scale. Only a statement without one asks the model.
+          decimal = {% if R == Nil %} __decimal_column(field) {% else %} from_record.decimal {% end %}
+          if !delta.is_a?(Grant::Decimal128) && decimal
             amount = Grant::Counters::DecimalColumn.amount(field, delta)
             # A record checked the caller's amount before changing memory.
             # Its pending edit can make the internal difference wider than Int64.

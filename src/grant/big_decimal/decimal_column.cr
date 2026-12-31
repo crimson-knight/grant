@@ -12,6 +12,20 @@ struct Grant::Counters::DecimalColumn
   def initialize(@scale : UInt16, @sqlite : Bool)
   end
 
+  # The rule for a declared *scale*, or nil without one that the database supports.
+  # collar: none, records and models call it. decimal_column_spec.cr checks each limit and the scale past it.
+  def self.for(scale : Int32?, adapter : Grant::Adapter::Base) : self?
+    return unless scale
+    limit = if adapter.sqlite?
+              SQLITE_SCALE
+            elsif adapter.postgres?
+              POSTGRES_SCALE
+            else
+              MYSQL_SCALE
+            end
+    new(scale.to_u16, adapter.sqlite?) if 0 <= scale <= limit
+  end
+
   # Converts a supported amount before the record or the row changes.
   # collar: none, the record and the statement call it. decimal_amounts_spec.cr checks every bind family.
   def self.amount(column : String, value : Grant::Columns::Type | Number) : BigDecimal
@@ -50,10 +64,11 @@ struct Grant::Counters::DecimalColumn
 
   # Builds an expression for a decimal text bind. SQLite uses decimal
   # arithmetic inside the atomic UPDATE, including on rows written by raw SQL.
+  # The servers round here too: the table may hold more places than the model.
   # collar: none, __apply_counter_update calls it. decimal_counters_spec.cr checks mixed binds with touch.
   def assignment(quoted : String, placeholder : String) : String
     stored = "COALESCE(#{quoted}, 0)"
-    @sqlite ? "grant_decimal_add(#{stored}, #{placeholder}, #{@scale})" : "#{stored} + #{placeholder}"
+    @sqlite ? "grant_decimal_add(#{stored}, #{placeholder}, #{@scale})" : "ROUND(#{stored} + #{placeholder}, #{@scale})"
   end
 
   alias SQLiteValue = (Int64 | Float64 | String | Bytes)?
@@ -74,16 +89,130 @@ struct Grant::Counters::DecimalColumn
   end
 end
 
+# :nodoc:
+# What the `scale:` of a BigDecimal column is made of, for counters that have a
+# model and no record.
+module Grant::Bulk::DecimalScale
+  # Every kind of expression that a scale may hold, with the parts to look at.
+  # Three parts are answers: `record` asks the record, `self` asks it when the
+  # variable is `self`, and `name` when a method of the record has that name.
+  # A kind without a row stops the build.
+  PARTS = {
+    "NumberLiteral"       => %w(),
+    "StringLiteral"       => %w(),
+    "CharLiteral"         => %w(),
+    "SymbolLiteral"       => %w(),
+    "BoolLiteral"         => %w(),
+    "NilLiteral"          => %w(),
+    "Nop"                 => %w(),
+    "RegexLiteral"        => %w(source),
+    "StringInterpolation" => %w(expressions),
+    "ArrayLiteral"        => %w(elements),
+    "TupleLiteral"        => %w(elements),
+    "NamedTupleLiteral"   => %w(values),
+    "HashLiteral"         => %w(keys values),
+    "RangeLiteral"        => %w(begin end),
+    "Path"                => %w(),
+    "Generic"             => %w(),
+    "SizeOf"              => %w(),
+    "ClassVar"            => %w(),
+    "InstanceVar"         => %w(record),
+    "ReadInstanceVar"     => %w(obj),
+    "Var"                 => %w(self),
+    "Call"                => %w(name receiver args named_args block block_arg),
+    "NamedArgument"       => %w(value),
+    "Block"               => %w(body),
+    "ProcLiteral"         => %w(body),
+    "ProcPointer"         => %w(name obj),
+    "Next"                => %w(exp),
+    "Break"               => %w(exp),
+    "Splat"               => %w(exp),
+    "DoubleSplat"         => %w(exp),
+    "Expressions"         => %w(expressions),
+    "Assign"              => %w(target value),
+    "If"                  => %w(cond then else),
+    "While"               => %w(cond body),
+    "Case"                => %w(cond whens else),
+    "When"                => %w(conds body),
+    "And"                 => %w(left right),
+    "Or"                  => %w(left right),
+    "Not"                 => %w(exp),
+    "IsA"                 => %w(receiver),
+    "RespondsTo"          => %w(receiver),
+    "Cast"                => %w(obj),
+    "NilableCast"         => %w(obj),
+    "ExceptionHandler"    => %w(body rescues else ensure),
+    "Rescue"              => %w(body),
+  }
+end
+
 module Grant::Counters::ClassMethods
   # :nodoc:
   # The declared scale of a BigDecimal column, which its setter rounds to on
-  # every database, or nil.
-  # collar: none, a record's counter step calls it. decimal_column_spec.cr reads it for missing and unsupported scales.
+  # every database, or nil. Raises for a scale that asks the record: there is
+  # none here, and an amount must not be stored unrounded.
+  # collar: none, `__decimal_column` calls it. decimal_column_spec.cr reads it for missing and unsupported scales.
   def __decimal_scale(column : String) : Int32?
     {% for ivar in @type.instance_vars %}
       {% ann = ivar.annotation(Grant::Column) %}
-      {% if ann && ann[:scale] && @type.class.has_method?("__decimal_scale_of_#{ivar.name}") %}
-        return __decimal_scale_of_{{ ivar.name.id }} if column == {{ ivar.name.stringify }}
+      {% if ann && @type.has_method?("__decimal_scale_of_#{ivar.name}") %}
+        if column == {{ ivar.name.stringify }}
+          {% parts_of = Grant::Bulk::DecimalScale::PARTS; asks_the_record = false; asks_the_class = false; nodes = [ann[:scale]]; written = ann[:scale].stringify.gsub(/\s*\n\s*/, "; ") %}
+          {% for node in nodes %}
+            {% parts = parts_of[node.class_name] %}
+            {% ann[:scale].raise "Grant cannot tell whether `scale: #{written.id}` of #{@type.name}##{ivar.name} asks the record: it holds `#{node.stringify.gsub(/\s*\n\s*/, "; ").id}` (#{node.class_name.id}). Give the scale as a number, a constant or a class method" if parts == nil %}
+            {% asks_the_record = true if parts.includes?("record") || (parts.includes?("self") && node.id == "self") %}
+            {% caller = parts.includes?("receiver") ? node.receiver : (parts.includes?("name") ? node.obj : nil) %}
+            {% if parts.includes?("name") && !caller && !node.global? %}
+              {% if @type.has_method?(node.name.stringify) %}
+                {% asks_the_record = true %}
+              {% elsif !@top_level.has_method?(node.name.stringify) %}
+                {% ann[:scale].raise "Grant cannot tell whether `scale: #{written.id}` of #{@type.name}##{ivar.name} asks the record: it finds no method `#{node.name}`. Give the scale as a number, a constant or a class method" %}
+              {% end %}
+            {% end %}
+            {% if parts.includes?("receiver") && caller && caller.id == "self" && node.name == "class" %}
+              {% asks_the_class = true %}
+            {% elsif parts.includes?("receiver") && caller %}
+              {% nodes << caller %}
+            {% end %}
+            {% nodes << node.block if parts.includes?("block") && node.block %}
+            {% nodes << node.block_arg if parts.includes?("block_arg") && node.block_arg %}
+            {% nodes << node.obj if parts.includes?("obj") && node.obj %}
+            {% nodes << node.exp if parts.includes?("exp") %}
+            {% nodes << node.body if parts.includes?("body") %}
+            {% nodes << node.cond if parts.includes?("cond") && node.cond %}
+            {% nodes << node.then if parts.includes?("then") %}
+            {% nodes << node.else if parts.includes?("else") && node.else %}
+            {% nodes << node.ensure if parts.includes?("ensure") && node.ensure %}
+            {% nodes << node.left if parts.includes?("left") %}
+            {% nodes << node.right if parts.includes?("right") %}
+            {% nodes << node.begin if parts.includes?("begin") %}
+            {% nodes << node.end if parts.includes?("end") %}
+            {% nodes << node.source if parts.includes?("source") %}
+            {% nodes << node.target if parts.includes?("target") %}
+            {% nodes << node.value if parts.includes?("value") %}
+            {% node.args.each { |part| nodes << part } if parts.includes?("args") %}
+            {% node.named_args.each { |part| nodes << part } if parts.includes?("named_args") && node.named_args %}
+            {% node.expressions.each { |part| nodes << part } if parts.includes?("expressions") %}
+            {% node.each { |part| nodes << part } if parts.includes?("elements") %}
+            {% node.keys.each { |part| nodes << part } if parts.includes?("keys") %}
+            {% node.values.each { |part| nodes << part } if parts.includes?("values") %}
+            {% node.whens.each { |part| nodes << part } if parts.includes?("whens") %}
+            {% node.conds.each { |part| nodes << part } if parts.includes?("conds") %}
+            {% node.rescues.each { |part| nodes << part } if parts.includes?("rescues") && node.rescues %}
+          {% end %}
+          # An abstract model has no record of its own. A model that inherits the
+          # column answers for it, unless each of them can give another scale.
+          {% heirs = @type.all_subclasses.reject(&.abstract?) %}
+          {% if asks_the_record %}
+            raise ArgumentError.new({{ "The scale of #{ivar.name} asks the record (`scale: #{written.id}`), so #{@type.name} cannot round it for a row alone. Call increment! or decrement! on the record" }})
+          {% elsif @type.abstract? && (asks_the_class || heirs.empty?) %}
+            raise ArgumentError.new({{ "The scale of #{ivar.name} (`scale: #{written.id}`) is not known for the abstract #{@type.name}. Call it on a model that inherits from it" }})
+          {% else %}
+            # It reads nothing of the record, so an empty one answers like any other.
+            return {{ @type.abstract? ? heirs.first : "self".id }}.allocate.__decimal_scale_of_{{ ivar.name.id }}
+          {% end %}
+        end
       {% end %}
     {% end %}
     nil
@@ -93,14 +222,6 @@ module Grant::Counters::ClassMethods
   # Returns the rule only for a scale that the model's database supports.
   # collar: none, model counters call it. decimal_column_spec.cr checks each limit and the scale past it.
   def __decimal_column(column : String) : Grant::Counters::DecimalColumn?
-    return unless scale = __decimal_scale(column)
-    limit = if adapter.sqlite?
-              Grant::Counters::DecimalColumn::SQLITE_SCALE
-            elsif adapter.postgres?
-              Grant::Counters::DecimalColumn::POSTGRES_SCALE
-            else
-              Grant::Counters::DecimalColumn::MYSQL_SCALE
-            end
-    Grant::Counters::DecimalColumn.new(scale.to_u16, adapter.sqlite?) if 0 <= scale <= limit
+    Grant::Counters::DecimalColumn.for(__decimal_scale(column), adapter)
   end
 end
