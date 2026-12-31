@@ -11,10 +11,13 @@ module Grant
       super("Cannot #{action} a destroyed #{model_name}")
     end
   end
+end
 
+module Grant::Bulk
   # An import adapter reads attributes by string key, which gives the model
   # value. Supply the same storage units as a structured assignment instead.
-  private record DecimalImportRow(Model), model : Model do
+  # :nodoc:
+  record DecimalImportRow(Model), model : Model do
     delegate set_timestamps, to_h, to: @model
 
     # Reads one declared value in database units.
@@ -187,10 +190,10 @@ module Grant::Transactions
 
     # Only SQLite needs to turn these model amounts into coefficients.
     # collar: none, the three import overloads pass this slice into the adapter. decimal_comparison_spec.cr checks the public calls.
-    private def __import_rows(records : Array(self)) : Array(self) | Array(DecimalImportRow(self))
+    private def __import_rows(records : Array(self)) : Array(self) | Array(Grant::Bulk::DecimalImportRow(self))
       {% if @type.instance_vars.any? { |var| (ann = var.annotation(Grant::Column)) && ann[:exact_decimal] } %}
         if adapter.sqlite?
-          return records.map { |record| DecimalImportRow(self).new(record) }
+          return records.map { |record| Grant::Bulk::DecimalImportRow(self).new(record) }
         end
       {% end %}
       records
@@ -353,7 +356,7 @@ module Grant::Transactions
   def __check_default_currency : Nil
     {% for column in @type.instance_vars %}
       {% if column.has_default_value? && (ann = column.annotation(Grant::Column)) && ann[:money_currency] %}
-        Grant::MoneyWrite.check_fixed!({{ column.name.stringify }}, @{{ column.id }}.try(&.currency.code), {{ ann[:money_currency] }})
+        Grant::Bulk::MoneyWrite.check_fixed!({{ column.name.stringify }}, @{{ column.id }}.try(&.currency.code), {{ ann[:money_currency] }})
       {% end %}
     {% end %}
   end
@@ -624,7 +627,7 @@ module Grant::Transactions
   # ```
   def save(*, validate : Bool = true, skip_timestamps : Bool = false, context : (Symbol | Array(Symbol))? = nil) : Bool
     previous = @_autosave_operation
-    operation = previous && previous.take_over?(object_id) ? previous : Grant::AutosaveCall::Operation.new
+    operation = previous && previous.take_over?(object_id) ? previous : Grant::Bulk::AutosaveCall::Operation.new
     @_autosave_operation = operation
     operation.saving << object_id
     _autosave_arrive(operation)

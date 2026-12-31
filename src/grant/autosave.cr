@@ -39,12 +39,9 @@ module Grant::Autosave
   @_autosave_staged : Hash(String, Array(Grant::Base))?
 end
 
-# The decisions and the memory of one save or validation call. They stand outside
-# of `Grant::Autosave`, which every model includes: a model finds a constant of
-# an included module before the app's own class of that name (#771).
-#
+# The decisions and the memory of one save or validation call.
 # :nodoc:
-module Grant::AutosaveCall
+module Grant::Bulk::AutosaveCall
   # What the save of a child does with its foreign key.
   # :nodoc:
   enum Key : UInt8
@@ -231,12 +228,12 @@ end
 module Grant::Autosave
   @[JSON::Field(ignore: true)]
   @[YAML::Field(ignore: true)]
-  @_autosave_operation : AutosaveCall::Operation?
+  @_autosave_operation : Grant::Bulk::AutosaveCall::Operation?
 
   # Checks this record once within *operation*. It goes through `valid?`, so
   # that a `valid?` of the app's own decides here as it does everywhere.
   # collar: none, #save and the association callbacks alone call this helper. "asks a valid? of the app's own" in autosave_circle_spec.cr covers it.
-  protected def _autosave_valid?(operation : AutosaveCall::Operation, context : (Symbol | Array(Symbol))? = nil) : Bool
+  protected def _autosave_valid?(operation : Grant::Bulk::AutosaveCall::Operation, context : (Symbol | Array(Symbol))? = nil) : Bool
     return true unless operation.check?(object_id)
     previous = @_autosave_operation
     begin
@@ -251,10 +248,10 @@ module Grant::Autosave
   end
 
   # collar: none, association callbacks alone call this helper. The circle walk checks every save count and refusal.
-  protected def _autosave_save!(operation : AutosaveCall::Operation, owner : Grant::Base, name : String, autosaving : Bool, validate : Bool) : Nil
+  protected def _autosave_save!(operation : Grant::Bulk::AutosaveCall::Operation, owner : Grant::Base, name : String, autosaving : Bool, validate : Bool) : Nil
     previous = @_autosave_operation
     unless operation.write?(object_id, changed?)
-      if AutosaveCall::Rules.defer?(operation.saving.includes?(object_id), operation.stored.includes?(object_id), changed?)
+      if Grant::Bulk::AutosaveCall::Rules.defer?(operation.saving.includes?(object_id), operation.stored.includes?(object_id), changed?)
         operation.later << Proc(Nil).new { _autosave_save!(operation, owner, name, autosaving, false) if changed? }
       end
       return
@@ -280,7 +277,7 @@ module Grant::Autosave
   # Puts the refusal of this record on *owner*, when it is the owner's to hear.
   # collar: none, #_autosave_save! and #_autosave_refuse! alone call this helper. The circle walk checks every error it adds.
   private def _autosave_tell(owner : Grant::Base, name : String, autosaving : Bool, own_failure : Bool) : Grant::Base?
-    return unless AutosaveCall::Rules.hear?(own_failure, _autosave_leads_to?(owner))
+    return unless Grant::Bulk::AutosaveCall::Rules.hear?(own_failure, _autosave_leads_to?(owner))
     autosaving ? owner._autosave_import_errors(name, self, nil) : owner.errors.add(name, "is invalid", :invalid)
     owner
   end
@@ -289,7 +286,7 @@ module Grant::Autosave
   # At the end of the call the saves of its owners have returned, so each of
   # them hears of it here.
   # collar: none, the before_save of a belongs_to alone calls this helper. "a required parent" in autosave_circle_spec.cr covers it.
-  private def _autosave_refuse!(operation : AutosaveCall::Operation, name : String) : NoReturn
+  private def _autosave_refuse!(operation : Grant::Bulk::AutosaveCall::Operation, name : String) : NoReturn
     errors.add(:base, "#{name} must exist")
     refused : Grant::Base = self
     heard = true
@@ -333,20 +330,20 @@ module Grant::Autosave
 
   # Remembers what this record had to store when *operation* first met it.
   # collar: none, #save and the association callbacks alone call this helper. The circle walk checks every key it decides.
-  protected def _autosave_arrive(operation : AutosaveCall::Operation) : Nil
-    operation.arrivals[object_id] ||= AutosaveCall::Arrival.of(new_record?, changed?)
+  protected def _autosave_arrive(operation : Grant::Bulk::AutosaveCall::Operation) : Nil
+    operation.arrivals[object_id] ||= Grant::Bulk::AutosaveCall::Arrival.of(new_record?, changed?)
   end
 
   # What *parent* has to store in the call. This record is left out: its own
   # change, such as a key given by hand, is no change of the parent.
   # collar: none, association callbacks alone call this helper. The circle walk checks every key it decides.
-  private def _autosave_arrival(operation : AutosaveCall::Operation, parent : Grant::Base) : AutosaveCall::Arrival
-    met = operation.arrivals[parent.object_id]? || AutosaveCall::Arrival.of(parent.new_record?, parent.changed?)
+  private def _autosave_arrival(operation : Grant::Bulk::AutosaveCall::Operation, parent : Grant::Base) : Grant::Bulk::AutosaveCall::Arrival
+    met = operation.arrivals[parent.object_id]? || Grant::Bulk::AutosaveCall::Arrival.of(parent.new_record?, parent.changed?)
     return met unless met.unchanged?
     asked = @_autosave_checking
     begin
       @_autosave_checking = true
-      operation.recall { parent.changed_for_autosave? } ? AutosaveCall::Arrival::Changed : met
+      operation.recall { parent.changed_for_autosave? } ? Grant::Bulk::AutosaveCall::Arrival::Changed : met
     ensure
       @_autosave_checking = asked
     end
@@ -354,7 +351,7 @@ module Grant::Autosave
 
   # A refused save takes the key back, so that the next save writes the link again.
   # collar: none, association callbacks alone call this helper. "links a child after a refused save is corrected" in autosave_circle_spec.cr covers it.
-  protected def _autosave_link!(operation : AutosaveCall::Operation, foreign_key : String, key : Grant::Columns::Type) : Nil
+  protected def _autosave_link!(operation : Grant::Bulk::AutosaveCall::Operation, foreign_key : String, key : Grant::Columns::Type) : Nil
     _autosave_arrive(operation)
     enlist_transaction_record
     set_attributes({foreign_key => key})
@@ -566,7 +563,7 @@ module Grant::AssociationOptions
         return unless operation = @_autosave_operation
         return unless _autosave_validating_{{ association_name.id }}?
         autosaving = _autosave_on_{{ association_name.id }}?
-        policy = Grant::AutosaveCall::Policy.new(autosaving, true)
+        policy = Grant::Bulk::AutosaveCall::Policy.new(autosaving, true)
         {% if association_type == :has_many %}
           candidates = _autosave_records_{{ association_name.id }}.select do |record|
             policy.checks?(true, new_record?, record.new_record?, autosaving && record.changed_for_autosave?)
@@ -617,8 +614,8 @@ module Grant::AssociationOptions
           operation.take_key?(record.object_id, read_attribute({{ foreign_key }}).nil?, !{{ record_key_read }}.nil?)
         end
 
-        private def _autosave_lacks_{{ association_name.id }}?(operation : Grant::AutosaveCall::Operation) : Bool
-          Grant::AutosaveCall::Rules.refuse?(operation.promised.includes?({object_id, {{ name }}}), read_attribute({{ foreign_key }}).nil?)
+        private def _autosave_lacks_{{ association_name.id }}?(operation : Grant::Bulk::AutosaveCall::Operation) : Bool
+          Grant::Bulk::AutosaveCall::Rules.refuse?(operation.promised.includes?({object_id, {{ name }}}), read_attribute({{ foreign_key }}).nil?)
         end
 
         private def _autosave_before_save_{{ association_name.id }} : Nil
@@ -633,14 +630,14 @@ module Grant::AssociationOptions
               end
               record.destroy if record.persisted?
             else
-              policy = Grant::AutosaveCall::Policy.new(autosaving, _autosave_validating_{{ association_name.id }}?)
+              policy = Grant::Bulk::AutosaveCall::Policy.new(autosaving, _autosave_validating_{{ association_name.id }}?)
               saves_parent = policy.saves?(record.new_record?, false, autosaving && record.changed_for_autosave?)
               arrival = _autosave_arrival(operation, record)
               record._autosave_save!(operation, self, {{ name }}, autosaving, policy.validate_write?(true, record.new_record?, record.changed?)) if saves_parent
               active = operation.saving.includes?(record.object_id)
               takes_part = saves_parent || active || operation.stored.includes?(record.object_id)
-              gives = Grant::AutosaveCall::Rules.gives?(takes_part, read_attribute({{ foreign_key }}).nil?, Grant::AutosaveCall::Rules.replaces?(autosaving, arrival))
-              choice = Grant::AutosaveCall::Rules.key(gives, active, !record.new_record? && !{{ record_key_read }}.nil?)
+              gives = Grant::Bulk::AutosaveCall::Rules.gives?(takes_part, read_attribute({{ foreign_key }}).nil?, Grant::Bulk::AutosaveCall::Rules.replaces?(autosaving, arrival))
+              choice = Grant::Bulk::AutosaveCall::Rules.key(gives, active, !record.new_record? && !{{ record_key_read }}.nil?)
               self.set_attributes({ {{ foreign_key }} => {{ record_key_read }} }) if choice.take?
               # The save of the parent can still change the key it is known by.
               if active && !choice.keep?
@@ -672,7 +669,7 @@ module Grant::AssociationOptions
                 owner_key = {{ owner_key_read }}
                 key_changed = record.read_attribute({{ foreign_key }}) != owner_key
                 record._autosave_link!(operation, {{ foreign_key }}, owner_key) if key_changed
-                policy = Grant::AutosaveCall::Policy.new(autosaving, _autosave_validating_{{ association_name.id }}?)
+                policy = Grant::Bulk::AutosaveCall::Policy.new(autosaving, _autosave_validating_{{ association_name.id }}?)
                 if policy.saves?(record.new_record?, key_changed, autosaving && record.changed_for_autosave?)
                   record._autosave_save!(operation, self, {{ name }}, autosaving, policy.validate_write?(false, record.new_record?, record.changed?))
                 end
@@ -699,7 +696,7 @@ module Grant::AssociationOptions
             else
               key_changed = record.read_attribute({{ foreign_key }}) != owner_key
               record._autosave_link!(operation, {{ foreign_key }}, owner_key) if key_changed
-              policy = Grant::AutosaveCall::Policy.new(autosaving, validated)
+              policy = Grant::Bulk::AutosaveCall::Policy.new(autosaving, validated)
               if policy.saves?(record.new_record?, key_changed, autosaving && record.changed_for_autosave?)
                 record._autosave_save!(operation, self, {{ name }}, autosaving, policy.validate_write?(false, record.new_record?, record.changed?))
                 saved_any = true

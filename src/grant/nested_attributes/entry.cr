@@ -1,9 +1,6 @@
-# `Grant::Base` includes `Grant::NestedAttributes`, and a model finds every
-# constant of an included module before the app's own class of that name. The
-# classes that only Grant needs stand here, where no model looks (#771).
-#
+# What one submitted form remembers until it is stored.
 # :nodoc:
-module Grant::NestedSubmission
+module Grant::Bulk::NestedSubmission
   # Keeps a submitted record's position and progress together.
   #
   # :nodoc:

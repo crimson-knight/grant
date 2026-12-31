@@ -1,6 +1,6 @@
 # Keeps the two physical columns of an amount in one statement.
 # :nodoc:
-module Grant::MoneyWrite
+module Grant::Bulk::MoneyWrite
   # A replacement may change currency. An addition needs the same currency
   # as every nonempty balance. Hold those rows through the paired UPDATE.
   record Balance, field : String, companion : String, code : String do
@@ -77,9 +77,9 @@ module Grant::Normalization::ClassMethods
     {% for column in @type.instance_vars %}
       {% if (ann = column.annotation(Grant::Column)) && ann[:money] %}
         if field == {{ column.name.stringify }}
-          code = Grant::MoneyWrite.code(field, value)
+          code = Grant::Bulk::MoneyWrite.code(field, value)
           {% if ann[:money_currency] %}
-            Grant::MoneyWrite.check_fixed!(field, code, {{ ann[:money_currency] }})
+            Grant::Bulk::MoneyWrite.check_fixed!(field, code, {{ ann[:money_currency] }})
           {% else %}
             return {"#{field}_currency", code}
           {% end %}
@@ -97,7 +97,7 @@ module Grant::Normalization::ClassMethods
       {% if (ann = column.annotation(Grant::Column)) && ann[:money] %}
         {% field = column.name.stringify %}
         if values.has_key?({{ field }})
-          Grant::MoneyWrite.pair!(values, {{ field }}, {{ ann[:money_currency] }})
+          Grant::Bulk::MoneyWrite.pair!(values, {{ field }}, {{ ann[:money_currency] }})
         end
       {% end %}
     {% end %}

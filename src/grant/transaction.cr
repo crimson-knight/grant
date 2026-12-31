@@ -15,19 +15,19 @@ module Grant
       super(message)
     end
   end
+end
 
-  # The manager asking to start a transaction. Settlement starts neither.
-  # :nodoc:
-  enum TransactionStart : UInt8
-    None
-    Model
-    Driver
+# The manager asking to start a transaction. Settlement starts neither.
+# :nodoc:
+enum Grant::Bulk::TransactionStart : UInt8
+  None
+  Model
+  Driver
 
-    # Refuses only the other manager. Each manager handles its own nesting.
-    # collar: none, DB::Connection#grant_check_transaction! calls this internal rule. The 35 cases in transaction_conflict_spec.cr exercise it directly.
-    def conflicts_with?(driver_open : Bool, grant_open : Bool) : Bool
-      (model? && driver_open) || (driver? && grant_open)
-    end
+  # Refuses only the other manager. Each manager handles its own nesting.
+  # collar: none, DB::Connection#grant_check_transaction! calls this internal rule. The 35 cases in transaction_conflict_spec.cr exercise it directly.
+  def conflicts_with?(driver_open : Bool, grant_open : Bool) : Bool
+    (model? && driver_open) || (driver? && grant_open)
   end
 end
 

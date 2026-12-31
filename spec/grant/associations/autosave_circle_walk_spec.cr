@@ -156,10 +156,10 @@ module AutosaveCircleWalk
 
   # Which neighbors a call reaches is the table of the association options.
   # The running code and the walk read the same one, and the examples of
-  # Grant::AutosaveCall::Policy hold its answers as literal values.
+  # Grant::Bulk::AutosaveCall::Policy hold its answers as literal values.
   struct Edge
-    def policy : Grant::AutosaveCall::Policy
-      Grant::AutosaveCall::Policy.new(autosave.on?, validate)
+    def policy : Grant::Bulk::AutosaveCall::Policy
+      Grant::Bulk::AutosaveCall::Policy.new(autosave.on?, validate)
     end
   end
 

@@ -1,5 +1,6 @@
 require "./builder"
 require "./sql_expression"
+require "./type_name_rooting"
 
 class Grant::Query::Builder(Model)
   # Plucks columns or SQL expressions as typed tuples. Each keyword names a
@@ -20,8 +21,7 @@ class Grant::Query::Builder(Model)
   # Post.joins(:author).pluck_as("authors.name": String)
   # ```
   def pluck_as(**columns : **T) forall T
-    {% begin %}
-    rows = [] of Tuple({% for key in T.keys %}{{ T[key].instance }}, {% end %})
+    rows = typeof(pluck_as_single([] of String, **columns) { }).new
     return rows if is_none?
 
     if should_chunk_in?
@@ -40,7 +40,6 @@ class Grant::Query::Builder(Model)
     end
 
     with_index_hint_fallback { |query| query.pluck_as_single([] of String, **columns) { } }
-    {% end %}
   end
 
   # The first row of `pluck_as`, or `nil` when no row matches.
@@ -54,7 +53,10 @@ class Grant::Query::Builder(Model)
 
   # Executes one typed pluck (no IN-chunking).
   protected def pluck_as_single(order_columns : Array(String), **columns : **T, & : Array(Grant::Columns::Type) ->) forall T
+    # The types are written with `::`, because this code sits inside `Grant`: an
+    # app's own `DecimalReading` would name `Grant::Query::DecimalReading` (#771).
     {% begin %}
+    {% types = T.keys.map { |key| T[key].instance.stringify.gsub(Grant::Query::TypeNameRooting::NAMED_TUPLE_KEY, Grant::Query::TypeNameRooting::MARKED_NAMED_TUPLE_KEY).gsub(Grant::Query::TypeNameRooting::UNROOTED_NAME, Grant::Query::TypeNameRooting::ROOTED_NAME).gsub(Grant::Query::TypeNameRooting::KEY_MARK_PATTERN, "").id } %}
     names = [{% for key in T.keys %}{{ key.stringify }}, {% end %}] of String
     names.each do |name|
       Grant::Query::SqlExpression.validate!(name, "pluck expression") unless Grant::Query::SqlExpression.identifier?(name)
@@ -64,14 +66,14 @@ class Grant::Query::Builder(Model)
     typed_assembler = assembler
     sql = typed_assembler.pluck_sql(names)
     arguments = typed_assembler.numbered_parameters
-    rows = [] of Tuple({% for key in T.keys %}{{ T[key].instance }}, {% end %})
+    rows = [] of Tuple({{ types.splat }})
 
     adapter = Model.adapter
     Grant::Logs::SQL.debug { "Typed pluck - #{sql} [#{Model.name}] [args: #{arguments.size}]" }
     adapter.open(sql, arguments, Model.name) do |db|
       db.query(sql, args: adapter.normalize_bind_values(arguments)) do |rs|
         rs.each do
-          rows << { {% for key in T.keys %}rs.read({{ T[key].instance }}), {% end %} }
+          rows << { {% for type in types %}rs.read({{ type }}), {% end %} }
           unless order_columns.empty?
             yield Array(Grant::Columns::Type).new(order_columns.size) { rs.read(Grant::Columns::Type) }
           end

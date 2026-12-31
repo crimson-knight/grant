@@ -999,15 +999,15 @@ describe "#valid?" do
   end
 end
 
-describe Grant::AutosaveCall::Operation do
+describe Grant::Bulk::AutosaveCall::Operation do
   describe "#write?" do
     it "writes a record for the first time" do
-      Grant::AutosaveCall::Operation.new.write?(0_u64, false).should be_true
+      Grant::Bulk::AutosaveCall::Operation.new.write?(0_u64, false).should be_true
     end
 
     context "at the boundary after a write" do
       it "accepts a later change" do
-        operation = Grant::AutosaveCall::Operation.new
+        operation = Grant::Bulk::AutosaveCall::Operation.new
         operation.stored << UInt64::MAX
         operation.write?(UInt64::MAX, true).should be_true
       end
@@ -1015,7 +1015,7 @@ describe Grant::AutosaveCall::Operation do
 
     context "just past the boundary on a second encounter" do
       it "refuses an active or unchanged record" do
-        operation = Grant::AutosaveCall::Operation.new
+        operation = Grant::Bulk::AutosaveCall::Operation.new
         operation.saving << 1_u64
         operation.write?(1_u64, true).should be_false
         operation.stored << 1_u64
@@ -1027,14 +1027,14 @@ describe Grant::AutosaveCall::Operation do
 
   describe "#take_key?" do
     it "fills an empty link from the stored parent" do
-      operation = Grant::AutosaveCall::Operation.new
+      operation = Grant::Bulk::AutosaveCall::Operation.new
       operation.stored << 0_u64
       operation.take_key?(0_u64, true, true).should be_true
     end
 
     context "at the boundary when the alternate key becomes available" do
       it "waits for the referenced column" do
-        operation = Grant::AutosaveCall::Operation.new
+        operation = Grant::Bulk::AutosaveCall::Operation.new
         operation.stored << UInt64::MAX
         operation.take_key?(UInt64::MAX, true, false).should be_false
         operation.take_key?(UInt64::MAX, true, true).should be_true
@@ -1043,7 +1043,7 @@ describe Grant::AutosaveCall::Operation do
 
     context "just past the boundary with a different identity or an explicit key" do
       it "refuses both replacements" do
-        operation = Grant::AutosaveCall::Operation.new
+        operation = Grant::Bulk::AutosaveCall::Operation.new
         operation.stored << 1_u64
         operation.take_key?(2_u64, true, true).should be_false
         operation.take_key?(1_u64, false, true).should be_false
@@ -1053,7 +1053,7 @@ describe Grant::AutosaveCall::Operation do
 
   describe "#recall" do
     it "marks the question and hands back its answer" do
-      operation = Grant::AutosaveCall::Operation.new
+      operation = Grant::Bulk::AutosaveCall::Operation.new
       asked = false
       operation.recall { asked = operation.recalling? }.should be_true
       asked.should be_true
@@ -1062,7 +1062,7 @@ describe Grant::AutosaveCall::Operation do
 
     context "at the boundary of a question within a question" do
       it "stays marked until the outer one ends" do
-        operation = Grant::AutosaveCall::Operation.new
+        operation = Grant::Bulk::AutosaveCall::Operation.new
         operation.recall do
           operation.recall { false }.should be_false
           operation.recalling?
@@ -1073,7 +1073,7 @@ describe Grant::AutosaveCall::Operation do
 
     context "just past the boundary, when the question raises" do
       it "clears the mark" do
-        operation = Grant::AutosaveCall::Operation.new
+        operation = Grant::Bulk::AutosaveCall::Operation.new
         failure = expect_raises(AcsInterrupted, "stopped") { operation.recall { raise AcsInterrupted.new("stopped") } }
         failure.message.should eq("stopped")
         operation.recalling?.should be_false
@@ -1083,7 +1083,7 @@ describe Grant::AutosaveCall::Operation do
 
   describe "#finish" do
     it "releases the last active save" do
-      operation = Grant::AutosaveCall::Operation.new
+      operation = Grant::Bulk::AutosaveCall::Operation.new
       operation.saving << 1_u64
       operation.finish(1_u64)
       operation.saving.should be_empty
@@ -1091,7 +1091,7 @@ describe Grant::AutosaveCall::Operation do
 
     context "at the boundary of the outermost save" do
       it "runs the waiting write exactly once" do
-        operation = Grant::AutosaveCall::Operation.new
+        operation = Grant::Bulk::AutosaveCall::Operation.new
         operation.saving << 1_u64 << 2_u64
         writes = 0_u8
         operation.later << Proc(Nil).new { writes += 1 }
@@ -1106,7 +1106,7 @@ describe Grant::AutosaveCall::Operation do
 
     context "just past the boundary with no waiting key" do
       it "leaves the finishing phase inactive" do
-        operation = Grant::AutosaveCall::Operation.new
+        operation = Grant::Bulk::AutosaveCall::Operation.new
         operation.finish(0_u64)
         operation.finishing?.should be_false
       end
@@ -1114,10 +1114,10 @@ describe Grant::AutosaveCall::Operation do
   end
 end
 
-describe Grant::AutosaveCall::Policy do
+describe Grant::Bulk::AutosaveCall::Policy do
   describe "#checks?" do
     it "checks a changed singular target with validation enabled" do
-      Grant::AutosaveCall::Policy.new(false, true).checks?(false, false, false, true).should be_true
+      Grant::Bulk::AutosaveCall::Policy.new(false, true).checks?(false, false, false, true).should be_true
     end
 
     it "answers every combination as the option table says" do
@@ -1140,29 +1140,29 @@ describe Grant::AutosaveCall::Policy do
         {true, true, true, false, true, true},
         {true, true, true, true, true, true},
       ].each do |many, owner_new, target_new, changed, unset, on|
-        Grant::AutosaveCall::Policy.new(false, true).checks?(many, owner_new, target_new, changed).should eq(unset)
-        Grant::AutosaveCall::Policy.new(true, true).checks?(many, owner_new, target_new, changed).should eq(on)
-        Grant::AutosaveCall::Policy.new(false, false).checks?(many, owner_new, target_new, changed).should be_false
-        Grant::AutosaveCall::Policy.new(true, false).checks?(many, owner_new, target_new, changed).should be_false
+        Grant::Bulk::AutosaveCall::Policy.new(false, true).checks?(many, owner_new, target_new, changed).should eq(unset)
+        Grant::Bulk::AutosaveCall::Policy.new(true, true).checks?(many, owner_new, target_new, changed).should eq(on)
+        Grant::Bulk::AutosaveCall::Policy.new(false, false).checks?(many, owner_new, target_new, changed).should be_false
+        Grant::Bulk::AutosaveCall::Policy.new(true, false).checks?(many, owner_new, target_new, changed).should be_false
       end
     end
 
     context "at the boundary of a new collection owner" do
       it "includes a stored child" do
-        Grant::AutosaveCall::Policy.new(false, true).checks?(true, true, false, false).should be_true
+        Grant::Bulk::AutosaveCall::Policy.new(false, true).checks?(true, true, false, false).should be_true
       end
     end
 
     context "just past the boundary of a stored collection owner" do
       it "leaves a stored child alone when autosave is unset" do
-        Grant::AutosaveCall::Policy.new(false, true).checks?(true, false, false, true).should be_false
+        Grant::Bulk::AutosaveCall::Policy.new(false, true).checks?(true, false, false, true).should be_false
       end
     end
   end
 
   describe "#saves?" do
     it "saves a new partner when autosave is unset" do
-      Grant::AutosaveCall::Policy.new(false, false).saves?(true, false, true).should be_true
+      Grant::Bulk::AutosaveCall::Policy.new(false, false).saves?(true, false, true).should be_true
     end
 
     it "answers every combination as the option table says" do
@@ -1178,29 +1178,29 @@ describe Grant::AutosaveCall::Policy do
         {true, true, true, true, true},
       ].each do |target_new, moved, changed, unset, on|
         [true, false].each do |validating|
-          Grant::AutosaveCall::Policy.new(false, validating).saves?(target_new, moved, changed).should eq(unset)
-          Grant::AutosaveCall::Policy.new(true, validating).saves?(target_new, moved, changed).should eq(on)
+          Grant::Bulk::AutosaveCall::Policy.new(false, validating).saves?(target_new, moved, changed).should eq(unset)
+          Grant::Bulk::AutosaveCall::Policy.new(true, validating).saves?(target_new, moved, changed).should eq(on)
         end
       end
     end
 
     context "at the boundary of a link change" do
       it "writes the moved child" do
-        Grant::AutosaveCall::Policy.new(false, false).saves?(false, true, true).should be_true
+        Grant::Bulk::AutosaveCall::Policy.new(false, false).saves?(false, true, true).should be_true
       end
     end
 
     context "just past the boundary with the same link" do
       it "requires autosave for an ordinary change" do
-        Grant::AutosaveCall::Policy.new(false, false).saves?(false, false, true).should be_false
-        Grant::AutosaveCall::Policy.new(true, false).saves?(false, false, true).should be_true
+        Grant::Bulk::AutosaveCall::Policy.new(false, false).saves?(false, false, true).should be_false
+        Grant::Bulk::AutosaveCall::Policy.new(true, false).saves?(false, false, true).should be_true
       end
     end
   end
 
   describe "#validate_write?" do
     it "checks a parent on save when validation was deferred" do
-      Grant::AutosaveCall::Policy.new(false, false).validate_write?(true, true, true).should be_true
+      Grant::Bulk::AutosaveCall::Policy.new(false, false).validate_write?(true, true, true).should be_true
     end
 
     it "answers every combination as the option table says" do
@@ -1216,67 +1216,67 @@ describe Grant::AutosaveCall::Policy do
         {true, true, true, false},
       ].each do |parent, target_new, dirty, wanted|
         [true, false].each do |autosaving|
-          Grant::AutosaveCall::Policy.new(autosaving, true).validate_write?(parent, target_new, dirty).should eq(wanted)
-          Grant::AutosaveCall::Policy.new(autosaving, false).validate_write?(parent, target_new, dirty).should be_true
+          Grant::Bulk::AutosaveCall::Policy.new(autosaving, true).validate_write?(parent, target_new, dirty).should eq(wanted)
+          Grant::Bulk::AutosaveCall::Policy.new(autosaving, false).validate_write?(parent, target_new, dirty).should be_true
         end
       end
     end
 
     context "at the boundary of a stored child with only nested changes" do
       it "requests a check on save" do
-        Grant::AutosaveCall::Policy.new(true, true).validate_write?(false, false, false).should be_true
+        Grant::Bulk::AutosaveCall::Policy.new(true, true).validate_write?(false, false, false).should be_true
       end
     end
 
     context "just past the boundary with a change on the child itself" do
       it "keeps the earlier check" do
-        Grant::AutosaveCall::Policy.new(true, true).validate_write?(false, false, true).should be_false
+        Grant::Bulk::AutosaveCall::Policy.new(true, true).validate_write?(false, false, true).should be_false
       end
     end
   end
 end
 
-describe Grant::AutosaveCall::Arrival do
+describe Grant::Bulk::AutosaveCall::Arrival do
   describe ".of" do
     it "names a stored record with nothing to save" do
-      Grant::AutosaveCall::Arrival.of(new_record: false, changed: false).unchanged?.should be_true
+      Grant::Bulk::AutosaveCall::Arrival.of(new_record: false, changed: false).unchanged?.should be_true
     end
 
     context "at the boundary of the first change" do
       it "names a changed record" do
-        Grant::AutosaveCall::Arrival.of(new_record: false, changed: true).changed?.should be_true
+        Grant::Bulk::AutosaveCall::Arrival.of(new_record: false, changed: true).changed?.should be_true
       end
     end
 
     context "just past the boundary with no row yet" do
       it "names a new record, changed or not" do
-        Grant::AutosaveCall::Arrival.of(new_record: true, changed: false).new?.should be_true
-        Grant::AutosaveCall::Arrival.of(new_record: true, changed: true).new?.should be_true
-        Grant::AutosaveCall::Arrival.of(new_record: true, changed: true).changed?.should be_false
+        Grant::Bulk::AutosaveCall::Arrival.of(new_record: true, changed: false).new?.should be_true
+        Grant::Bulk::AutosaveCall::Arrival.of(new_record: true, changed: true).new?.should be_true
+        Grant::Bulk::AutosaveCall::Arrival.of(new_record: true, changed: true).changed?.should be_false
       end
     end
   end
 end
 
 # Every answer of every rule, as literal values.
-describe Grant::AutosaveCall::Rules do
+describe Grant::Bulk::AutosaveCall::Rules do
   describe ".defer?" do
     it "owes another write to an active record that changed after its row was written" do
-      Grant::AutosaveCall::Rules.defer?(active: true, stored: true, changed: true).should be_true
+      Grant::Bulk::AutosaveCall::Rules.defer?(active: true, stored: true, changed: true).should be_true
     end
 
     context "at the boundary where one of the three is missing" do
       it "owes nothing" do
-        Grant::AutosaveCall::Rules.defer?(active: false, stored: true, changed: true).should be_false
-        Grant::AutosaveCall::Rules.defer?(active: true, stored: false, changed: true).should be_false
-        Grant::AutosaveCall::Rules.defer?(active: true, stored: true, changed: false).should be_false
+        Grant::Bulk::AutosaveCall::Rules.defer?(active: false, stored: true, changed: true).should be_false
+        Grant::Bulk::AutosaveCall::Rules.defer?(active: true, stored: false, changed: true).should be_false
+        Grant::Bulk::AutosaveCall::Rules.defer?(active: true, stored: true, changed: false).should be_false
       end
     end
 
     context "just past the boundary where two or three are missing" do
       it "owes nothing" do
         [{true, false, false}, {false, true, false}, {false, false, true}, {false, false, false}].each do |active, stored, changed|
-          Grant::AutosaveCall::Rules.defer?(active, stored, changed).should be_false
+          Grant::Bulk::AutosaveCall::Rules.defer?(active, stored, changed).should be_false
         end
       end
     end
@@ -1284,21 +1284,21 @@ describe Grant::AutosaveCall::Rules do
 
   describe ".replaces?" do
     it "lets a new parent give its key, with autosave set or not" do
-      Grant::AutosaveCall::Rules.replaces?(false, Grant::AutosaveCall::Arrival::New).should be_true
-      Grant::AutosaveCall::Rules.replaces?(true, Grant::AutosaveCall::Arrival::New).should be_true
+      Grant::Bulk::AutosaveCall::Rules.replaces?(false, Grant::Bulk::AutosaveCall::Arrival::New).should be_true
+      Grant::Bulk::AutosaveCall::Rules.replaces?(true, Grant::Bulk::AutosaveCall::Arrival::New).should be_true
     end
 
     context "at the boundary of a changed parent" do
       it "asks whether autosave stores the change" do
-        Grant::AutosaveCall::Rules.replaces?(true, Grant::AutosaveCall::Arrival::Changed).should be_true
-        Grant::AutosaveCall::Rules.replaces?(false, Grant::AutosaveCall::Arrival::Changed).should be_false
+        Grant::Bulk::AutosaveCall::Rules.replaces?(true, Grant::Bulk::AutosaveCall::Arrival::Changed).should be_true
+        Grant::Bulk::AutosaveCall::Rules.replaces?(false, Grant::Bulk::AutosaveCall::Arrival::Changed).should be_false
       end
     end
 
     context "just past the boundary with an unchanged parent" do
       it "leaves the given key alone" do
-        Grant::AutosaveCall::Rules.replaces?(true, Grant::AutosaveCall::Arrival::Unchanged).should be_false
-        Grant::AutosaveCall::Rules.replaces?(false, Grant::AutosaveCall::Arrival::Unchanged).should be_false
+        Grant::Bulk::AutosaveCall::Rules.replaces?(true, Grant::Bulk::AutosaveCall::Arrival::Unchanged).should be_false
+        Grant::Bulk::AutosaveCall::Rules.replaces?(false, Grant::Bulk::AutosaveCall::Arrival::Unchanged).should be_false
       end
     end
   end
@@ -1306,20 +1306,20 @@ describe Grant::AutosaveCall::Rules do
   describe ".gives?" do
     it "gives the key of a saved parent to an open link, or over a given key" do
       [{true, false}, {false, true}, {true, true}].each do |open, replaces|
-        Grant::AutosaveCall::Rules.gives?(true, open, replaces).should be_true
+        Grant::Bulk::AutosaveCall::Rules.gives?(true, open, replaces).should be_true
       end
     end
 
     context "at the boundary of a given key that nothing replaces" do
       it "leaves the key alone" do
-        Grant::AutosaveCall::Rules.gives?(true, false, false).should be_false
+        Grant::Bulk::AutosaveCall::Rules.gives?(true, false, false).should be_false
       end
     end
 
     context "just past the boundary, with a parent that stays out of the call" do
       it "gives nothing" do
         [{true, false}, {false, true}, {true, true}, {false, false}].each do |open, replaces|
-          Grant::AutosaveCall::Rules.gives?(false, open, replaces).should be_false
+          Grant::Bulk::AutosaveCall::Rules.gives?(false, open, replaces).should be_false
         end
       end
     end
@@ -1328,21 +1328,21 @@ describe Grant::AutosaveCall::Rules do
   describe ".key" do
     it "takes the key of a parent that gives it" do
       [{true, true}, {false, true}, {false, false}].each do |active, known|
-        Grant::AutosaveCall::Rules.key(true, active, known).take?.should be_true
+        Grant::Bulk::AutosaveCall::Rules.key(true, active, known).take?.should be_true
       end
     end
 
     context "at the boundary of a parent whose key is still to come" do
       it "waits" do
-        Grant::AutosaveCall::Rules.key(true, true, false).wait?.should be_true
+        Grant::Bulk::AutosaveCall::Rules.key(true, true, false).wait?.should be_true
       end
     end
 
     context "just past the boundary with a parent that gives nothing" do
       it "keeps the key" do
         [{true, true}, {true, false}, {false, true}, {false, false}].each do |active, known|
-          Grant::AutosaveCall::Rules.key(false, active, known).keep?.should be_true
-          Grant::AutosaveCall::Rules.key(false, active, known).take?.should be_false
+          Grant::Bulk::AutosaveCall::Rules.key(false, active, known).keep?.should be_true
+          Grant::Bulk::AutosaveCall::Rules.key(false, active, known).take?.should be_false
         end
       end
     end
@@ -1350,13 +1350,13 @@ describe Grant::AutosaveCall::Rules do
 
   describe ".drain?" do
     it "runs the waiting writes when the last save returns" do
-      Grant::AutosaveCall::Rules.drain?(finishing: false, idle: true, waiting: true).should be_true
+      Grant::Bulk::AutosaveCall::Rules.drain?(finishing: false, idle: true, waiting: true).should be_true
     end
 
     context "at the boundary where a save is still active or nothing waits" do
       it "runs nothing" do
         [{false, true}, {true, false}, {false, false}].each do |idle, waiting|
-          Grant::AutosaveCall::Rules.drain?(false, idle, waiting).should be_false
+          Grant::Bulk::AutosaveCall::Rules.drain?(false, idle, waiting).should be_false
         end
       end
     end
@@ -1364,7 +1364,7 @@ describe Grant::AutosaveCall::Rules do
     context "just past the boundary, while the waiting writes run" do
       it "starts no second pass" do
         [{true, true}, {false, true}, {true, false}, {false, false}].each do |idle, waiting|
-          Grant::AutosaveCall::Rules.drain?(true, idle, waiting).should be_false
+          Grant::Bulk::AutosaveCall::Rules.drain?(true, idle, waiting).should be_false
         end
       end
     end
@@ -1372,38 +1372,38 @@ describe Grant::AutosaveCall::Rules do
 
   describe ".hear?" do
     it "tells the owner about a record that leads back to it" do
-      Grant::AutosaveCall::Rules.hear?(own_failure: true, leads_back: true).should be_true
+      Grant::Bulk::AutosaveCall::Rules.hear?(own_failure: true, leads_back: true).should be_true
     end
 
     context "at the boundary where the record leads elsewhere" do
       it "leaves the exception to the caller" do
-        Grant::AutosaveCall::Rules.hear?(own_failure: true, leads_back: false).should be_false
+        Grant::Bulk::AutosaveCall::Rules.hear?(own_failure: true, leads_back: false).should be_false
       end
     end
 
     context "just past the boundary with the failure of another record" do
       it "leaves the exception to the caller" do
-        Grant::AutosaveCall::Rules.hear?(own_failure: false, leads_back: true).should be_false
-        Grant::AutosaveCall::Rules.hear?(own_failure: false, leads_back: false).should be_false
+        Grant::Bulk::AutosaveCall::Rules.hear?(own_failure: false, leads_back: true).should be_false
+        Grant::Bulk::AutosaveCall::Rules.hear?(own_failure: false, leads_back: false).should be_false
       end
     end
   end
 
   describe ".refuse?" do
     it "refuses a child whose check counted on a key that the parent lacks" do
-      Grant::AutosaveCall::Rules.refuse?(promised: true, open: true).should be_true
+      Grant::Bulk::AutosaveCall::Rules.refuse?(promised: true, open: true).should be_true
     end
 
     context "at the boundary where the key came" do
       it "accepts the child" do
-        Grant::AutosaveCall::Rules.refuse?(promised: true, open: false).should be_false
+        Grant::Bulk::AutosaveCall::Rules.refuse?(promised: true, open: false).should be_false
       end
     end
 
     context "just past the boundary without a required parent" do
       it "accepts the child" do
-        Grant::AutosaveCall::Rules.refuse?(promised: false, open: true).should be_false
-        Grant::AutosaveCall::Rules.refuse?(promised: false, open: false).should be_false
+        Grant::Bulk::AutosaveCall::Rules.refuse?(promised: false, open: true).should be_false
+        Grant::Bulk::AutosaveCall::Rules.refuse?(promised: false, open: false).should be_false
       end
     end
   end

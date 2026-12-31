@@ -202,7 +202,7 @@ module Grant::Counters
           set_clause << "#{quote(currency)} = #{adapter.parameter_placeholder(placeholder_index)}"
           set_values << code
           if code
-            (currency_checks ||= [] of Grant::MoneyWrite::Balance).push(Grant::MoneyWrite::Balance.new(field, currency, code))
+            (currency_checks ||= [] of Grant::Bulk::MoneyWrite::Balance).push(Grant::Bulk::MoneyWrite::Balance.new(field, currency, code))
           end
         end
       end

@@ -1,17 +1,17 @@
 require "../../spec_helper"
 
-describe Grant::NestedSubmission::Entry do
+describe Grant::Bulk::NestedSubmission::Entry do
   describe ".submission" do
     context "at the boundary of an empty replacement" do
       it "replaces all entries with none" do
-        Grant::NestedSubmission::Entry.submission([] of Hash(String, Grant::Columns::Type)).should be_empty
+        Grant::Bulk::NestedSubmission::Entry.submission([] of Hash(String, Grant::Columns::Type)).should be_empty
       end
     end
 
     context "just past the boundary of the last field" do
       it "assigns consecutive positions only to the given fields" do
         fields = {"id" => 1_i64} of String => Grant::Columns::Type
-        list = Grant::NestedSubmission::Entry.submission([fields, fields])
+        list = Grant::Bulk::NestedSubmission::Entry.submission([fields, fields])
         list.map(&.position).should eq([0_u32, 1_u32])
         list[2]?.should be_nil
       end
@@ -30,11 +30,11 @@ describe Grant::NestedSubmission::Entry do
       forms.each do |before|
         forms.each do |after|
           undo = [] of Proc(Nil)
-          old = Grant::NestedSubmission::Entry.submission(before)
+          old = Grant::Bulk::NestedSubmission::Entry.submission(before)
           old.map(&.pending_copy).should eq(before)
           old.each(&.mark_stored(undo))
           old.compact_map(&.pending_copy).should be_empty
-          current = Grant::NestedSubmission::Entry.submission(after)
+          current = Grant::Bulk::NestedSubmission::Entry.submission(after)
           current.map(&.pending_copy).should eq(after)
           undo.reverse_each(&.call)
           old.map(&.pending_copy).should eq(before)
@@ -45,9 +45,9 @@ describe Grant::NestedSubmission::Entry do
 
     it "replaces the id while an old write can still roll back" do
       actions = [] of Proc(Nil)
-      first = Grant::NestedSubmission::Entry.submission([{"id" => 1_i64} of String => Grant::Columns::Type])
+      first = Grant::Bulk::NestedSubmission::Entry.submission([{"id" => 1_i64} of String => Grant::Columns::Type])
       first.first.mark_stored(actions)
-      second = Grant::NestedSubmission::Entry.submission([{"id" => 2_i64} of String => Grant::Columns::Type])
+      second = Grant::Bulk::NestedSubmission::Entry.submission([{"id" => 2_i64} of String => Grant::Columns::Type])
       second.first.stored?.should be_false
       second.first.mark_stored(nil)
       actions.reverse_each(&.call)
@@ -60,34 +60,34 @@ describe Grant::NestedSubmission::Entry do
   describe ".finished?" do
     context "at the boundary of an empty association" do
       it "has nothing to write" do
-        Grant::NestedSubmission::Entry.finished?({"articles" => [] of Grant::NestedSubmission::Entry}).should be_true
+        Grant::Bulk::NestedSubmission::Entry.finished?({"articles" => [] of Grant::Bulk::NestedSubmission::Entry}).should be_true
       end
     end
 
     context "just past the boundary of a complete submission" do
       it "keeps a single replacement pending" do
         fields = [{"title" => "Lead"} of String => Grant::Columns::Type]
-        submission = {"articles" => Grant::NestedSubmission::Entry.submission(fields)}
+        submission = {"articles" => Grant::Bulk::NestedSubmission::Entry.submission(fields)}
         submission["articles"].first.mark_stored(nil)
-        Grant::NestedSubmission::Entry.finished?(submission).should be_true
-        submission["articles"] = Grant::NestedSubmission::Entry.submission(fields)
-        Grant::NestedSubmission::Entry.finished?(submission).should be_false
+        Grant::Bulk::NestedSubmission::Entry.finished?(submission).should be_true
+        submission["articles"] = Grant::Bulk::NestedSubmission::Entry.submission(fields)
+        Grant::Bulk::NestedSubmission::Entry.finished?(submission).should be_false
       end
     end
 
     it "finishes at the last write and reopens only the rolled back entry" do
       actions = [] of Proc(Nil)
-      submission = {} of String => Array(Grant::NestedSubmission::Entry)
-      Grant::NestedSubmission::Entry.finished?(submission).should be_true
+      submission = {} of String => Array(Grant::Bulk::NestedSubmission::Entry)
+      Grant::Bulk::NestedSubmission::Entry.finished?(submission).should be_true
       fields = [{"title" => "Lead"} of String => Grant::Columns::Type]
-      submission["articles"] = Grant::NestedSubmission::Entry.submission(fields)
-      submission["cover"] = Grant::NestedSubmission::Entry.submission(fields)
+      submission["articles"] = Grant::Bulk::NestedSubmission::Entry.submission(fields)
+      submission["cover"] = Grant::Bulk::NestedSubmission::Entry.submission(fields)
       submission["articles"].first.mark_stored(nil)
-      Grant::NestedSubmission::Entry.finished?(submission).should be_false
+      Grant::Bulk::NestedSubmission::Entry.finished?(submission).should be_false
       submission["cover"].first.mark_stored(actions)
-      Grant::NestedSubmission::Entry.finished?(submission).should be_true
+      Grant::Bulk::NestedSubmission::Entry.finished?(submission).should be_true
       actions.reverse_each(&.call)
-      Grant::NestedSubmission::Entry.finished?(submission).should be_false
+      Grant::Bulk::NestedSubmission::Entry.finished?(submission).should be_false
       submission["articles"].first.stored?.should be_true
       submission["cover"].first.stored?.should be_false
     end
@@ -95,7 +95,7 @@ describe Grant::NestedSubmission::Entry do
 
   describe "#mark_stored" do
     it "records one rollback action for a successful write" do
-      entry = Grant::NestedSubmission::Entry.new(({"title" => "Lead"} of String => Grant::Columns::Type), 0_u32)
+      entry = Grant::Bulk::NestedSubmission::Entry.new(({"title" => "Lead"} of String => Grant::Columns::Type), 0_u32)
       Chat.transaction do
         state = Grant::Transaction.current_state_for?(Chat.transaction_adapter)
         raise "missing transaction" unless state
@@ -112,7 +112,7 @@ describe Grant::NestedSubmission::Entry do
 
     context "at the boundary: the transaction commits" do
       it "keeps the mark after the transaction ends" do
-        entry = Grant::NestedSubmission::Entry.new(({"title" => "Lead"} of String => Grant::Columns::Type), UInt32::MAX)
+        entry = Grant::Bulk::NestedSubmission::Entry.new(({"title" => "Lead"} of String => Grant::Columns::Type), UInt32::MAX)
         Chat.transaction do
           entry.mark_stored(Grant::Transaction.current_state_for?(Chat.transaction_adapter).try(&.list_of_record_rollback_actions))
         end
@@ -125,7 +125,7 @@ describe Grant::NestedSubmission::Entry do
       it "rejects an overflowing position before any mark" do
         fields = {"title" => "Lead"} of String => Grant::Columns::Type
         error = expect_raises(OverflowError, "Arithmetic overflow") do
-          Grant::NestedSubmission::Entry.new(fields, 4_294_967_296_i64.to_u32).mark_stored(nil)
+          Grant::Bulk::NestedSubmission::Entry.new(fields, 4_294_967_296_i64.to_u32).mark_stored(nil)
         end
         error.message.should eq("Arithmetic overflow")
       end
@@ -136,7 +136,7 @@ describe Grant::NestedSubmission::Entry do
     it "copies byte storage on input, read and assignment" do
       buffer = Bytes[1_u8, 2_u8]
       fields = {"body" => buffer} of String => Grant::Columns::Type
-      entry = Grant::NestedSubmission::Entry.new(fields, 0_u32)
+      entry = Grant::Bulk::NestedSubmission::Entry.new(fields, 0_u32)
       buffer[0] = 3_u8
       {entry.assignable, entry.pending_copy.should_not(be_nil)}.each do |copy|
         bytes = copy["body"].should be_a(Bytes)
@@ -148,14 +148,14 @@ describe Grant::NestedSubmission::Entry do
     context "at the boundary of the submitted data" do
       it "keeps an empty array and a nil field" do
         fields = {"tags" => [] of String, "description" => nil} of String => Grant::Columns::Type
-        Grant::NestedSubmission::Entry.new(fields, 0_u32).assignable.should eq(fields)
+        Grant::Bulk::NestedSubmission::Entry.new(fields, 0_u32).assignable.should eq(fields)
       end
     end
 
     context "just past the boundary of assignable fields" do
       it "keeps id and destroy only in the submission" do
         fields = {"id" => 1_i64, "_destroy" => true} of String => Grant::Columns::Type
-        entry = Grant::NestedSubmission::Entry.new(fields, 0_u32)
+        entry = Grant::Bulk::NestedSubmission::Entry.new(fields, 0_u32)
         entry.assignable.should be_empty
         entry.pending_copy.should eq(fields)
       end
@@ -165,7 +165,7 @@ describe Grant::NestedSubmission::Entry do
   describe "#pending_copy" do
     it "keeps edits to one copy out of the next" do
       fields = {"title" => "Lead"} of String => Grant::Columns::Type
-      entry = Grant::NestedSubmission::Entry.new(fields, 0_u32)
+      entry = Grant::Bulk::NestedSubmission::Entry.new(fields, 0_u32)
       copy = entry.pending_copy.should_not be_nil
       copy["title"] = "Edited"
       entry.pending_copy.should eq({"title" => "Lead"})
@@ -173,14 +173,14 @@ describe Grant::NestedSubmission::Entry do
 
     context "at the boundary: an empty entry" do
       it "returns the pending empty hash" do
-        entry = Grant::NestedSubmission::Entry.new(({} of String => Grant::Columns::Type), 0_u32)
+        entry = Grant::Bulk::NestedSubmission::Entry.new(({} of String => Grant::Columns::Type), 0_u32)
         entry.pending_copy.should eq({} of String => Grant::Columns::Type)
       end
     end
 
     context "just past the boundary: a successful write" do
       it "omits a stored entry" do
-        entry = Grant::NestedSubmission::Entry.new(({"title" => "Lead"} of String => Grant::Columns::Type), 0_u32)
+        entry = Grant::Bulk::NestedSubmission::Entry.new(({"title" => "Lead"} of String => Grant::Columns::Type), 0_u32)
         entry.mark_stored(nil)
         entry.pending_copy.should be_nil
       end
