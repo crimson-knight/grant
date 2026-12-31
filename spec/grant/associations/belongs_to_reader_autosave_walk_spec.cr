@@ -201,6 +201,18 @@ describe "belongs_to autosave: true through the reader" do
       first.reload.name.should eq("second")
     end
 
+    it "gives way to a new parent that is assigned after it" do
+      first = BelongsToReaderAutosave::Author.create!(name: "first")
+      book = BelongsToReaderAutosave::BookOn.create!(title: "old", author_id: first.id)
+      book.author!.name = "left"
+      built = BelongsToReaderAutosave::Author.new(name: "built")
+      book.author = built
+      book.author.should be(built)
+      book.save!
+      book.reload.author!.name.should eq("built")
+      first.reload.name.should eq("first")
+    end
+
     it "is read again after reset_author" do
       first = BelongsToReaderAutosave::Author.create!(name: "first")
       book = BelongsToReaderAutosave::BookOn.create!(title: "old", author_id: first.id)
