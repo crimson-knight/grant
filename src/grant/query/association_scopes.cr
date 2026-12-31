@@ -5,7 +5,8 @@
 # is a lambda over the target's relation. Queries that reach the association
 # through a JOIN or an EXISTS subquery (`joins`, `left_joins`, `where.associated`,
 # `where.missing`) need its WHERE conditions as SQL, so every scoped association
-# registers a renderer here when the program starts.
+# has a renderer here. It is reached through methods, so it is there from the
+# first line of the main file on: a server started there never comes to its end.
 class Grant::AssociationRegistry
   # A scope condition as SQL text with `?` placeholders, plus the bind values
   # in the order the placeholders appear.
@@ -17,6 +18,8 @@ class Grant::AssociationRegistry
 
   @@scopes = {} of String => Hash(String, ScopeRenderer)
 
+  # Registers a renderer by hand, for a scope the generated methods cannot reach
+  # (its target is no class name). It goes before a generated one.
   def self.register_scope(model_class : String, association_name : String, renderer : ScopeRenderer) : Nil
     @@mutex.synchronize do
       updated = @@scopes.dup
@@ -31,13 +34,17 @@ class Grant::AssociationRegistry
   # by *qualifier* (a quoted table name or alias), or nil when the association
   # has no scope or the scope adds no condition.
   def self.scope_fragment(model_class : String, association_name : String, qualifier : String) : ScopeFragment?
-    @@scopes[model_class]?.try(&.[association_name]?).try(&.call(qualifier))
+    scope_renderer(model_class, association_name).try(&.call(qualifier))
   end
 
   # True when a renderer exists for the association (a scoped association
-  # declared through a path the registration cannot see has none).
+  # whose target the generated methods cannot resolve has none).
   def self.scope_renderer?(model_class : String, association_name : String) : Bool
-    !@@scopes[model_class]?.try(&.[association_name]?).nil?
+    !scope_renderer(model_class, association_name).nil?
+  end
+
+  private def self.scope_renderer(model_class : String, association_name : String) : ScopeRenderer?
+    @@scopes[model_class]?.try(&.[association_name]?) || declared_scope(model_class, association_name)
   end
 end
 
@@ -63,30 +70,50 @@ class Grant::Query::Builder(Model)
   end
 end
 
-# Registers the scope of every scoped association once all models exist. Each
-# registration is emitted inside its model's body, so the scope lambda sees the
-# model's constants and class methods exactly as it does where it was declared.
+# Defines the methods that give the scope of every scoped association, once all
+# models exist. They are methods because a statement in `macro finished` runs
+# only after the main file. Each renderer is written inside its model's body, so
+# the scope lambda sees the model's constants and class methods.
 macro finished
+  {% scoped_models = [] of Nil %}
   {% for model in Grant::Base.all_subclasses %}
     {% scoped = model.methods.select { |method| (ann = method.annotation(Grant::Relationship)) && ann[:scope].is_a?(ProcLiteral) && ann[:target] && ann[:target].resolve? } %}
     {% unless scoped.empty? %}
+      {% scoped_models << model %}
       class ::{{model.name}}
-        {% for method in scoped %}
-          {% ann = method.annotation(Grant::Relationship) %}
-          {% scope = ann[:scope] %}
-          Grant::AssociationRegistry.register_scope(
-            {{model.name.stringify}}, {{method.name.stringify}},
-            ->(qualifier : String) : Grant::AssociationRegistry::ScopeFragment? {
-              relation = {{ann[:target].resolve}}.unscoped
-              {% if scope.args.empty? %}
-                relation = relation.{{scope.body}}
-              {% else %}
-                relation = {{scope}}.call(relation)
-              {% end %}
-              relation.association_scope_fragment(qualifier)
-            })
-        {% end %}
+        # :nodoc:
+        def self.__association_scope(association_name : String) : Grant::AssociationRegistry::ScopeRenderer?
+          case association_name
+          {% for method in scoped %}
+            {% ann = method.annotation(Grant::Relationship) %}
+            {% scope = ann[:scope] %}
+            when {{method.name.stringify}}
+              ->(qualifier : String) : Grant::AssociationRegistry::ScopeFragment? {
+                relation = {{ann[:target].resolve}}.unscoped
+                {% if scope.args.empty? %}
+                  relation = relation.{{scope.body}}
+                {% else %}
+                  relation = {{scope}}.call(relation)
+                {% end %}
+                relation.association_scope_fragment(qualifier)
+              }
+          {% end %}
+          end
+        end
       end
     {% end %}
   {% end %}
+
+  class Grant::AssociationRegistry
+    # The renderer of a scope declared in *model_class*'s own body.
+    private def self.declared_scope(model_class : String, association_name : String) : ScopeRenderer?
+      {% unless scoped_models.empty? %}
+        case model_class
+        {% for model in scoped_models %}
+          when {{model.name.stringify}} then ::{{model.name}}.__association_scope(association_name)
+        {% end %}
+        end
+      {% end %}
+    end
+  end
 end
