@@ -638,8 +638,8 @@ describe Grant::NestedAttributes::Ownership do
   end
 
   it "gives back only the link of a submission that waits, while the record has the submitted key" do
-    Rules::Link.values.select { |link| Rules.gives_back?(link, false) }.should eq([Rules::Link::Waiting])
-    Rules::Link.values.select { |link| Rules.gives_back?(link, true) }.should be_empty
+    Rules::Link.values.select { |link| Rules.gives_back?(link, true) }.should eq([Rules::Link::Waiting])
+    Rules::Link.values.select { |link| Rules.gives_back?(link, false) }.should be_empty
   end
 
   it "answers for every link after a rollback" do
