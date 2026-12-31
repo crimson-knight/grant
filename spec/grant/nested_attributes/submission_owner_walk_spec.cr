@@ -130,6 +130,8 @@ module SubmissionOwnerWalk
     getter name : String
     getter? drops : Bool
     property? done = false
+    # True when a save made the child for this item.
+    property? made = false
     property child : Child?
     property origin : String?
 
@@ -162,28 +164,31 @@ module SubmissionOwnerWalk
       @stored.last?.try(&.concat(inner))
     end
 
-    def note_stored : Nil
-      lists = @stored.last?
-      lists << list if lists && !list.empty? && list.all?(&.done?) && !lists.any?(&.same?(list))
+    # Notes the list of now once a save has *stored* the last of it.
+    def note_stored(stored : Bool) : Nil
+      @stored.last?.try(&.<<(list)) if stored && list.all?(&.done?)
     end
 
-    # What was stored is submitted again. A list that is about a child of the
-    # one before it continues that one; any other list took its place.
+    # What was stored is submitted again. A list about a child that an earlier
+    # one made keeps that one and all since; else the newest list stands alone.
     def roll_back : Nil
       lists = @stored.pop
+      return if lists.empty?
       lists.each(&.each(&.done = false))
-      lists.reverse_each do |earlier|
-        @list = join(earlier, list) unless earlier.same?(list)
+      lists << list unless lists.last.same?(list)
+      kept = lists.size - 1
+      (0...lists.size).reverse_each do |maker|
+        kept = {kept, maker}.min if (maker + 1...lists.size).any? { |later| later >= kept && lists[later].any? { |item| about(item, lists[maker]) } }
       end
+      @list = lists[kept..].reduce { |earlier, newer| join(earlier, newer) }
     end
 
     private def join(earlier : List, newer : List) : List
-      return newer unless newer.any? { |item| about(item, earlier) }
       joined = earlier.dup
       newer.each do |item|
-        if child = about(item, earlier)
-          item.child = child
-          place = joined.index! { |other| other.child.same?(child) }
+        place = item.child ? earlier.index { |other| other.child.same?(item.child) } : earlier.index { |other| other.same?(earlier.last) }
+        if place && !item.made?
+          item.child = joined[place].child
           item.origin ||= joined[place].origin
           joined[place] = item
         else
@@ -193,10 +198,12 @@ module SubmissionOwnerWalk
       joined
     end
 
+    # The child of *earlier* that a save made there and that *item* is about.
     private def about(item : Item, earlier : List) : Child?
+      return if item.made?
       child = item.child
-      return earlier.last.child unless child
-      child if earlier.any?(&.child.same?(child))
+      return earlier.select(&.made?).last?.try(&.child) unless child
+      child if earlier.any? { |other| other.made? && other.child.same?(child) }
     end
   end
 
@@ -322,8 +329,9 @@ module SubmissionOwnerWalk
       tables.books[book] = pub_row
       @reports_no_cover = false
       {({@notes, tables.notes}), ({@cover, tables.covers})}.each do |submissions, rows|
-        submissions.list.each { |item| store(item, rows, book, was_new) unless item.done? }
-        submissions.note_stored
+        waiting = submissions.list.reject(&.done?)
+        waiting.each { |item| store(item, rows, book, was_new) }
+        submissions.note_stored(!waiting.empty?)
       end
     end
 
@@ -338,6 +346,7 @@ module SubmissionOwnerWalk
         rows[index] = {rows[index][0], book, item.name, item.origin || rows[index][3]}
       else
         row = child.row = next_row
+        item.made = true
         @children[row] = child
         rows << {row, book, item.name, item.origin}
       end
@@ -547,16 +556,20 @@ describe Grant::NestedAttributes::Ownership do
 
   it "updates only for a stored owner, and leaves nothing to remove of a child that a rollback took back" do
     { {true, false}, {true, true}, {false, false}, {false, true} }.map { |update_only, for_new| Rules.updates_only?(update_only, for_new) }.should eq({true, false, false, false})
-    answers = [] of Bool
-    Indexable.each_cartesian([[true, false], [true, false], [true, false]]) { |(update_only, for_new, continues)| answers << Rules.removes_current?(update_only, for_new, continues) }
-    answers.should eq([false, true, true, true, false, false, false, false])
+    { {true, false}, {true, true}, {false, false}, {false, true} }.map { |update_only, continues| Rules.removes_current?(update_only, continues) }.should eq({true, false, false, false})
   end
 
-  it "brings back a list that nothing replaced, and joins the one that edits its children" do
-    waits, continued, replaced = Rules::ListOutcome::Waits, Rules::ListOutcome::Continued, Rules::ListOutcome::Replaced
-    { {false, false, false}, {true, false, true}, {true, false, false}, {false, true, false}, {true, true, true}, {true, true, false} }
-      .map { |newer, dropped, names| Rules.list_after_rollback(newer, dropped, names) }
-      .should eq({waits, continued, replaced, replaced, replaced, replaced})
+  it "keeps the newest list, and every list from the maker of an edited child on" do
+    cases = 0_u32
+    (1..4).each do |size|
+      # For each list the maker it names: none, or any list before it.
+      Indexable.each_cartesian(Array.new(size) { |place| [nil.as(UInt32?)] + (0...place).map(&.to_u32.as(UInt32?)) }) do |created_in|
+        wanted = (0...size).to_a.reverse.find! { |first| (first...size).none? { |place| created_in[place].try(&.<(first)) } }
+        Rules.first_list_kept(created_in.to_a).should eq(wanted)
+        cases += 1
+      end
+    end
+    cases.should eq(33_u32)
   end
 
   it "answers which child an entry stands for" do

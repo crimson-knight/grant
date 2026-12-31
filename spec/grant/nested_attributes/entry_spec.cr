@@ -57,45 +57,43 @@ describe Grant::NestedAttributes::Entry do
     end
   end
 
-  describe ".continued" do
-    # The entries of *lists of fields*, each stored under the key given for it.
-    stored = ->(rows : Array(String?), undo : Array(Proc(Nil))) do
-      fields = rows.map { |row| {"title" => "Old #{row}", "page" => 1_i64} of String => Grant::Columns::Type }
-      Grant::NestedAttributes::Entry.submission(fields).each_with_index do |entry, position|
-        entry.row = rows[position]
-        entry.mark_stored(undo)
-      end
-    end
-    edits = ->(ids : Array(Grant::Columns::Type)) do
-      list = Grant::NestedAttributes::Entry.submission(ids.map { |id| {"id" => id, "title" => "New"} of String => Grant::Columns::Type })
+  describe ".joined" do
+    # A list whose entries name *ids*, and which wrote the *rows* if any.
+    form = ->(title : String, ids : Array(Grant::Columns::Type), rows : Array(Int64)?) do
+      list = Grant::NestedAttributes::Entry.submission(ids.map { |id| {"id" => id, title => "yes"} of String => Grant::Columns::Type })
       list.each(&.aim(update_only: false, one_child: false))
+      rows.try(&.each_with_index { |row, place| list[place].wrote(row, created: ids[place].nil?) })
+      list.map(&.edits)
     end
+    none = nil.as(Grant::Columns::Type)
+    first, second = 1_i64.as(Grant::Columns::Type), 2_i64.as(Grant::Columns::Type)
 
-    it "gives nil when the newer list is empty or edits no child of the stored one" do
-      list = stored.call(["1", nil], [] of Proc(Nil))
-      {[] of Grant::Columns::Type, [2_i64] of Grant::Columns::Type, [nil, ""] of Grant::Columns::Type}.each do |ids|
-        Grant::NestedAttributes::Entry.continued(list, edits.call(ids)).should be_nil
+    it "keeps only the newest list when it edits no child that the others created" do
+      created = form.call("a", [none], [1_i64])
+      {[] of Grant::Columns::Type, [second], [none], ["".as(Grant::Columns::Type)]}.each do |ids|
+        Grant::NestedAttributes::Entry.joined([created, form.call("b", ids, nil)]).map(&.pending_copy).should eq(ids.map { |id| {"id" => id, "b" => "yes"} })
       end
-      Grant::NestedAttributes::Entry.continued([] of Grant::NestedAttributes::Entry, edits.call([1_i64] of Grant::Columns::Type)).should be_nil
-    end
-
-    it "puts an edit in the place of its child, a new child last, and numbers them anew" do
-      undo = [] of Proc(Nil)
-      newer = edits.call([nil, "2"] of Grant::Columns::Type)
-      list = Grant::NestedAttributes::Entry.continued(stored.call(["1", "2"], undo), newer).should_not be_nil
-      list.map(&.position).should eq([0_u32, 1_u32, 2_u32])
-      # The marks go after the lists are joined, and the fields follow them.
-      list[1].continues?.should be_false
-      list[1].attributes.should eq({"id" => "2", "title" => "New"})
-      undo.reverse_each(&.call)
-      list[1].continues?.should be_true
-      list.map(&.attributes).should eq([{"title" => "Old 1", "page" => 1_i64}, {"title" => "New", "page" => 1_i64}, {"id" => nil, "title" => "New"}])
-    end
-
-    it "leaves an edit as it is while the row of its child stays" do
-      list = Grant::NestedAttributes::Entry.continued(stored.call(["1"], [] of Proc(Nil)), edits.call([1_i64] of Grant::Columns::Type)).should_not be_nil
-      list.map(&.pending_copy).should eq([{"id" => 1_i64, "title" => "New"}])
+      # A row of before the transaction: its newest edit stands alone.
+      list = Grant::NestedAttributes::Entry.joined([form.call("a", [first], [1_i64]), form.call("b", [first], nil)])
+      list.map(&.pending_copy).should eq([{"id" => 1_i64, "b" => "yes"}])
       list.first.continues?.should be_false
+    end
+
+    it "puts every edit in the place of its child, and numbers them anew" do
+      lists = [form.call("a", [none, none], [1_i64, 2_i64]), form.call("b", [none, first], [3_i64, 1_i64]), form.call("c", [second], nil)]
+      # A rollback joins them again for each list that it brings back.
+      Grant::NestedAttributes::Entry.joined(lists[1..]).map(&.pending_copy).should eq([{"id" => 2_i64, "c" => "yes"}])
+      list = Grant::NestedAttributes::Entry.joined(lists)
+      list.map(&.position).should eq([0_u32, 1_u32, 2_u32])
+      list.map(&.pending_copy).should eq([{"a" => "yes", "b" => "yes"}, {"a" => "yes", "c" => "yes"}, {"id" => nil, "b" => "yes"}])
+      list.map(&.continues?).should eq([true, true, false])
+    end
+
+    it "leaves an edit of a removed child alone" do
+      gone = form.call("b", [first], nil)
+      gone.first.last.took_away(1_i64)
+      list = Grant::NestedAttributes::Entry.joined([form.call("a", [none], [1_i64]), gone, form.call("c", [first], nil)])
+      list.map(&.pending_copy).should eq([{"a" => "yes", "b" => "yes"}, {"id" => 1_i64, "c" => "yes"}])
     end
   end
 

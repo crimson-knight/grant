@@ -273,7 +273,7 @@ module Grant::NestedAttributes
       {% elsif assoc_type == :has_many || assoc_type == :has_one %}
         load_nested_{{ assoc_name.id }}_records(entries, assigning: true)
         entries.each(&.aim(update_only: {{ options[:update_only] || false }}, one_child: {{ assoc_type == :has_one }}))
-        _enlist_nested_list({{ assoc_name.stringify }}, entries) if Grant::Transaction.in_explicit_transaction?
+        _enlist_named_children(entries) if Grant::Transaction.in_explicit_transaction?
       {% end %}
       _nested_attributes_data[{{ assoc_name.stringify }}] = entries
     end
@@ -706,7 +706,7 @@ module Grant::NestedAttributes
       unless message = @_{{ assoc_name.id }}_nested_parent_error
         if entries = _nested_attributes_data[{{ assoc_name.stringify }}]?
           state = Grant::Transaction.current_state_for?({{ target_class }}.transaction_adapter)
-          entries.each { |entry| entry.mark_stored(state.try(&.list_of_record_rollback_actions)) }
+          entries.each { |entry| mark_nested_entry({{ assoc_name.stringify }}, entry, state) }
         end
         finish_nested_submission unless _grant_nested_saves_enabled?
         return true
@@ -753,7 +753,7 @@ module Grant::NestedAttributes
         prefix = indexed ? "{{ assoc_name.id }}[#{position}]" : "{{ assoc_name.id }}"
         begin
           if config[:allow_destroy] && should_destroy?(attr_hash)
-            removes_current = Grant::NestedAttributes::Ownership.removes_current?(config[:update_only], entry.for_new_owner?, entry.continues?)
+            removes_current = Grant::NestedAttributes::Ownership.removes_current?(config[:update_only], entry.continues?)
             record = if id = attr_hash["id"]?
                        resolved[id.to_s]?
                      elsif removes_current
@@ -761,10 +761,10 @@ module Grant::NestedAttributes
                      end
 
             if record
-                entry.row = record.primary_key_value.to_s
                 record.mark_for_destruction
                 record.errors.clear
                 if record.destroy
+                  entry.took_away(record.primary_key_value)
                   changed_association = true
                 else
                   record.errors.each do |error|
@@ -791,7 +791,8 @@ module Grant::NestedAttributes
               if record.new_record? && (assoc_type == :has_many || assoc_type == :has_one) && self.id
                 record.set_attributes({foreign_key_name => self.id.to_s})
               end
-              if record.new_record? || record.changed?
+              creates = record.new_record?
+              if creates || record.changed?
                 if record.save
                   changed_association = true
                 else
@@ -801,7 +802,7 @@ module Grant::NestedAttributes
                   success = false
                 end
               end
-              entry.row = record.primary_key_value.to_s if success
+              entry.wrote(record.primary_key_value, creates) if success
             else
               message = id ? Grant::NestedAttributes.missing_member(id, destroys: false) : Grant::NestedAttributes::NOTHING_TO_UPDATE
               self.errors << Grant::Error.new("{{ assoc_name.id }}", message)
@@ -819,7 +820,7 @@ module Grant::NestedAttributes
         end
         if success
           state = Grant::Transaction.current_state_for?({{ target_class }}.transaction_adapter)
-          entry.mark_stored(state.try(&.list_of_record_rollback_actions))
+          mark_nested_entry({{ assoc_name.stringify }}, entry, state)
         else
           left += 1
         end
@@ -880,45 +881,47 @@ module Grant::NestedAttributes
     end
   end
 
-  # Releases a form once all of it is stored. A rollback brings it back, unless
-  # a newer submission has taken its place by then (#758).
+  # Releases a form once all of it is stored.
   # collar: none, generated save callbacks finish the form. nested_attributes_spec.cr checks the last write and an empty replacement.
   private def finish_nested_submission : Nil
     submission = _nested_attributes_data
     return if submission.empty? || !Entry.finished?(submission)
-    enlist_nested_submission(submission.dup) if Grant::Transaction.in_explicit_transaction?
+    submission.each { |name, entries| enlist_nested_entry(name, nil) if entries.empty? }
     submission.clear
   end
 
-  # A method of its own: a save without a submission allocates no closure.
-  private def enlist_nested_submission(stored : Hash(String, Array(Entry))) : Nil
-    Grant::Transaction.enlist_record_rollback_action(Proc(Nil).new { restore_nested_submission(stored) })
+  # Marks an entry as stored. A rollback takes the mark back, and brings the
+  # entry back unless a newer list has taken its place by then (#758).
+  # collar: none, generated saves call this helper. "a rollback" in submission_owner_spec.cr covers it.
+  private def mark_nested_entry(name : String, entry : Entry, state : Grant::Transaction::TransactionState?) : Nil
+    return if entry.stored?
+    entry.mark_stored(state.try(&.list_of_record_rollback_actions))
+    enlist_nested_entry(name, entry)
   end
 
-  # Prepares a submitted list for a rollback of the open transaction. What the
-  # list before it stored already comes back with a list that continues it, and
-  # the rows that the new list names may be gone.
-  # collar: none, the generated setter alone calls it. "a rollback" in submission_owner_spec.cr covers it.
-  private def _enlist_nested_list(name : String, entries : Array(Entry)) : Nil
-    stored = _nested_attributes_data[name]?.try(&.select(&.stored?))
-    enlist_nested_submission({name => stored}) if stored && !stored.empty?
+  # Prepares a stored entry, or an empty list, for a rollback of the open transaction.
+  # collar: none, the two methods above alone call it. "a rollback" in submission_owner_spec.cr covers it.
+  private def enlist_nested_entry(name : String, entry : Entry?) : Nil
+    return unless Grant::Transaction.in_explicit_transaction?
+    @_grant_submitted_state.try(&.forget_returned)
+    Grant::Transaction.enlist_record_rollback_action(Proc(Nil).new { return_nested_entry(name, entry) })
+  end
+
+  # Prepares a submitted list for a rollback of the open transaction: the rows
+  # that it names may be gone then.
+  # collar: none, the generated setter alone calls it. "an edit of a child that is gone" in submission_owner_spec.cr covers it.
+  private def _enlist_named_children(entries : Array(Entry)) : Nil
     return unless entries.any?(&.target.named?)
     Grant::Transaction.enlist_record_rollback_action(Proc(Nil).new { entries.each(&.suspect_lost_row) })
   end
 
-  # Brings a released form back, except for what was replaced or dropped since.
+  # Brings a stored entry back, except for one that was replaced or dropped since.
   # collar: none, a rollback alone calls it. "a rollback" in submission_owner_spec.cr covers it.
-  private def restore_nested_submission(stored : Hash(String, Array(Entry))) : Nil
+  private def return_nested_entry(name : String, entry : Entry?) : Nil
+    return if _nested_dropped?(name)
+    state = @_grant_submitted_state ||= SubmittedState.new
     submission = _nested_attributes_data
-    stored.each do |name, entries|
-      newer = submission[name]?
-      continued = Entry.continued(entries, newer) if newer
-      case Ownership.list_after_rollback(!newer.nil?, _nested_dropped?(name), !continued.nil?)
-      in .waits?     then submission[name] = entries
-      in .continued? then submission[name] = continued if continued
-      in .replaced?
-      end
-    end
+    submission[name] = Entry.joined(state.return_to_owner(name, entry, submission[name]?))
   end
 
   private def pending_nested_attributes(entries : Array(Entry)) : Array(Hash(String, Grant::Columns::Type))?

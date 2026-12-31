@@ -10,8 +10,9 @@ module Grant::NestedAttributes
   #   has none.
   # * #758: after a rollback, the next save stores the newest submitted edit,
   #   once. It holds for an edit that was only submitted, for one that was saved
-  #   before the rollback, and for a savepoint. A list that names a child of the
-  #   list before it continues that list; any other list replaces it.
+  #   before the rollback, and for a savepoint. A list that edits a child which a
+  #   submission created since the transaction began continues all the lists from
+  #   that one on. Any other list takes the place of those before it.
   # * #759: `update_only` looks at the owner at the moment of the save. A new
   #   owner gets the child; a stored owner without a child still gets the
   #   present error.
@@ -100,31 +101,24 @@ module Grant::NestedAttributes
       one_child ? Target::Only : Target::First
     end
 
-    # What a rollback makes of a list whose rows it took back.
-    enum ListOutcome : UInt8
-      # The list waits for the next save again.
-      Waits
-      # It waits together with the newer list, which edits its children.
-      Continued
-      # The newer list, an empty one too, or a reset took its place.
-      Replaced
-    end
-
-    # What a rollback makes of a stored list (#758). *newer* tells that another
-    # list was submitted since, *names_its_child* that this one stands for a
-    # child of the stored list.
+    # The first of the lists that wait again after a rollback; those after it
+    # wait too, joined (#758). *created_in* tells for each list, the oldest one
+    # first, the first list before it that created a child which this one edits.
     # collar: none, internal decision over plain values. submission_owner_walk_spec.cr checks its every answer.
-    def self.list_after_rollback(newer : Bool, dropped : Bool, names_its_child : Bool) : ListOutcome
-      return ListOutcome::Replaced if dropped
-      return ListOutcome::Waits unless newer
-      names_its_child ? ListOutcome::Continued : ListOutcome::Replaced
+    def self.first_list_kept(created_in : Array(UInt32?)) : UInt32
+      first = created_in.size.to_u32 - 1_u32
+      created_in.reverse_each.with_index(1) do |created, from_the_end|
+        break if created_in.size.to_u32 - from_the_end.to_u32 < first
+        first = created if created && created < first
+      end
+      first
     end
 
     # True when `_destroy` without a key takes away the child that is there. A
     # child that a rollback took back is gone already.
     # collar: none, internal decision over plain values. submission_owner_walk_spec.cr checks its every answer.
-    def self.removes_current?(update_only : Bool, for_new_owner : Bool, continues : Bool) : Bool
-      update_only && !(for_new_owner && continues)
+    def self.removes_current?(update_only : Bool, continues : Bool) : Bool
+      update_only && !continues
     end
   end
 
@@ -156,5 +150,40 @@ module Grant::NestedAttributes
     # rollback puts the columns back to an earlier moment; the edits submitted
     # since that moment are then set again, in their order (#758).
     getter edits = [] of Hash(String, Grant::Columns::Type)
+
+    # The lists of children, by association, that the rollback under way brought
+    # back so far, the oldest one first. Each child has all its edits.
+    getter returned = {} of String => Array(Array(Array(Entry)))
+    @rollback : {Grant::Transaction::TransactionState?, UInt32}? = nil
+
+    # Adds a stored entry in front of the lists that this rollback brought back,
+    # or an empty list without one, and gives them all. The list of now is the
+    # last one. The entries of one form stay one list.
+    #
+    # collar: none, a rollback alone calls this helper. submission_owner_walk_spec.cr checks one and two of them.
+    def return_to_owner(name : String, stored : Entry?, now : Array(Entry)?) : Array(Array(Array(Entry)))
+      # The actions of one rollback see the same transaction with the same
+      # number of actions left: a savepoint takes its own off the list first.
+      state = Grant::Transaction.current_state?
+      rollback = {state, state ? state.list_of_record_rollback_actions.size.to_u32 : 0_u32}
+      returned.clear unless rollback == @rollback
+      @rollback = rollback
+      lists = returned[name] ||= now ? [now.map(&.edits)] : [] of Array(Array(Entry))
+      return lists.unshift([] of Array(Entry)) unless stored
+      return lists if lists.any?(&.any?(&.last.same?(stored)))
+      if lists.first?.try(&.first?).try(&.last.form.same?(stored.form))
+        lists.first.unshift(stored.edits)
+      else
+        lists.unshift([stored.edits])
+      end
+      lists
+    end
+
+    # The next rollback starts anew.
+    #
+    # collar: none, the owner alone calls this helper when it enlists an entry. submission_owner_walk_spec.cr covers it.
+    def forget_returned : Nil
+      returned.clear
+    end
   end
 end

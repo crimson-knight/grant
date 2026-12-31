@@ -591,7 +591,27 @@ describe "nested attributes: whose submission it is" do
       SubmissionOwner::Note.all.to_a.map { |note| {note.text, note.page} }.should eq([{"Fourth", "7"}])
     end
 
-    it "keeps both edits of a child that was there before" do
+    it "keeps the edits of two children, one after the other, and a new child between them" do
+      {true, false}.each do |saved|
+        book = SubmissionOwner.stored_book
+        SubmissionOwner.rolled_back do
+          book.notes_attributes = [{text: "One", page: "1"}, {text: "Two", page: "2"}]
+          book.save.should be_true
+          one, two = SubmissionOwner::Note.where(book_id: book.id).order(id: :asc).to_a
+          book.notes_attributes = {id: one.id, text: "First"}
+          book.save.should be_true
+          book.notes_attributes = {text: "Three", page: "3"}
+          book.save.should be_true
+          book.notes_attributes = {id: two.id, text: "Second"}
+          book.save.should be_true if saved
+        end
+        2.times { book.save.should be_true }
+        book.errors.should be_empty
+        SubmissionOwner::Note.where(book_id: book.id).order(id: :asc).to_a.map { |note| {note.text, note.page} }.should eq([{"First", "1"}, {"Second", "2"}, {"Three", "3"}])
+      end
+    end
+
+    it "stores only the newest list for a child that was there before" do
       book = SubmissionOwner.stored_book
       note = SubmissionOwner::Note.create!(book_id: book.id, text: "Old")
       SubmissionOwner.rolled_back do
@@ -600,7 +620,27 @@ describe "nested attributes: whose submission it is" do
         book.notes_attributes = {id: note.id, page: "7"}
       end
       book.save.should be_true
-      SubmissionOwner::Note.all.to_a.map { |stored| {stored.id, stored.text, stored.page} }.should eq([{note.id, "New", "7"}])
+      SubmissionOwner::Note.all.to_a.map { |stored| {stored.id, stored.text, stored.page} }.should eq([{note.id, "Old", "7"}])
+    end
+
+    it "leaves a child that a partly refused form stored before the savepoint in place" do
+      book = SubmissionOwner::Book.new(title: "Book")
+      SubmissionOwner::Cover.refusing = true
+      SubmissionOwner::Book.transaction do
+        book.notes_attributes = [{text: "One", page: "1"}, {text: "Two", page: "2"}]
+        book.cover_attributes = {color: "Red"}
+        book.save.should be_true
+        SubmissionOwner.rolled_back(savepoint: true) do
+          book.notes_attributes = {id: SubmissionOwner::Note.find_by!(text: "One").id, text: "First"}
+        end
+        SubmissionOwner::Cover.refusing = false
+        book.save.should be_true
+        SubmissionOwner.notes_of(book).should eq(["First", "Two"])
+        raise Grant::Transaction::Rollback.new
+      end
+      2.times { book.save.should be_true }
+      SubmissionOwner::Note.where(book_id: book.id).order(id: :asc).to_a.map { |note| {note.text, note.page} }.should eq([{"First", "1"}, {"Two", "2"}])
+      SubmissionOwner.covers_of(book).should eq(["Red"])
     end
 
     it "stores nothing for a child that was removed, and the children beside it" do
