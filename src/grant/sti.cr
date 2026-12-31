@@ -360,11 +360,14 @@ module Grant::STI
 
     # After a polymorphic base-class load, snapshot the current attribute
     # values as the dirty-tracking baseline (the standard `from_rs` does this
-    # for sequential loads; the polymorphic path must do it explicitly).
+    # for sequential loads; the polymorphic path must do it explicitly). The
+    # copy went through the setters, which kept the new instance's `nil` and
+    # default values as originals, so those are cleared first.
     # :nodoc:
     def __sti_capture_loaded_state
-      ensure_dirty_tracking_initialized
-      dirty_tracking_hashes[1].clear
+      originals, pending, _ = dirty_tracking_hashes
+      originals.clear
+      pending.clear
       capture_original_attributes
     end
 
