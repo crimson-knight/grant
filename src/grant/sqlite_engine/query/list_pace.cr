@@ -51,12 +51,12 @@ module Grant::SQLiteEngine::Query
     # The rows that the plain plan reads before a search of *reads* reads is paid
     # for, with all that is owed.
     def rows_before(reads : UInt32) : UInt32
-      Math.min(Math.max(@owed, 0_i64) + reads * ROWS_FOR_A_READ, UInt32::MAX.to_i64 - 1).to_u32
+      Math.min(Math.max(@owed, 0_i64) + ROWS_FOR_A_READ * reads, UInt32::MAX.to_i64 - 1).to_u32
     end
 
     # The search has read *count* entries or rows.
     def search_reads(count : Int32 = 1) : Nil
-      @owed += count * ROWS_FOR_A_READ
+      @owed += ROWS_FOR_A_READ * count
     end
 
     # The plain plan has read *count* rows.
