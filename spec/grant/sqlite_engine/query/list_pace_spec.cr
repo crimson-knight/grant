@@ -236,13 +236,32 @@ describe Grant::SQLiteEngine::Query::DensityPace do
   end
 
   describe "#restart" do
-    it "measures after 256 matches again and gives a stretch of 256 rows, for the next outer row" do
+    it "gives the next outer row the same steps as a new pace" do
       pace = ListPaceWalk::Pace.new
-      ListPaceWalk.stretches(pace, 1, 300).reject(0).should eq([256, 512])
+      before = ListPaceWalk.stretches(pace, 1, 600)
       pace.restart
-      list_of_stretches = ListPaceWalk.stretches(pace, 1, 256)
-      list_of_stretches.index { |rows| rows > 0 }.should eq(255)
-      list_of_stretches[255].should eq(256)
+      ListPaceWalk.stretches(pace, 1, 600).should eq(before)
+    end
+
+    context "at the boundary: one match before the first measure" do
+      it "measures 256 matches later" do
+        pace = ListPaceWalk::Pace.new
+        ListPaceWalk.measures(pace, 1, 255).should be_empty
+        pace.restart
+        ListPaceWalk.measures(pace, 1, 256).should eq([{256, 240}])
+      end
+    end
+
+    context "just past the boundary: after the second stretch" do
+      it "measures after 256 matches again, not 32, and gives a stretch of 256 rows" do
+        pace = ListPaceWalk::Pace.new
+        ListPaceWalk.stretches(pace, 1, 300).reject(0).should eq([256, 512])
+        pace.restart
+        list_of_stretches = ListPaceWalk.stretches(pace, 1, 256)
+        list_of_stretches.index { |rows| rows > 0 }.should_not eq(31)
+        list_of_stretches.index { |rows| rows > 0 }.should eq(255)
+        list_of_stretches[255].should eq(256)
+      end
     end
   end
 end
