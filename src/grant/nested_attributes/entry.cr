@@ -48,8 +48,10 @@ module Grant::NestedAttributes
         list.compact_map { |edits| edits.last.created_in(lists[0...place]) unless edits.any?(&.created?) }.min?
       end
       first = Ownership.first_list_kept(created_in)
-      waiting = lists[first..]
-      return waiting.first.map { |edits| edits.last.after(edits[0...-1]) }.sort_by!(&.position) if waiting.size == 1
+      # Entries come back in the order in which they were stored. One that was
+      # refused at first was stored after its neighbors.
+      waiting = lists[first..].map(&.sort_by(&.last.position))
+      return waiting.first.map { |edits| edits.last.after(edits[0...-1]) } if waiting.size == 1
       children = [] of Array(Entry)
       waiting.each do |list|
         list.each do |edits|

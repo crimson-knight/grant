@@ -63,6 +63,64 @@ module SubmissionOwner
       enable_nested_saves
     end
 
+    # The same books, each with a key setter that an app wrote itself.
+    {% for name in %w(UntypedBook UnionBook NarrowBook ListBook) %}
+      class {{ name.id }} < Grant::Base
+        connection {{ adapter_literal }}
+        table submission_owner_books
+        column id : Int64, primary: true
+        column title : String?
+        belongs_to :pub, class_name: Pub, foreign_key: pub_id : Int64?, optional: true
+
+        {% if name == "UntypedBook" %}
+          def pub_id=(value)
+            self.pub_id = value.to_s.to_i64
+          end
+        {% elsif name == "UnionBook" %}
+          def pub_id=(value : String | Int32)
+            self.pub_id = value.to_i64
+          end
+        {% elsif name == "NarrowBook" %}
+          def pub_id=(value : Int64)
+            attribute_will_change!("pub_id")
+            @pub_id = value
+          end
+        {% else %}
+          def pub_id=(value : Array(T)) forall T
+            self.pub_id = value.first.to_s.to_i64
+          end
+        {% end %}
+
+        accepts_nested_attributes_for pub : Pub
+        enable_nested_saves
+      end
+    {% end %}
+
+    # A publisher that is known by a code, which the form gives.
+    class CodePub < Grant::Base
+      connection {{ adapter_literal }}
+      table submission_owner_code_pubs
+      column id : Int64, primary: true
+      column code : String?
+      column name : String?
+    end
+
+    class CodeBook < Grant::Base
+      connection {{ adapter_literal }}
+      table submission_owner_code_books
+      column id : Int64, primary: true
+      belongs_to :pub, class_name: CodePub, foreign_key: pub_code : String?, primary_key: :code, optional: true
+      accepts_nested_attributes_for pub : CodePub, allow_destroy: true
+      enable_nested_saves
+      before_save :refuse
+
+      class_property? refusing = false
+
+      private def refuse : Nil
+        abort!("refused") if CodeBook.refusing?
+      end
+    end
+
     # The same tables with `update_only` on the parent and on the list.
     class Leaflet < Grant::Base
       connection {{ adapter_literal }}
@@ -142,13 +200,13 @@ module SubmissionOwner
   NOT_FOUND = "Associated record not found for update_only nested attributes"
 
   def self.create_tables : Nil
-    {% for model in %w(Pub Note Cover Stamp Book Shelf Print) %}
+    {% for model in %w(Pub Note Cover Stamp Book Shelf Print CodePub CodeBook) %}
       {{ model.id }}.migrator.drop_and_create
     {% end %}
   end
 
   def self.drop_tables : Nil
-    {% for model in %w(Pub Note Cover Stamp Book Shelf Print) %}
+    {% for model in %w(Pub Note Cover Stamp Book Shelf Print CodePub CodeBook) %}
       {{ model.id }}.migrator.drop
     {% end %}
   end
@@ -162,6 +220,15 @@ module SubmissionOwner
 
   def self.stored_book : Book
     Book.create!(title: "Book", pub_id: Pub.create!(name: "Original").id)
+  end
+
+  def self.stored_code_book : CodeBook
+    CodeBook.create!(pub_code: CodePub.create!(code: "o", name: "Original").code)
+  end
+
+  # The stored link of *book*, and the codes and names of all publishers.
+  def self.codes(book : CodeBook) : {String?, Array({String?, String?})}
+    {CodeBook.find!(book.id).pub_code, CodePub.order(id: :asc).to_a.map { |pub| {pub.code, pub.name} }}
   end
 
   def self.link_of(book : Book | Leaflet) : String?
@@ -187,6 +254,7 @@ describe "nested attributes: whose submission it is" do
     SubmissionOwner.create_tables
     SubmissionOwner::Note.refusing = false
     SubmissionOwner::Cover.refusing = false
+    SubmissionOwner::CodeBook.refusing = false
   end
 
   after_all { SubmissionOwner.drop_tables }
@@ -404,6 +472,96 @@ describe "nested attributes: whose submission it is" do
       shelf.save.should be_true
       SubmissionOwner.pubs.should eq(["Original", "Second"])
       SubmissionOwner::Shelf.find!({1_i64, 2_i64}).pub.try(&.name).should eq("Second")
+    end
+  end
+
+  describe "a key setter that the app wrote itself" do
+    {% for name, value in {"UntypedBook" => "given.id.to_s", "UnionBook" => "given.id.to_s", "NarrowBook" => "given.id.should_not(be_nil)", "ListBook" => "[given.id]"} %}
+      it "stores a submitted publisher, and keeps the key that the caller gives {{ name.id }}" do
+        given = SubmissionOwner::Pub.create!(name: "Given")
+        book = SubmissionOwner::{{ name.id }}.new(title: "Book")
+        book.pub_attributes = {name: "New"}
+        book.save.should be_true
+        SubmissionOwner::{{ name.id }}.find!(book.id).pub.try(&.name).should eq("New")
+
+        book.pub_attributes = {name: "Other"}
+        book.pub_id = {{ value.id }}
+        book.reset_pub
+        book.save.should be_true
+        SubmissionOwner::{{ name.id }}.find!(book.id).pub.try(&.name).should eq("Given")
+        SubmissionOwner.pubs.should eq(["Given", "New"])
+      end
+    {% end %}
+  end
+
+  describe "a submitted publisher whose key is there before the save" do
+    original = {"o", "Original"}
+
+    it "is the link once it is saved, and leaves the link of before after a reset" do
+      book = SubmissionOwner.stored_code_book
+      book.pub_attributes = {code: "n", name: "New"}
+      book.reset_pub
+      book.changed?.should be_false
+      book.save.should be_true
+      SubmissionOwner.codes(book).should eq({"o", [original]})
+
+      book.pub_attributes = {code: "n", name: "New"}
+      book.save.should be_true
+      book.reset_pub
+      book.save.should be_true
+      SubmissionOwner.codes(book).should eq({"n", [original, {"n", "New"}]})
+    end
+
+    it "stays with the original after dup and clone" do
+      book = SubmissionOwner.stored_code_book
+      book.pub_attributes = {code: "n", name: "New"}
+      {book.dup, book.clone}.each do |copy|
+        copy.save.should be_true
+        SubmissionOwner.codes(copy).should eq({"o", [original]})
+      end
+      book.save.should be_true
+      SubmissionOwner.codes(book).should eq({"n", [original, {"n", "New"}]})
+    end
+
+    it "leaves the link of before when the save was refused" do
+      book = SubmissionOwner.stored_code_book
+      book.pub_attributes = {code: "n", name: "New"}
+      SubmissionOwner::CodeBook.refusing = true
+      book.save.should be_false
+      SubmissionOwner::CodeBook.refusing = false
+      book.dup.pub_code.should eq("o")
+      book.reset_pub
+      book.save.should be_true
+      SubmissionOwner.codes(book).should eq({"o", [original]})
+    end
+
+    it "keeps an edit after a reset and a rollback, also one that gives another code" do
+      { {"n", {"name" => "Second"}}, {"m", {"name" => "Second", "code" => "m"}} }.each do |code, edit|
+        {"save", "reset", "clone"}.each do |ending|
+          SubmissionOwner::CodePub.clear
+          book = SubmissionOwner.stored_code_book
+          SubmissionOwner.rolled_back do
+            book.pub_attributes = {code: "n", name: "First"}
+            book.save.should be_true
+            book.reset_pub
+            book.pub_attributes = edit.merge({"id" => book.pub.try(&.id)})
+          end
+          book.reset_pub if ending == "reset"
+          book = book.clone if ending == "clone"
+          book.save.should be_true
+          SubmissionOwner.codes(book).should eq(ending == "save" ? {code, [original, {code, "Second"}]} : {"o", [original]})
+        end
+      end
+    end
+
+    it "keeps another code that the caller set through the attributes" do
+      SubmissionOwner::CodePub.create!(code: "g", name: "Given")
+      book = SubmissionOwner.stored_code_book
+      book.pub_attributes = {code: "n", name: "New"}
+      book.set_attributes({"pub_code" => "g"})
+      book.reset_pub
+      book.save.should be_true
+      SubmissionOwner.codes(book).first.should eq("g")
     end
   end
 

@@ -26,7 +26,8 @@ module Grant::NestedAttributes
     enum Link : UInt8
       # The caller, or the row the record was read from.
       Caller
-      # A submission whose parent is not stored yet: the foreign key is empty.
+      # A submission whose parent is not stored yet. The foreign key is the one
+      # that the submission left: none, or the key that the app gave the parent.
       Waiting
       # A submission whose parent the record's own save stored.
       Stored
@@ -44,7 +45,7 @@ module Grant::NestedAttributes
       Given
     end
 
-    # The link after a submission. One that leaves the record without a key
+    # The link after a submission. One that *displaced* the parent of before
     # waits; an edit of the parent that is there already changes no link.
     # collar: none, internal decision over plain values. submission_owner_walk_spec.cr checks its every answer.
     def self.after_submission(link : Link, displaced : Bool) : Link
@@ -59,10 +60,11 @@ module Grant::NestedAttributes
     end
 
     # True while the link of before the submission is the one to give back
-    # (#757). A key that is there again came with a rollback, and it counts.
+    # (#757). Any key but the submitted one came from the caller or with a
+    # rollback, and it counts.
     # collar: none, internal decision over plain values. submission_owner_walk_spec.cr checks its every answer.
-    def self.gives_back?(link : Link, has_key : Bool) : Bool
-      link.waiting? && !has_key
+    def self.gives_back?(link : Link, has_submitted_key : Bool) : Bool
+      link.waiting? && has_submitted_key
     end
 
     # What a rollback leaves of a submission that waited before the save.
@@ -128,16 +130,19 @@ module Grant::NestedAttributes
   class SubmittedLink
     getter link : Ownership::Link
     getter key_before : Grant::Columns::Type
-    # The key that the record's own save gave the submitted parent.
-    property key_stored : Grant::Columns::Type = nil
+    # The foreign key that the submission left. It is there before the save when
+    # the app gives the parent its key, and none when the database gives it.
+    property key_submitted : Grant::Columns::Type
+    # The primary key of the row that the record's own save stored for the parent.
+    property parent_row : Grant::Columns::Type = nil
 
-    def initialize(@link : Ownership::Link, @key_before : Grant::Columns::Type = nil)
+    def initialize(@link : Ownership::Link, @key_before : Grant::Columns::Type = nil, @key_submitted : Grant::Columns::Type = nil)
     end
 
     # The same key under another answer.
     # collar: none, the generated parent methods alone call this helper. submission_owner_spec.cr covers it.
     def with(link : Ownership::Link) : self
-      link == @link ? self : SubmittedLink.new(link, key_before)
+      link == @link ? self : SubmittedLink.new(link, key_before, key_submitted)
     end
   end
 

@@ -107,6 +107,19 @@ describe Grant::NestedAttributes::Entry do
       Grant::NestedAttributes::Entry.joined(lists).map(&.pending_copy).should eq([{"c" => "yes", "d" => "yes"}])
     end
 
+    it "puts children back in the submitted order when one was refused at first and stored after its neighbor" do
+      list = form.call("a", [none, none], [2_i64, 1_i64]).reverse
+      Grant::NestedAttributes::Entry.joined([list]).map(&.position).should eq([0_u32, 1_u32])
+      list = Grant::NestedAttributes::Entry.joined([list, form.call("b", [second], nil)])
+      list.map(&.pending_copy).should eq([{"a" => "yes", "b" => "yes"}, {"id" => nil, "a" => "yes"}])
+    end
+
+    it "gives an edit to the child that had its key last, when two had the same one" do
+      lists = [form.call("a", [none, none], [1_i64, 2_i64]), form.call("b", [none], [1_i64]), form.call("c", [first, second], nil)]
+      list = Grant::NestedAttributes::Entry.joined(lists)
+      list.map(&.pending_copy).should eq([{"id" => nil, "a" => "yes"}, {"a" => "yes", "c" => "yes"}, {"b" => "yes", "c" => "yes"}])
+    end
+
     it "leaves an edit of a removed child alone" do
       gone = form.call("b", [first], nil)
       gone.first.last.took_away(1_i64)

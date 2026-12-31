@@ -369,9 +369,10 @@ module Grant::NestedAttributes
       end
 
       {% for key_setter in @type.methods.select { |candidate| candidate.name.stringify == "#{foreign_key.id}=" && candidate.args.size == 1 } %}
+        {% key_type = key_setter.args.first.restriction %}
         # A key given this way, `nil` too, is the caller's own link. The parent
-        # setter gives its key this way as well.
-        def {{foreign_key.id}}=(value : {{key_setter.args.first.restriction}})
+        # setter gives its key this way as well. An app's own setter may have no type.
+        def {{foreign_key.id}}=(value{% if key_type %} : {{key_type}}{% end %}){% unless key_setter.free_vars.empty? %} forall {{key_setter.free_vars.splat}}{% end %}
           @_{{assoc_name.id}}_nested_link = nil
           previous_def
         end
@@ -411,7 +412,7 @@ module Grant::NestedAttributes
 
       private def _give_back_nested_{{assoc_name.id}}_link(record : Grant::Base) : Nil
         return unless link = @_{{assoc_name.id}}_nested_link
-        return unless Grant::NestedAttributes::Ownership.gives_back?(link.link, !read_attribute({{ foreign_key }}).nil?)
+        return unless Grant::NestedAttributes::Ownership.gives_back?(link.link, read_attribute({{ foreign_key }}) == link.key_submitted)
         record.write_attribute({{ foreign_key }}, link.key_before) if record.has_attribute?({{ foreign_key }})
       end
 
@@ -487,7 +488,9 @@ module Grant::NestedAttributes
         loaded = association_loaded?({{ assoc_name.stringify }})
         held = _autosave_record_{{assoc_name.id}}
         # A parent that was read again and edited stands for the submitted one.
-        read_again = held && parent && !parent.same?(held) && !held._grant_edits.empty? && held.primary_key_value == before.key_stored
+        # Without a stored row there is nothing to read again.
+        row = before.parent_row
+        read_again = held && parent && row && !parent.same?(held) && !held._grant_edits.empty? && held.primary_key_value == row
         holds_submitted = !parent.nil? && (read_again || parent.same?(held))
         case Grant::NestedAttributes::Ownership.after_rollback(now, holds_submitted, loaded)
         in .submission?
@@ -495,6 +498,8 @@ module Grant::NestedAttributes
             parent._grant_take_edits(held)
             self.{{assoc_name.id}} = parent
             @_{{assoc_name.id}}_nested_parent = parent
+            # The edits may have given the parent another key.
+            before.key_submitted = read_attribute({{ foreign_key }})
           end
           @_{{assoc_name.id}}_nested_link = before
         in .before?
@@ -532,8 +537,8 @@ module Grant::NestedAttributes
         link = @_{{assoc_name.id}}_nested_link
         previous_def
         if link
-          # A rollback finds an edit of the row by this key, also after a reset.
-          link.key_stored = read_attribute({{ foreign_key }}) if link.link.waiting?
+          # A rollback finds an edit of the row by its primary key, also after a reset.
+          link.parent_row = @_{{assoc_name.id}}_nested_parent.try(&.primary_key_value.as(Grant::Columns::Type)) if link.link.waiting?
           @_{{assoc_name.id}}_nested_link = link.with(Grant::NestedAttributes::Ownership.after_save(link.link))
         end
         @_{{assoc_name.id}}_nested_parent_saved_key = read_attribute({{ relationship[:foreign_key].id.stringify }})
@@ -574,7 +579,7 @@ module Grant::NestedAttributes
         attrs.each { |key, value| assignable[key] = value unless key == "id" || key == "_destroy" }
         link = @_{{assoc_name.id}}_nested_link
         key_before = read_attribute({{ foreign_key }})
-        key_before = link.key_before if link && Grant::NestedAttributes::Ownership.gives_back?(link.link, !key_before.nil?)
+        key_before = link.key_before if link && Grant::NestedAttributes::Ownership.gives_back?(link.link, key_before == link.key_submitted)
         displaced = false
 
         current = self.{{assoc_name.id}}
@@ -611,7 +616,7 @@ module Grant::NestedAttributes
           @_{{assoc_name.id}}_nested_parent_saved_key = foreign_key
         end
         now = Grant::NestedAttributes::Ownership.after_submission(link.try(&.link) || Grant::NestedAttributes::Ownership::Link::Caller, displaced)
-        @_{{assoc_name.id}}_nested_link = now.caller? ? nil : Grant::NestedAttributes::SubmittedLink.new(now, key_before)
+        @_{{assoc_name.id}}_nested_link = now.caller? ? nil : Grant::NestedAttributes::SubmittedLink.new(now, key_before, read_attribute({{ foreign_key }}))
       end
     {% elsif assoc_type == :has_many || assoc_type == :has_one %}
       {% if options[:update_only] %}
