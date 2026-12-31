@@ -21,6 +21,15 @@ module Grant::SQLiteEngine::Query
       into
     end
 
+    # The column of *entry* that *expression* is, the rowid by its alias.
+    def self.column_of(expression : Expr, entry : FromEntry) : Int32?
+      if expression.is_a?(ColumnExpr)
+        expression.column if expression.slot == entry.slot
+      elsif expression.is_a?(RowidExpr) && expression.slot == entry.slot
+        entry.table.try(&.rowid_alias)
+      end
+    end
+
     # The columns of the entry in *slot* that *expression* reads; nil when
     # a subquery in it reads that entry (its columns are not visible here).
     def self.columns_of(expression : Expr, slot : Int32, into : Set(Int32) = Set(Int32).new) : Set(Int32)?
@@ -58,14 +67,24 @@ module Grant::SQLiteEngine::Query
       while expression.is_a?(CollateExpr) || expression.is_a?(PassThroughExpr)
         expression = expression.children.first
       end
-      if expression.is_a?(NullTestExpr) && expression.negated?
-        return walk_non_null(expression.operand, slot)
+      if operand = not_null_operand(expression)
+        return walk_non_null(operand, slot)
       end
       while expression.is_a?(LogicalExpr) && expression.conjunction? && !expression.between?
         return true if implies_non_null_row?(expression.left, slot)
         expression = expression.right
       end
       walk_non_null(expression, slot)
+    end
+
+    # The operand of `x NOTNULL`, or of `x IS NOT NULL`, which is parsed as IS NOT.
+    private def self.not_null_operand(expression : Expr) : Expr?
+      if expression.is_a?(NullTestExpr)
+        expression.operand if expression.negated?
+      elsif expression.is_a?(ComparisonExpr) && expression.operator.is_not?
+        right = expression.right
+        expression.left if right.is_a?(ConstantExpr) && right.value.nil?
+      end
     end
 
     private def self.walk_non_null(expression : Expr, slot : Int32) : Bool
@@ -123,7 +142,6 @@ module Grant::SQLiteEngine::Query
     private def plan_access(steps : Array(JoinStep), where : Expr?, context : QueryContext,
                             ordering : Array(OrderTerm) = [] of OrderTerm, limit_rows : Float64? = nil) : {RowSource, Expr?, Bool}
       return {SingleRowSource.new.as(RowSource), where, false} if steps.empty?
-      check_partial_index_hints(steps, where)
       ordered = false
       # sqlite3ProcessJoin ANDs every inner join's ON onto the end of WHERE.
       where_terms = ExpressionWalk.conjuncts(where)
@@ -140,6 +158,11 @@ module Grant::SQLiteEngine::Query
       if outer
         steps.each_with_index do |step, index|
           ExpressionWalk.conjuncts(step.on, where_terms) if step.left_join? && !outer[index]
+        end
+      end
+      unless where && may_get_conditions?(context)
+        steps.each_with_index do |step, index|
+          check_partial_index_hint(step.entry, outer && outer[index] ? ExpressionWalk.conjuncts(step.on) : where_terms)
         end
       end
       # Most queries have one FROM entry and only terms it can test, so the
@@ -258,13 +281,7 @@ module Grant::SQLiteEngine::Query
     end
 
     private def column_of(expression : Expr, entry : FromEntry) : Int32?
-      if expression.is_a?(ColumnExpr) && expression.slot == entry.slot
-        return expression.column
-      end
-      if expression.is_a?(RowidExpr) && expression.slot == entry.slot
-        return entry.table.try(&.rowid_alias)
-      end
-      nil
+      ExpressionWalk.column_of(expression, entry)
     end
 
     # A comparison term as `entry column OP other side`, or nil.
@@ -352,19 +369,37 @@ module Grant::SQLiteEngine::Query
       best
     end
 
-    # INDEXED BY a partial index needs a WHERE that implies the index's
-    # WHERE (whereLoopAddBtree skips it otherwise), so with no WHERE at all
-    # the query has no plan.
-    private def check_partial_index_hints(steps : Array(JoinStep), where : Expr?) : Nil
-      return if where
-      steps.each do |step|
-        hint = step.entry.indexed_by
-        table = step.entry.table
-        next unless hint && table
-        layout = table.list_of_indexes.find { |candidate| candidate.entry.object_name.compare(hint, case_insensitive: true) == 0 }
-        next unless layout && layout.partial?
-        raise SQLError.new("no query solution")
+    # INDEXED BY a partial index has no plan where no term that limits the
+    # rows of its table proves the index's WHERE. *terms* are those terms:
+    # WHERE with the ON of the inner joins, or the ON of the LEFT JOIN that
+    # adds the table.
+    # collar: none, only plan_access calls it; partial_index_hint_spec.cr covers it through SELECT, UPDATE and DELETE
+    private def check_partial_index_hint(entry : FromEntry, terms : Array(Expr)) : Nil
+      hint = entry.indexed_by
+      layout = hint && entry.table.try(&.index_named(hint))
+      return unless layout && PartialIndexUse.never_usable?(layout, entry, terms)
+      raise SQLError.new("no query solution")
+    end
+
+    # Whether C may test a condition here that WHERE does not hold: one of
+    # this query's HAVING, or one of a query that reads this one as its FROM
+    # item (flattenSubquery, pushDownWhereTerms). A view does not know the
+    # queries that read it.
+    # collar: none, only plan_access calls it; partial_index_hint_spec.cr covers it through subqueries, CTEs and views
+    private def may_get_conditions?(context : QueryContext) : Bool
+      return true if @view_depth > 0 || context.select_clause.try(&.having)
+      reader = context.reader
+      while reader
+        clause = reader.select_clause
+        return true if clause && (clause.where || clause.having || clause.from.try(&.items.any? { |source| joins_on_a_condition?(source) }))
+        reader = reader.reader
       end
+      false
+    end
+
+    # collar: none, only may_get_conditions? calls it; partial_index_hint_spec.cr covers ON, USING and NATURAL
+    private def joins_on_a_condition?(source : SQL::FromItem) : Bool
+      !!(source.on || source.using || source.join.try(&.keywords.includes?("NATURAL")))
     end
 
     # The index whose leading key columns the most equality terms fix. On a

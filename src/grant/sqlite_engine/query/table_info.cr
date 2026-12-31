@@ -63,6 +63,11 @@ module Grant::SQLiteEngine::Query
       @list_of_column_names.index { |candidate| candidate.compare(column_name, case_insensitive: true) == 0 }
     end
 
+    # The index INDEXED BY *index_name* names, or nil.
+    def index_named(index_name : String) : IndexLayout?
+      list_of_indexes.find { |layout| layout.entry.object_name.compare(index_name, case_insensitive: true) == 0 }
+    end
+
     # Raises when rows of the table cannot be read yet.
     def check_readable : Nil
       if reason = @unsupported
