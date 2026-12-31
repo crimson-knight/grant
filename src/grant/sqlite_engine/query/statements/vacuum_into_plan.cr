@@ -56,10 +56,12 @@ module Grant::SQLiteEngine::Query
     # there), refuses one that already holds anything, and copies.
     private def write_copy(source : Pager, file : String) : Nil
       # unixFileSize reports a one-byte file as empty, so C writes over it.
+      # On macOS FAT the byte stays: without it the file could get another
+      # inode, and with that another lock than the connections that have it.
       if File.exists?(file) && File.size(file) == 1
-        one_byte = FileSystem.native.open(file)
+        one_byte = FileSystem.native.open_database(file)
         begin
-          one_byte.truncate(0)
+          one_byte.truncate(0) if one_byte.size == 1
         ensure
           one_byte.close
         end
@@ -72,7 +74,9 @@ module Grant::SQLiteEngine::Query
         raise SQLError.new("file is not a database", NOT_A_DATABASE_CODE)
       end
       begin
-        if target.header.nil? && File.size(file) > 0
+        # On macOS FAT a newly opened target has SQLite's one-byte
+        # allocation marker. unixFileSize counts it as empty too.
+        if target.header.nil? && File.size(file) > 1
           loaded = BusyWait.attempt(@session.database.pager.busy_handler) do
             target.with_read_lock { }
             true
@@ -81,7 +85,7 @@ module Grant::SQLiteEngine::Query
           end
           raise SQLError.new("database is locked", SQLError::BUSY) unless loaded
         end
-        raise SQLError.new("output file already exists") if File.size(file) > 0
+        raise SQLError.new("output file already exists") if File.size(file) > 1
         # C has attached (and so made) the file before its first write is
         # refused.
         @session.begin_write_check

@@ -84,6 +84,55 @@ the file systems, the pointer map, and the constants of `limits.cr`. Each
 row names the spec that proves it at both edges and one step past them.
 Source and spec lines are those of the tree that adds or last changes the row.
 
+### One SQLite file with multiple names (#582)
+
+Use **one name for each database**. A symbolic link resolves to the target
+before the pager chooses the journal and log. A hard link gives the file
+another name that can have its own journal or log.
+
+With `journal_mode=delete` on macOS and Linux, connections in one process
+share locks by device and inode. Closing a connection through a hard link
+keeps the other connection's transaction protected. A competing writer gets
+code 5, `database is locked`, until the transaction ends. The last close
+releases the record so an inode can be reused. Crash recovery still needs
+the name beside which the writer created the rollback journal. Windows
+continues to use locks on individual handles.
+
+**WAL is unsafe with hard links.** Suppose `app.db` and `second.db` name
+one file containing row 1. One program adds 2 through `app.db`, writing
+`app.db-wal`. Before a checkpoint, a second program using `second.db`
+sees only 1. If it adds 3, it writes `second.db-wal` and sees 1 and 3.
+The first program still sees 1 and 2. Both Grant and C SQLite
+allow these writes. A checkpoint can lose changes from the other log.
+
+Two connections **in one process** also open separate logs, but they
+share the first opener's WAL index (`app.db-shm`). When that index points
+to a frame in `app.db-wal` and `second.db-wal` is empty, a query through
+`second.db` that needs the frame returns code 10, `disk I/O error`.
+The first connection still sees 1 and 2. If the first program checkpoints
+both rows before opening the second name, both connections see 1 and 2.
+
+If the first connection starts an immediate transaction before either log
+has committed frames, a second `BEGIN IMMEDIATE` in that process returns
+code 5 through either name. When the second connection closes first and
+the writer commits and closes, the empty `second.db-wal` remains beside
+the two names. With one name, or in DELETE mode, only the database names
+remain after this sequence.
+
+On macOS, allocating the first bytes on FAT or exFAT can change an empty
+file's inode. Grant writes and syncs the first byte of the SQLite header
+(`S`) before recording the identity. The pager treats that marker as zero
+pages. The first real page replaces it. A new `VACUUM INTO` destination
+can receive a copy in this state, also while a connection has it open.
+Repeating the copy into the populated file returns code 1, `output file
+already exists`.
+
+| Rule | Source | Spec |
+|---|---|---|
+| POSIX identity and final close | `src/grant/sqlite_engine/file_system.cr:466-481, :519-530, :630-635, :927-963`, `src/grant/sqlite_engine/byte_source.cr:40-60, :89-97` | `spec/grant/sqlite_engine/file_identity_spec.cr:82-241`, `spec/support/sqlite_engine/shared_lock_walk.cr:29-593`, `spec/grant/sqlite_engine/shared_log_processes_spec.cr:318-420, :531-546` |
+| Empty main database on FAT and exFAT | `src/grant/sqlite_engine/pager.cr:246`, `src/grant/sqlite_engine/file_system.cr:85-89, :136-140, :433-440, :532-564`, `src/grant/sqlite_engine/query/statements/vacuum_into_plan.cr:57-88` | `spec/grant/sqlite_engine/file_identity_spec.cr:24-79`, `spec/grant/sqlite_engine/shared_log_processes_spec.cr:442-528` |
+| WAL visibility through two names | `src/grant/sqlite_engine/write_ahead_log.cr:169-199, :263-277, :866-882`, `src/grant/sqlite_engine/shared_memory.cr:173-198, :310-327`, `src/grant/sqlite_engine/pager.cr:455-475` | `spec/grant/sqlite_engine/shared_log_processes_spec.cr:223-305, :318-351, :422-440` |
+
 ### Automatic rowids (#391)
 
 | Input | Smallest valid | Largest valid | Outside or missing | Expected error | Source | Spec |

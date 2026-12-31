@@ -243,7 +243,7 @@ module Grant::SQLiteEngine
       valid_size = page_size >= Limits::MIN_PAGE_SIZE && page_size <= Limits::MAX_PAGE_SIZE && (page_size & (page_size - 1)) == 0
       raise ArgumentError.new("page_size #{page_size} is not a power of two from 512 to 65536") unless valid_size
       path = file_system.full_path(path)
-      file = file_system.open(path)
+      file = file_system.open_database(path)
       begin
         unless lock_for_open(file_system, path, file)
           unread = new(file, nil, unread: true)
@@ -454,7 +454,7 @@ module Grant::SQLiteEngine
     # Starts using the WAL.
     protected def open_log : Nil
       @log_pending = false
-      @wal_log = WriteAheadLog.new(writer_file_system, @path, @synchronous)
+      @wal_log = WriteAheadLog.new(writer_file_system, @path, @synchronous, writer_file)
       share_sync_modes
     end
 
@@ -464,6 +464,9 @@ module Grant::SQLiteEngine
     protected def load_log_snapshot : Nil
       log = @wal_log
       return unless log
+      # An alias can lack page one in its own WAL. As in sqlite3_open_v2,
+      # let the statement that needs that frame report the short read.
+      return if log.different_log?
       begin
         begin_log_read(log)
         log.end_read

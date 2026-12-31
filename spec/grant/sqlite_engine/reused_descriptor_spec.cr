@@ -415,9 +415,10 @@ describe Grant::SQLiteEngine::ProcessLockTable::FileLocks do
           first.close
           second, third = Grant::SQLiteEngine::FileByteSource.new(path), Grant::SQLiteEngine::FileByteSource.new(path)
           first.close
-          Grant::SQLiteEngine::ProcessLockTable.for(File.realpath(path)).take_waiting_file(path).should be_nil
+          locks = Grant::SQLiteEngine::ProcessLockTable.for(path) || raise "missing lock record"
+          locks.take_waiting_file(path).should be_nil
           byte = Bytes.new(1)
-          {second, third}.each { |source| source.read_at(0_i64, byte).should eq(1) }
+          {second, third}.each(&.read_at(0_i64, byte).should(eq(1)))
           {second, third}.each(&.close)
           kept.close
         end

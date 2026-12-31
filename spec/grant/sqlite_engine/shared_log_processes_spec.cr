@@ -33,8 +33,9 @@ private module SharedLog
     self.helper_path = binary_path
   end
 
-  def self.connect(path : String) : Engine::Database
-    code, connection = Engine::GrantEngine.new.open(path)
+  def self.connect(path : String, engine : String = "grant") : Engine::Database
+    driver = engine == "grant" ? Engine::GrantEngine.new : Engine::LibSQLite3Engine.new
+    code, connection = driver.open(path)
     raise "open failed: #{connection.error_message}" unless code == Engine::OK_CODE
     connection
   end
@@ -42,6 +43,51 @@ private module SharedLog
   def self.run(connection : Engine::Database, sql : String) : Nil
     code = connection.exec(sql)
     raise "#{sql}: #{code} #{connection.error_message}" unless code == Engine::OK_CODE
+  end
+
+  def self.with_names(engine : String, & : String, String ->) : Nil
+    folder = File.tempname("grant_names")
+    Dir.mkdir(folder)
+    path = File.join(folder, "app.db")
+    initial = connect(path, engine)
+    run(initial, "PRAGMA journal_mode=DELETE; CREATE TABLE t(a); CREATE INDEX i ON t(a); INSERT INTO t VALUES (1)")
+    initial.close.should eq(0)
+    yield path, File.join(folder, "second.db")
+  ensure
+    FileUtils.rm_rf(folder) if folder
+  end
+
+  def self.expect_rows(db : Engine::Database, expected : String) : Nil
+    code, statement = db.prepare("SELECT group_concat(a) FROM t")
+    begin
+      code.should eq(0)
+      statement.step.should eq(100)
+      statement.column_text(0).should eq(expected)
+      statement.step.should eq(101)
+    ensure
+      statement.finalize_statement
+    end
+  end
+
+  def self.expect_writer(engine : String, path : String, expected : String) : Nil
+    answers_of_another_program(engine, path, ["INSERT INTO t VALUES (3)"]).should eq([expected])
+  end
+
+  def self.check_close(engine : String, path : String, other_path : String, owner_first : Bool) : Nil
+    first = connect(owner_first ? path : other_path, engine)
+    second = connect(owner_first ? other_path : path, engine)
+    owner, peer = owner_first ? {first, second} : {second, first}
+    begin
+      run(owner, "BEGIN IMMEDIATE; INSERT INTO t VALUES (2)")
+      expect_writer(engine, path, "5 database is locked")
+      peer.close.should eq(0)
+      expect_writer(engine, path, "5 database is locked")
+      run(owner, "COMMIT")
+    ensure
+      owner.close
+    end
+    expect_writer(engine, path, "101")
+    SQLiteFileCheck.expect_sound(path, {1, 2, 3})
   end
 
   # Yields the path of a WAL database and this program's connection to it,
@@ -164,12 +210,342 @@ describe Grant::SQLiteEngine::SharedMemory do
   end
 end
 
+describe Grant::SQLiteEngine::WriteAheadLog do
+  next if {{ flag?(:win32) }}
+
+  before_all { SharedLog.build_helper }
+  after_all do
+    File.delete?(SharedLog.helper_path)
+    File.delete?("#{SharedLog.helper_path}.dwarf")
+  end
+
+  SharedLog::LIST_OF_ENGINES.each do |engine|
+    describe "#read_page" do
+      it "shares the WAL index but reads its own log through a hard link in one process on #{engine}" do
+        if engine == "libsqlite3" && !SQLiteEngineReferenceLibrary.linked?
+          pending!(SQLiteEngineReferenceLibrary.pending_reason("WAL through a hard link"))
+        end
+        SharedLog.with_names(engine) do |path, other|
+          File.link(path, other)
+          owner = SharedLog.connect(path, engine)
+          begin
+            SharedLog.run(owner, "PRAGMA journal_mode=WAL; INSERT INTO t VALUES (2)")
+            SharedLog.expect_rows(owner, "1,2")
+            peer = SharedLog.connect(other, engine)
+            begin
+              peer.exec("SELECT a FROM t").should eq(10)
+              peer.error_message.should eq("disk I/O error")
+              File.size("#{path}-wal").should be > 0
+              File.size("#{other}-wal").should eq(0)
+              File.exists?("#{path}-shm").should be_true
+              File.exists?("#{other}-shm").should be_false
+            ensure
+              peer.close.should eq(0)
+            end
+            SharedLog.expect_rows(owner, "1,2")
+          ensure
+            owner.close.should eq(0)
+          end
+          SharedLog.expect_writer(engine, path, "101")
+          SQLiteFileCheck.expect_sound(path, {1, 2, 3})
+        end
+      end
+
+      context "at the boundary: all frames are checkpointed" do
+        it "reads both rows through a hard link on #{engine}" do
+          SharedLog.with_names(engine) do |path, other|
+            File.link(path, other)
+            owner = SharedLog.connect(path, engine)
+            begin
+              SharedLog.run(owner, "PRAGMA journal_mode=WAL; INSERT INTO t VALUES (2); PRAGMA wal_checkpoint(TRUNCATE)")
+              peer = SharedLog.connect(other, engine)
+              begin
+                SharedLog.expect_rows(peer, "1,2")
+              ensure
+                peer.close.should eq(0)
+              end
+            ensure
+              owner.close.should eq(0)
+            end
+            SharedLog.expect_writer(engine, path, "101")
+            SQLiteFileCheck.expect_sound(path, {1, 2, 3})
+          end
+        end
+      end
+
+      context "just past the boundary: page one is in the first log" do
+        it "reports a short read at the statement and releases the alias last on #{engine}" do
+          if engine == "libsqlite3" && !SQLiteEngineReferenceLibrary.linked?
+            pending!(SQLiteEngineReferenceLibrary.pending_reason("WAL through a hard link"))
+          end
+          SharedLog.with_names(engine) do |path, other|
+            File.link(path, other)
+            owner = SharedLog.connect(path, engine)
+            SharedLog.run(owner, "PRAGMA journal_mode=WAL; PRAGMA user_version=7; INSERT INTO t VALUES (2)")
+            peer = SharedLog.connect(other, engine)
+            begin
+              begin
+                peer.exec("SELECT a FROM t").should eq(10)
+                peer.error_message.should eq("disk I/O error")
+              ensure
+                owner.close.should eq(0)
+              end
+              expect_raises(Exception, "SELECT a FROM t: 10 disk I/O error") do
+                SharedLog.run(peer, "SELECT a FROM t")
+              end
+            ensure
+              peer.close.should eq(0)
+            end
+            SharedLog.expect_writer(engine, path, "101")
+            SQLiteFileCheck.expect_sound(path, {1, 2, 3})
+          end
+        end
+      end
+    end
+  end
+end
+
 describe Grant::SQLiteEngine::DatabaseFile do
   before_all { SharedLog.build_helper }
   after_all do
     File.delete?(SharedLog.helper_path)
     File.delete?("#{SharedLog.helper_path}.dwarf")
   end
+
+  {% unless flag?(:win32) %}
+    describe "one file with two names" do
+      SharedLog::LIST_OF_ENGINES.each do |engine|
+        {"DELETE", "WAL"}.each do |mode|
+          {false, true}.each do |linked|
+            it "refuses a second #{mode} writer by #{linked ? "a hard link" : "the same name"} on #{engine} and checks the files after close" do
+              SharedLog.with_names(engine) do |path, other|
+                Process.run("ln", [path, other]).success?.should be_true if linked
+                owner = SharedLog.connect(path, engine)
+                begin
+                  SharedLog.run(owner, "PRAGMA journal_mode=#{mode}")
+                  peer = SharedLog.connect(linked ? other : path, engine)
+                  begin
+                    SharedLog.run(owner, "BEGIN IMMEDIATE; INSERT INTO t VALUES (2)")
+                    peer.exec("BEGIN IMMEDIATE").should eq(5)
+                    peer.error_message.should eq("database is locked")
+                  ensure
+                    peer.close.should eq(0)
+                  end
+                  SharedLog.expect_writer(engine, path, "5 database is locked")
+                  SharedLog.run(owner, "COMMIT")
+                ensure
+                  owner.close.should eq(0)
+                end
+                expected = linked ? ["app.db", "second.db"] : ["app.db"]
+                if linked && mode == "WAL"
+                  expected << "second.db-wal"
+                  File.size("#{other}-wal").should eq(0)
+                end
+                Dir.children(File.dirname(path)).sort.should eq(expected)
+                SharedLog.expect_writer(engine, path, "101")
+                SQLiteFileCheck.expect_sound(path, {1, 2, 3})
+                Dir.children(File.dirname(path)).sort.should eq(expected)
+              end
+            end
+          end
+        end
+
+        {true, false}.each do |owner_first|
+          {true, false}.each do |original|
+            it "keeps DELETE locks on #{engine}, owner opens #{owner_first ? "first" : "last"} by the #{original ? "original" : "linked"} name" do
+              SharedLog.with_names(engine) do |path, other|
+                File.link(path, other)
+                owner, peer = original ? {path, other} : {other, path}
+                SharedLog.check_close(engine, owner, peer, owner_first)
+              end
+            end
+          end
+        end
+
+        it "keeps DELETE locks through a relative and an absolute name on #{engine}" do
+          SharedLog.with_names(engine) do |path, _|
+            SharedLog.check_close(engine, path, Path[path].relative_to(Dir.current).to_s, true)
+          end
+        end
+
+        it "keeps DELETE locks through a symbolic link on #{engine}" do
+          SharedLog.with_names(engine) do |path, other|
+            File.symlink(path, other)
+            SharedLog.check_close(engine, path, other, false)
+          end
+        end
+
+        it "keeps DELETE locks at three names, including one removed while open on #{engine}" do
+          SharedLog.with_names(engine) do |path, other|
+            third = "#{other}.third"
+            File.link(path, other)
+            File.link(path, third)
+            owner = SharedLog.connect(path, engine)
+            peer = SharedLog.connect(other, engine)
+            last = SharedLog.connect(third, engine)
+            begin
+              SharedLog.run(owner, "BEGIN IMMEDIATE")
+              peer.exec("BEGIN IMMEDIATE").should eq(5)
+              peer.error_message.should eq("database is locked")
+              File.delete(other)
+              peer.close.should eq(0)
+              SharedLog.expect_writer(engine, third, "5 database is locked")
+              last.close.should eq(0)
+              SharedLog.expect_writer(engine, path, "5 database is locked")
+              SharedLog.run(owner, "COMMIT")
+            ensure
+              owner.close
+            end
+            SharedLog.expect_writer(engine, third, "101")
+            SQLiteFileCheck.expect_sound(path, {1, 3})
+          end
+        end
+
+        it "allows independent writers on equal basenames in two folders on #{engine}" do
+          SharedLog.with_names(engine) do |path, _|
+            SharedLog.with_names(engine) do |other, _|
+              first = SharedLog.connect(path, engine)
+              second = SharedLog.connect(other, engine)
+              SharedLog.run(first, "BEGIN IMMEDIATE; INSERT INTO t VALUES (2)")
+              SharedLog.run(second, "BEGIN IMMEDIATE; INSERT INTO t VALUES (4)")
+              SharedLog.run(first, "COMMIT")
+              SharedLog.run(second, "COMMIT")
+              first.close.should eq(0)
+              second.close.should eq(0)
+              {path, other}.each { |file| SharedLog.expect_writer(engine, file, "101") }
+              SQLiteFileCheck.expect_sound(path, {1, 2, 3})
+              SQLiteFileCheck.expect_sound(other, {1, 3, 4})
+            end
+          end
+        end
+
+        it "uses a separate WAL beside each hard link in two processes on #{engine}" do
+          SharedLog.with_names(engine) do |path, other|
+            File.link(path, other)
+            app = SharedLog.connect(path, engine)
+            begin
+              SharedLog.run(app, "PRAGMA journal_mode=WAL; INSERT INTO t VALUES (2)")
+              File.size("#{path}-wal").should be > 0
+              File.exists?("#{other}-wal").should be_false
+              read_rows = "SELECT a FROM t ORDER BY a"
+              SharedLog.answers_of_another_program(engine, other, [read_rows, "INSERT INTO t VALUES (3)", read_rows]).should eq(["101 1", "101", "101 1, 3"])
+              File.size("#{other}-wal").should be > 0
+              SharedLog.expect_rows(app, "1,2")
+            ensure
+              app.close
+            end
+            SharedLog.answers_of_another_program(engine, path, ["INSERT INTO t VALUES (4)"]).should eq(["101"])
+            SQLiteFileCheck.expect_sound(path, {1, 2, 4})
+          end
+        end
+
+        it "copies into an empty volume fixture once and refuses to overwrite the database on #{engine}" do
+          folder = ENV["GRANT_TEST_FAT_DIRECTORY"]?
+          path = File.tempname("grant_copy", dir: folder || Dir.tempdir)
+          begin
+            source = SharedLog.connect(":memory:", engine)
+            begin
+              SharedLog.run(source, "CREATE TABLE t(a); CREATE INDEX i ON t(a); INSERT INTO t VALUES (1)")
+              SharedLog.run(source, "VACUUM INTO '#{path}'")
+              SharedLog.run(source, "INSERT INTO t VALUES (2)")
+              source.exec("VACUUM INTO '#{path}'").should eq(1)
+              source.error_message.should eq("output file already exists")
+            ensure
+              source.close.should eq(0)
+            end
+            SharedLog.expect_writer(engine, path, "101")
+            SQLiteFileCheck.expect_sound(path, {1, 3})
+          ensure
+            File.delete?(path)
+          end
+        end
+
+        it "copies into an empty volume fixture that a connection has open, which then locks the copy on #{engine}" do
+          folder = ENV["GRANT_TEST_FAT_DIRECTORY"]?
+          path = File.tempname("grant_open_copy", dir: folder || Dir.tempdir)
+          begin
+            owner = SharedLog.connect(path, engine)
+            begin
+              source = SharedLog.connect(":memory:", engine)
+              begin
+                SharedLog.run(source, "CREATE TABLE t(a); CREATE INDEX i ON t(a); INSERT INTO t VALUES (1)")
+                SharedLog.run(source, "VACUUM INTO '#{path}'")
+              ensure
+                source.close.should eq(0)
+              end
+              SharedLog.run(owner, "BEGIN IMMEDIATE")
+              peer = SharedLog.connect(path, engine)
+              begin
+                peer.exec("BEGIN IMMEDIATE").should eq(5)
+                peer.error_message.should eq("database is locked")
+              ensure
+                peer.close.should eq(0)
+              end
+              SharedLog.expect_writer(engine, path, "5 database is locked")
+              SharedLog.run(owner, "INSERT INTO t VALUES (2); COMMIT")
+            ensure
+              owner.close.should eq(0)
+            end
+            Grant::SQLiteEngine::ProcessLockTable.for(path).should be_nil
+            SharedLog.expect_writer(engine, path, "101")
+            SQLiteFileCheck.expect_sound(path, {1, 2, 3})
+          ensure
+            File.delete?(path)
+          end
+        end
+
+        it "opens an empty volume fixture, writes, shares the lock and reopens on #{engine}" do
+          folder = ENV["GRANT_TEST_FAT_DIRECTORY"]?
+          path = File.tempname("grant_fat", dir: folder || Dir.tempdir)
+          begin
+            File.write(path, "")
+            owner = SharedLog.connect(path, engine)
+            begin
+              File.read(path).should eq(folder ? "S" : "")
+              locks = Grant::SQLiteEngine::ProcessLockTable.for(path)
+              locks.should_not be_nil if engine == "grant"
+              SharedLog.run(owner, "PRAGMA journal_mode=DELETE; CREATE TABLE t(a); CREATE INDEX i ON t(a); INSERT INTO t VALUES (1); BEGIN IMMEDIATE")
+              Grant::SQLiteEngine::ProcessLockTable.for(path).should be(locks) if engine == "grant"
+              peer = SharedLog.connect(path, engine)
+              begin
+                SharedLog.expect_rows(peer, "1")
+                peer.exec("BEGIN IMMEDIATE").should eq(5)
+                peer.error_message.should eq("database is locked")
+              ensure
+                peer.close.should eq(0)
+              end
+              SharedLog.expect_writer(engine, path, "5 database is locked")
+              SharedLog.run(owner, "COMMIT")
+            ensure
+              owner.close.should eq(0)
+            end
+            Grant::SQLiteEngine::ProcessLockTable.for(path).should be_nil
+            SharedLog.expect_writer(engine, path, "101")
+            SQLiteFileCheck.expect_sound(path, {1, 3})
+          ensure
+            File.delete?(path)
+          end
+        end
+      end
+
+      it "keeps a writer's locks through a read-only hard link" do
+        SharedLog.with_names("grant") do |path, other|
+          File.link(path, other)
+          owner = SharedLog.connect(path)
+          begin
+            SharedLog.run(owner, "BEGIN IMMEDIATE")
+            Grant::SQLiteEngine::Database.open(other).close
+            SharedLog.expect_writer("libsqlite3", path, "5 database is locked")
+            SharedLog.run(owner, "COMMIT")
+          ensure
+            owner.close
+          end
+          SharedLog.expect_writer("libsqlite3", path, "101")
+          SQLiteFileCheck.expect_sound(path, {1, 3})
+        end
+      end
+    end
+  {% end %}
 
   # What Grant itself does with a file the program has open. An app's own
   # File.copy drops the locks here, as it does with C, which warns of it.

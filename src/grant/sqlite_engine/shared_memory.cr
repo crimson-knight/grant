@@ -130,6 +130,7 @@ module Grant::SQLiteEngine
       class Node
         getter path : String
         getter descriptor : Int32
+        property database_identity : FileIdentity?
         getter list_of_regions = [] of Pointer(UInt8)
         # Per slot: the number of connections of this process holding it
         # shared, or -1 when one holds it exclusively.
@@ -147,9 +148,14 @@ module Grant::SQLiteEngine
       end
 
       @@nodes = {} of String => Node
+      # unixOpenSharedMemory attaches one node to the database inode.
+      # Keep the path lookup too for direct users of the -shm file.
+      @@database_nodes = {} of FileIdentity => Node
       @@nodes_mutex = Mutex.new
 
       @node : Node
+      # :nodoc:
+      getter? different_log = false
       # The first byte of each region this connection has mapped, copied from
       # the node under its mutex (walIndexPage's apWiData): another thread may
       # be adding a region to the node's own list, which moves that list, so no
@@ -164,12 +170,13 @@ module Grant::SQLiteEngine
       # connection of any process truncates the file, so a wal-index left by
       # a crash is rebuilt. Raises `Busy` while another process holds the
       # switch exclusively (it is truncating the file).
-      def initialize(path : String)
+      def initialize(path : String, identity : FileIdentity? = nil)
         @node = @@nodes_mutex.synchronize do
           # The descriptor is opened only when no node has one: closing a
           # second one would drop the locks the process holds on the file.
           key = PosixDescriptor.real_path_of(path)
-          node = @@nodes[key]?
+          node = @@database_nodes[identity]? if identity
+          node ||= @@nodes[key]?
           unless node
             node = Node.new(key, PosixDescriptor.open(key))
             begin
@@ -180,6 +187,11 @@ module Grant::SQLiteEngine
             end
             @@nodes[key] = node
           end
+          if identity && !node.database_identity
+            node.database_identity = identity
+            @@database_nodes[identity] = node
+          end
+          @different_log = node.path != key
           node.reference_count += 1
           node
         end
@@ -307,6 +319,9 @@ module Grant::SQLiteEngine
             node.unmap
             LibC.close(node.descriptor)
             @@nodes.delete(node.path)
+            if identity = node.database_identity
+              @@database_nodes.delete(identity)
+            end
           end
         end
       end
