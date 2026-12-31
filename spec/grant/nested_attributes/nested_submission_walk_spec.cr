@@ -261,7 +261,13 @@ require "../../spec_helper"
         snapshot = @snapshot
         raise "missing witness snapshot" unless snapshot
         previous, written, @deleted = snapshot
-        @released.each { |association, entries| inputs[association] ||= entries }
+        @released.each do |association, entries|
+          next if inputs.has_key?(association)
+          # What an earlier save stored for good needs no place in the form.
+          kept = previous[association]?.same?(entries)
+          returned = entries.reject { |entry| kept && written.includes?({association, entry.position}) }
+          inputs[association] = returned unless returned.empty?
+        end
         @written = written.select! { |position| inputs[position[0]]?.try(&.same?(previous[position[0]]?)) || false }
         @snapshot = nil
       end
@@ -293,7 +299,7 @@ require "../../spec_helper"
         end
       end
 
-      # A finished form is released, and only a rollback of its rows brings it
+      # A finished form is released, and only a rollback of its rows brings them
       # back. A partial submission retains every original position.
       def release : Nil
         @released.merge!(inputs)
