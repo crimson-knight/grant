@@ -61,6 +61,12 @@ module Grant::EagerLoading
     @[YAML::Field(ignore: true)]
     @loaded_associations : Hash(String, (Array(Grant::Base) | Grant::Base)?)?
 
+    # The foreign key column and its value for each parent that a `belongs_to`
+    # reader kept. An assigned or preloaded parent has no entry.
+    @[JSON::Field(ignore: true)]
+    @[YAML::Field(ignore: true)]
+    @_kept_parent_keys : Hash(String, {String, Grant::Columns::Type})?
+
     @[JSON::Field(ignore: true)]
     @[YAML::Field(ignore: true)]
     @strict_loading : Bool?
@@ -73,9 +79,28 @@ module Grant::EagerLoading
       @loaded_associations ||= {} of String => (Array(Grant::Base) | Grant::Base)?
     end
 
-    # Check if an association has been loaded
-    def association_loaded?(name : String | Symbol)
-      loaded_associations.has_key?(name.to_s)
+    # Returns true when the association *name* is in memory. A parent that a
+    # `belongs_to` reader kept counts only while the foreign key is the one it
+    # was read with.
+    def association_loaded?(name : String | Symbol) : Bool
+      return false unless loaded_associations.has_key?(name.to_s)
+      return true unless kept = @_kept_parent_keys.try(&.[name.to_s]?)
+      foreign_key, key = kept
+      read_attribute(foreign_key) == key
+    end
+
+    # Keeps the *parent* that a `belongs_to` reader loaded, for as long as the
+    # foreign key stays the same.
+    protected def _keep_parent(name : String, foreign_key : String, parent : Grant::Base) : Nil
+      set_loaded_association(name, parent)
+      kept = (@_kept_parent_keys ||= {} of String => {String, Grant::Columns::Type})
+      kept[name] = {foreign_key, read_attribute(foreign_key).as(Grant::Columns::Type)}
+    end
+
+    # Follows a foreign key that autosave copied from the kept parent itself.
+    protected def _rekey_kept_parent(name : String) : Nil
+      return unless (keys = @_kept_parent_keys) && (kept = keys[name]?)
+      keys[name] = {kept[0], read_attribute(kept[0]).as(Grant::Columns::Type)}
     end
 
     # Get loaded association data
@@ -85,6 +110,7 @@ module Grant::EagerLoading
 
     # Set loaded association data
     def set_loaded_association(name : String | Symbol, data)
+      @_kept_parent_keys.try(&.delete(name.to_s))
       if data.is_a?(Array)
         records = [] of Grant::Base
         data.each do |record|

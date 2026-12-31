@@ -638,12 +638,16 @@ module Grant::AssociationOptions
               takes_part = saves_parent || active || operation.stored.includes?(record.object_id)
               gives = Grant::Bulk::AutosaveCall::Rules.gives?(takes_part, read_attribute({{ foreign_key }}).nil?, Grant::Bulk::AutosaveCall::Rules.replaces?(autosaving, arrival))
               choice = Grant::Bulk::AutosaveCall::Rules.key(gives, active, !record.new_record? && !{{ record_key_read }}.nil?)
-              self.set_attributes({ {{ foreign_key }} => {{ record_key_read }} }) if choice.take?
+              if choice.take?
+                self.set_attributes({ {{ foreign_key }} => {{ record_key_read }} })
+                _rekey_kept_parent({{ name }})
+              end
               # The save of the parent can still change the key it is known by.
               if active && !choice.keep?
                 operation.later << Proc(Nil).new do
                   if operation.stored.includes?(record.object_id) && read_attribute({{ foreign_key }}) != {{ record_key_read }}
                     self.set_attributes({ {{ foreign_key }} => {{ record_key_read }} })
+                    _rekey_kept_parent({{ name }})
                     _autosave_save!(operation, self, {{ name }}, autosaving, false)
                   end
                   _autosave_refuse!(operation, {{ name }}) if _autosave_lacks_{{ association_name.id }}?(operation)

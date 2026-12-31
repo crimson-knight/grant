@@ -266,6 +266,20 @@ comment = Comment.new(content: "Great article!", author: new_author)
 comment.save! # Also saves the new author
 ```
 
+A stored author can be changed through the reader:
+
+```crystal
+comment.author!.name = "Jane Smith"
+comment.save! # Also saves the author
+```
+
+With `autosave: true`, `comment.author` returns the same object until the
+foreign key changes, or `reload` or `reset_author` is called. When the foreign
+key changes, the next `comment.author` loads the other author. A change on the
+author read before is then not stored with the comment, and the new key stays.
+Without `autosave: true` each call reads the author again, unless it was
+assigned or preloaded: keep it in a variable to change and save it.
+
 ### Important Notes
 
 - Autosave works on the records the association holds in memory: assigned, built, appended or loaded
@@ -419,6 +433,9 @@ A child that is saved together with its parent takes the parent's key:
 | New | gives way to the parent | is filled |
 | Changed, with `autosave: true` | gives way to the parent | is filled |
 | Nothing to save | stays | stays empty, unless the call saves the parent for another reason |
+
+A parent that the `belongs_to` reader loaded gives no key once the foreign key
+was set to another one: the owner has left it.
 
 It makes no difference which of the two records is saved. In a circle, a
 required parent whose `primary_key:` column is still empty counts as missing.
