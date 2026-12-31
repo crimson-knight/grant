@@ -18,7 +18,7 @@ module SubmissionOwnerWalk
   IN_MEMORY = {{ (env("CURRENT_ADAPTER") || "sqlite") == "sqlite" }}
   # The most moves in a path, and after a beginning that is given.
   LONGEST       = IN_MEMORY ? 5_u32 : 3_u32
-  LONGEST_AFTER = IN_MEMORY ? 4_u32 : 2_u32
+  LONGEST_AFTER = IN_MEMORY ? 4_u32 : 3_u32
 
   RULE_LINK     = "#757: a dropped submission leaves the link of before it"
   RULE_NEWEST   = "#758: the newest submission is stored once, after a rollback too"
@@ -584,9 +584,9 @@ describe Grant::NestedAttributes do
   describe "who a submitted record belongs to, in every order of the moves" do
     { {"a parent", SubmissionOwnerWalk::PARENT_MOVES, [] of SubmissionOwnerWalk::Move, 1_u32, 55_336_u32, 1_036_u32},
      {"children", SubmissionOwnerWalk::CHILD_MOVES, [] of SubmissionOwnerWalk::Move, 2_u32, 39_876_u32, 802_u32},
-     {"a parent that a transaction has saved", SubmissionOwnerWalk::PARENT_MOVES, [SubmissionOwnerWalk::Move::Begin, SubmissionOwnerWalk::Move::NewPub, SubmissionOwnerWalk::Move::Save], 2_u32, 7_062_u32, 80_u32},
-     {"notes that a transaction has saved", SubmissionOwnerWalk::CHILD_MOVES, [SubmissionOwnerWalk::Move::Begin, SubmissionOwnerWalk::Move::Notes, SubmissionOwnerWalk::Move::Save], 2_u32, 12_113_u32, 95_u32},
-     {"a cover that a transaction has saved", SubmissionOwnerWalk::CHILD_MOVES, [SubmissionOwnerWalk::Move::Begin, SubmissionOwnerWalk::Move::Cover, SubmissionOwnerWalk::Move::Save], 2_u32, 7_190_u32, 80_u32},
+     {"a parent that a transaction has saved", SubmissionOwnerWalk::PARENT_MOVES, [SubmissionOwnerWalk::Move::Begin, SubmissionOwnerWalk::Move::NewPub, SubmissionOwnerWalk::Move::Save], 2_u32, 7_062_u32, 791_u32},
+     {"notes that a transaction has saved", SubmissionOwnerWalk::CHILD_MOVES, [SubmissionOwnerWalk::Move::Begin, SubmissionOwnerWalk::Move::Notes, SubmissionOwnerWalk::Move::Save], 2_u32, 12_113_u32, 1_127_u32},
+     {"a cover that a transaction has saved", SubmissionOwnerWalk::CHILD_MOVES, [SubmissionOwnerWalk::Move::Begin, SubmissionOwnerWalk::Move::Cover, SubmissionOwnerWalk::Move::Save], 2_u32, 7_190_u32, 794_u32},
     }.each do |name, moves, beginning, issue_orders, cases, cases_on_a_server|
       it "keeps the four decisions for #{name}", tags: "walk757" do
         SubmissionOwnerWalk.with_tables do

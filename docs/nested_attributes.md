@@ -285,12 +285,12 @@ as it was.
   edit, once. It holds for an edit that was only submitted, for one that was
   saved before the rollback, and for a savepoint. It also holds for submitted
   children: a list that was stored and rolled back waits for the next save again,
-  unless you submitted another list, or `[]`, since. A list that edits a child
-  created in that transaction by its `id` does not replace anything: the child
-  gets the fields of all its edits, a removed child is not stored, and what you
-  submitted since that child waits too. An edit whose child was not submitted and
-  is gone after the rollback
-  makes `save` return `false`, with the reason in `errors`.
+  unless you submitted another list, or `[]`, since. A list that edits, by its
+  `id`, a child that an earlier list created in that transaction replaces
+  nothing: the child gets the fields of all its edits, a removed child is not
+  stored, and what you submitted since that child waits too. An edit whose child
+  was not submitted and is gone after the rollback makes `save` return `false`,
+  with the reason in `errors`.
 - **`dup` and `clone`**: a submission belongs to the record it was given to.
   `dup` and `clone` start with an empty list of submitted records; the original
   keeps its own. Saving, replacing or emptying one list leaves the other as it
