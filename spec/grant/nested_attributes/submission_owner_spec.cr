@@ -454,6 +454,26 @@ describe "nested attributes: whose submission it is" do
       end
     end
 
+    it "keeps the saved edits, a removal and the caller's own link after a reset" do
+      {"edit" => "Second", "removal" => nil, "other" => "Other"}.each do |way, name|
+        other = SubmissionOwner::Pub.create!(name: "Given")
+        book = SubmissionOwner::Book.create!(title: "Book")
+        SubmissionOwner.rolled_back do
+          book.pub_attributes = {name: "First"}
+          book.save.should be_true
+          book.pub_attributes = {id: book.pub_id, name: "Second"}
+          book.save.should be_true
+          book.reset_pub
+          book.pub_id = other.id if way == "other"
+          book.pub_attributes = way == "other" ? {"id" => other.id, "name" => "Other"} : {"id" => book.pub_id, "city" => "Paris"}
+          book.pub_attributes = {"id" => book.pub_id, "_destroy" => true} if way == "removal"
+        end
+        book.save.should be_true
+        SubmissionOwner.link_of(book).should eq(name)
+      end
+      SubmissionOwner.pubs.should eq(["Given", "Second", "Given", "Other"])
+    end
+
     it "keeps the edit when only a savepoint rolls back" do
       {true, false}.each do |saved|
         book = SubmissionOwner::Book.create!(title: "Book")
