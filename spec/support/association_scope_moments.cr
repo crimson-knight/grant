@@ -137,8 +137,8 @@ module AssociationScopeMoments
     in .associated? then ids(ScopeMomentOwner.where.associated(association))
     in .missing?    then ids(ScopeMomentOwner.where.missing(association))
     end
-  rescue error : ArgumentError
-    "ArgumentError: #{error.message}"
+  rescue error
+    "#{error.class}: #{error.message}"
   end
 
   private def self.ids(owners : Grant::Query::Builder(ScopeMomentOwner)) : String
