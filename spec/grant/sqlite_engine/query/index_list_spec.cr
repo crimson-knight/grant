@@ -401,6 +401,20 @@ describe "each kind of statement with a list, on Grant's SQLite engine" do
     (2_600_i64..3_340_i64).should contain(counted.call(sql)[0].list_of_rows[0][0].should(be_a(Int64)))
   end
 
+  it "searches for the values bound now when a prepared statement runs again" do
+    query = session.prepare("SELECT id FROM orders WHERE code IN (?, ?) ORDER BY id")
+    list_of_answers = { {"c3", "c7"}, {"c9", "c5"}, {"c9", "none"} }.map do |values|
+      query.reset
+      values.each_with_index { |value, index| query.bind(index + 1, value) }
+      list_of_ids = [] of Grant::SQLiteEngine::Value
+      while query.step
+        list_of_ids << query.row[0]
+      end
+      list_of_ids
+    end
+    list_of_answers.should eq({[3_i64, 7_i64], [5_i64, 9_i64], [9_i64]})
+  end
+
   it "ends once, also when it is asked for another row" do
     list = IndexListKinds.list("none", 17)
     # The first turn of the search comes after 72 rows: 60 to 90 are around it.
