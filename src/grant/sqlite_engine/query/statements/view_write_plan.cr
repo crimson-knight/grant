@@ -40,9 +40,10 @@ module Grant::SQLiteEngine::Query
     # The rows to write: the source of an INSERT, or for UPDATE and DELETE
     # the view's rows the WHERE selects, each followed by the SET values.
     @rows : CompiledSelect?
-    # Per source column (INSERT) or SET value (UPDATE), the view column it
-    # fills.
+    # For each SET value of an UPDATE, the view column it fills.
     @list_of_positions = [] of Int32
+    # The source column whose value each view column gets from an INSERT.
+    @stored_sources = {} of Int32 => UInt32
     @list_of_changed_names : Array(String)? = nil
     @trigger_programs : TriggerProgramCache?
 
@@ -139,7 +140,8 @@ module Grant::SQLiteEngine::Query
       if statement.columns && supplied != positions.size
         raise SQLError.new("#{supplied} values for #{positions.size} columns")
       end
-      @list_of_positions = positions
+      # No view column is a rowid, so no position is -1.
+      @stored_sources = InsertPlan.stored_sources(positions, rowid: -1)
       @rows = compiled
     end
 
@@ -194,7 +196,7 @@ module Grant::SQLiteEngine::Query
         case @event
         when .insert?
           new = Array(Value).new(width, nil)
-          @list_of_positions.each_with_index { |position, index| new[position] = values[index] }
+          @stored_sources.each { |position, index| new[position] = values[index] }
           run.fire_triggers(@list_of_triggers, @target, @event, true, nil, nil, nil, new, @override)
         when .update?
           old = values[0, width]
