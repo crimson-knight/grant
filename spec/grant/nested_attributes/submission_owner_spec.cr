@@ -783,6 +783,49 @@ describe "nested attributes: whose submission it is" do
       end
     end
 
+    it "keeps an edited child and the one beside it through a second rollback" do
+      book = SubmissionOwner.stored_book
+      SubmissionOwner.rolled_back do
+        book.notes_attributes = [{text: "One"}, {text: "Two"}]
+        book.save.should be_true
+        book.notes_attributes = {id: SubmissionOwner::Note.find_by!(text: "One").id, text: "Edited"}
+      end
+      SubmissionOwner.rolled_back { book.save.should be_true }
+      book.save.should be_true
+      book.errors.should be_empty
+      SubmissionOwner.notes_of(book).should eq(["Edited", "Two"])
+    end
+
+    it "stores the list that was submitted between two rollbacks, one inside the other and one after the other" do
+      book = SubmissionOwner.stored_book
+      SubmissionOwner.rolled_back do
+        book.notes_attributes = {text: "One"}
+        book.save.should be_true
+        SubmissionOwner.rolled_back(savepoint: true) do
+          book.notes_attributes = {id: SubmissionOwner::Note.first!.id, text: "Edited"}
+          book.save.should be_true
+        end
+        book.notes_attributes = {text: "Other"}
+      end
+      book.notes_nested_attributes.should eq([{"text" => "Other"}])
+      SubmissionOwner.rolled_back { book.save.should be_true }
+      book.notes_attributes = {text: "Newest"}
+      SubmissionOwner.rolled_back { book.save.should be_true }
+      book.save.should be_true
+      SubmissionOwner.notes_of(book).should eq(["Newest"])
+    end
+
+    it "gives each record of a partly refused form once after a rollback" do
+      book = SubmissionOwner.stored_book
+      book.cover_attributes = {color: "Blue"}
+      book.notes_attributes = [{text: "One"}, {text: "Two"}]
+      SubmissionOwner.rolled_back do
+        book.save.should be_true
+        book.errors.map(&.message).should eq([SubmissionOwner::NOT_FOUND])
+      end
+      book.notes_nested_attributes.should eq([{"text" => "One"}, {"text" => "Two"}])
+    end
+
     it "keeps a list that was stored while another part of the form was refused" do
       book = SubmissionOwner::Book.new(title: "Book")
       SubmissionOwner::Cover.refusing = true
