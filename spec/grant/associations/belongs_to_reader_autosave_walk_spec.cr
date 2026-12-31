@@ -1,4 +1,5 @@
 require "../../spec_helper"
+require "../../support/statement_recorder"
 
 # Issue #785: with `autosave: true` the save of the owner stores what was
 # changed on the parent that the `belongs_to` reader returned.
@@ -44,7 +45,8 @@ module BelongsToReaderAutosave
   RULE_SAVED   = "autosave: true stores the change of the parent that the reader returned last"
   RULE_DROPPED = "a change on a parent that the owner no longer points at is not stored"
   RULE_KEY     = "the owner points at its parent, at none after its parent was destroyed"
-  RULE_UPDATES = "a parent without a change gets no UPDATE"
+  RULE_UPDATES = "a changed parent gets one UPDATE and any other parent none"
+  RULE_AFTER   = "with autosave: true the reader returns the saved parent after the save, and none after it was destroyed"
   RULE_ANSWER  = "only a required parent that nobody saves refuses the owner"
 
   # The answers, written from the rules alone. The names are those of the rows.
@@ -133,7 +135,7 @@ module BelongsToReaderAutosave
     broken = [] of String
     broken << RULE_ANSWER unless saved == expected.saved && (row.try(&.title) == "new") == (facts.retitled && expected.saved)
     broken << RULE_SAME unless same == expected.same
-    broken << RULE_SAME if facts.autosave.on? && !(expected.points_at ? book.author.same?(parent) : book.author.nil?)
+    broken << RULE_AFTER if facts.autosave.on? && !(expected.points_at ? book.author.same?(parent) : book.author.nil?)
     held, left = facts.step.other_key? ? {other, first} : {first, other}
     held_name, left_name = facts.step.other_key? ? {expected.other, expected.first} : {expected.first, expected.other}
     broken << RULE_SAVED unless name_of(held.id) == held_name && Author.where(name: "built").exists? == expected.built
