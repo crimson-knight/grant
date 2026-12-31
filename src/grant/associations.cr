@@ -207,6 +207,9 @@ module Grant::Associations
         {% if inverse_of_bt %}
           parent.set_loaded_association({{inverse_of_bt.id.stringify}}, self)
         {% end %}
+        {% if options[:autosave] == true %}
+          _keep_parent({{method_name.stringify}}, {{foreign_key_name}}, parent)
+        {% end %}
           parent
         else
           nil

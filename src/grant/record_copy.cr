@@ -68,6 +68,7 @@ module Grant::RecordCopy
         {% end %}
       {% end %}
       @loaded_associations = nil
+      @_kept_parent_keys = nil
       # Commit callbacks and save results belong to the original's writes.
       @_pending_commit_callbacks = nil
       @last_save_failed_validation = false
@@ -80,6 +81,7 @@ module Grant::RecordCopy
       __after_initialize
     else
       @loaded_associations = @loaded_associations.try(&.dup)
+      @_kept_parent_keys = @_kept_parent_keys.try(&.dup)
     end
   end
 end
