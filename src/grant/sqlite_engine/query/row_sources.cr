@@ -124,6 +124,12 @@ module Grant::SQLiteEngine::Query
     # that gives the order, then the rowid.
     abstract def last_place : Array(Value)
 
+    # The place of the row at *rowid*, for a source that gives rowid order.
+    # collar: none, only MergedListSource asks it; "a write after each of 250 rows" in index_list_spec.cr covers it
+    protected def place_of(rowid : Int64) : Array(Value)
+      [rowid] of Value
+    end
+
     # Starts again with the first row after *place* (see `last_place`).
     protected abstract def resume_after(place : Array(Value)) : Nil
 
@@ -591,6 +597,12 @@ module Grant::SQLiteEngine::Query
     def last_place : Array(Value)
       cursor = @index_cursor
       cursor ? cursor.record : [] of Value
+    end
+
+    # Entries with the values of the equalities lie in rowid order.
+    # collar: none, only MergedListSource asks it; "a write after each of 250 rows" in index_list_spec.cr covers it
+    protected def place_of(rowid : Int64) : Array(Value)
+      @probe + [rowid] of Value
     end
 
     protected def resume_after(place : Array(Value)) : Nil

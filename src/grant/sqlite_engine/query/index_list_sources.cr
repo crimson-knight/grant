@@ -295,13 +295,20 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    # After a write the runs find their places again behind the last row.
+    # After a write the runs find their places again behind the last row: at once
+    # when nothing is owed, else the plain source goes on there until its rows have
+    # paid for them, as in `#open`.
     def save_position : Nil
       super
       return if @plain
       @placed = false
       if rowid = @used.try(&.rowid)
         start_after(rowid)
+        unless @balance.goes_first?
+          @source.resume_after(@source.place_of(rowid))
+          pause_plain_after(@balance.rows_before(@keys.most_keys))
+          @plain = true
+        end
       end
       @used = nil
     end
