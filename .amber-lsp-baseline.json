@@ -718,7 +718,6 @@
       "library/public-return-type": 1
     },
     "src/grant/query/association_scopes.cr": {
-      "library/public-method-has-spec": 3,
       "library/unsynchronized-class-variable": 1
     },
     "src/grant/query/builder.cr": {
