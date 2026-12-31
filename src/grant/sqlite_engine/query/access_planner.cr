@@ -315,9 +315,15 @@ module Grant::SQLiteEngine::Query
         end
       end
       unless entry.not_indexed?
-        if index_access = choose_index(step, table, terms, available, context)
-          return index_access
+        index_access = choose_index(step, table, terms, available, context)
+        list_access = choose_index_list(entry, table, terms, available, context)
+        if list_access && list_beats_index?(list_access, index_access)
+          replaced = index_access
+          replaced ||= partial_index_scan(entry, table, terms) unless low || high
+          choice = in_order_of(replaced, list_access.choice, table)
+          return choice if choice
         end
+        return index_access if index_access
       end
       if low || high
         rows = DEFAULT_TABLE_ROWS
@@ -461,6 +467,121 @@ module Grant::SQLiteEngine::Query
         return {other, conversion, operator.greater? || operator.less?}
       end
       nil
+    end
+
+    # An index searched by a list; *names_whole_keys* when each combination of
+    # its values is one whole key of a unique index.
+    private record IndexListChoice, choice : AccessChoice, key_columns : UInt32, names_whole_keys : Bool
+
+    # Beside an index that equalities narrow, a list is worth its seeks only
+    # when it names a few whole keys; beside a range, when it costs less.
+    private def list_beats_index?(list : IndexListChoice, index : AccessChoice?) : Bool
+      return true unless index
+      return list.choice.cost < index.cost if index.fixed.empty?
+      list.names_whole_keys && index.rows > 1.0 && list.choice.rows <= FEW_KEYS
+    end
+
+    private def list_beats_list?(list : IndexListChoice, best : IndexListChoice?) : Bool
+      return true unless best
+      return list.key_columns > best.key_columns unless list.key_columns == best.key_columns
+      list.choice.rows < best.choice.rows
+    end
+
+    # The most whole keys that a list may name to be read instead of the rows of
+    # one equality on an index that is not unique.
+    FEW_KEYS = 64.0
+
+    # The most keys that the lists of one index may name together.
+    INDEX_LIST_KEYS = 4_096_u32
+
+    # *found* with its rows in the order that *replaced* reads them, the plan
+    # without a list: rowid order when that is nil, else its index's order. A
+    # statement without ORDER BY then answers in the same order as that plan. Nil
+    # when the order needs a VIRTUAL column, whose value no row holds.
+    private def in_order_of(replaced : AccessChoice?, found : AccessChoice, table : TableInfo) : AccessChoice?
+      return found unless replaced
+      columns = replaced.order.compact_map(&.column)
+      return found if columns.empty?
+      return if columns.any? { |column| table.virtual_column?(column) }
+      source, index = found.source, replaced.source
+      return unless source.is_a?(IndexListSource) && index.is_a?(IndexLookupSource)
+      elements = replaced.order.first(columns.size)
+      order = IndexOrder.new(elements.map(&.collation), elements.map(&.descending))
+      source.row_order = IndexListSource::RowOrder.new(columns, order, index.root_page)
+      found.copy_with(order: replaced.order, fixed: replaced.fixed)
+    end
+
+    # The index to search for each value of an IN list, like C's WO_IN: the one
+    # with the most key columns that a list or an equality fixes, on a tie the one
+    # with the fewest rows, then the newest. Nil when no list names a key column.
+    private def choose_index_list(entry : FromEntry, table : TableInfo, terms : Array(Expr), available : Set(Int32),
+                                  context : QueryContext) : IndexListChoice?
+      return unless terms.any?(InListExpr)
+      best = nil
+      table.list_of_indexes.reverse_each do |layout|
+        next if layout.has_expressions?
+        next if layout.partial? && !PartialIndexUse.usable?(layout, entry, terms)
+        if hint = entry.indexed_by
+          next unless layout.entry.object_name.compare(hint, case_insensitive: true) == 0
+        end
+        list_of_values = index_list_values(entry, table, layout, terms, available, context) || next
+        candidate = index_list_choice(entry, table, layout, list_of_values)
+        best = candidate if list_beats_list?(candidate, best)
+      end
+      best
+    end
+
+    # The values for the first key columns of *layout*, one list for each column
+    # that an equality or an IN list fixes; nil without an IN list.
+    private def index_list_values(entry : FromEntry, table : TableInfo, layout : IndexLayout, terms : Array(Expr),
+                                  available : Set(Int32), context : QueryContext) : Array(Array({Expr, ExpressionAffinity}))?
+      list_of_values = [] of Array({Expr, ExpressionAffinity})
+      keys = 1_u64
+      any_list = false
+      layout.list_of_key_positions.each_with_index do |position, key_index|
+        key = layout.comparator.list_of_key_columns[key_index]
+        if found = find_index_term(terms, entry, position, key, table, available, context, equality: true)
+          list_of_values << [{found[0], found[1]}]
+          next
+        end
+        values = find_index_list(terms, entry, position, key, table, available, context) || break
+        break if keys * values.size > INDEX_LIST_KEYS
+        keys *= values.size
+        any_list = true
+        list_of_values << values
+      end
+      list_of_values if any_list
+    end
+
+    # The values of an IN list on the key column at table column *position*,
+    # usable with the index as an equality would be.
+    private def find_index_list(terms : Array(Expr), entry : FromEntry, position : Int32, key : KeyColumn, table : TableInfo,
+                                available : Set(Int32), context : QueryContext) : Array({Expr, ExpressionAffinity})?
+      column_affinity = table.list_of_affinities[position]
+      terms.each do |term|
+        next unless term.is_a?(InListExpr) && !term.negated? && !term.list.empty?
+        next unless column_of(term.operand, entry) == position && term.collation == key.collation
+        next unless term.list.all? { |value| available?(value, entry.slot, available, context) }
+        # IN converts its values as the column does, so the index always fits.
+        conversion = column_affinity < ExpressionAffinity::Text ? ExpressionAffinity::None : column_affinity
+        return term.list.map { |value| {value, conversion} }
+      end
+      nil
+    end
+
+    private def index_list_choice(entry : FromEntry, table : TableInfo, layout : IndexLayout,
+                                  list_of_values : Array(Array({Expr, ExpressionAffinity}))) : IndexListChoice
+      key_columns = layout.comparator.list_of_key_columns
+      order = IndexOrder.new(key_columns.map(&.collation), key_columns.map(&.descending))
+      source = IndexListSource.new(table.database, table, entry.slot, order, layout.entry.root_page, list_of_values, entry.column_use)
+      keys = list_of_values.product(1.0) { |values| values.size.to_f64 }
+      columns = list_of_values.size
+      names_whole_keys = layout.unique? && columns == layout.key_count
+      rows = names_whole_keys ? keys : keys * Math.max(DEFAULT_EQUALITY_ROWS * (0.9 ** (columns - 1)), 1.0)
+      rows = Math.max(rows / 2.0, 1.0) if layout.partial?
+      choice = AccessChoice.new(source, rows * 4.0 + keys * Math.log2(DEFAULT_TABLE_ROWS), rows,
+        [OrderElement.new(entry.slot, nil, Collation::Binary, false, true)], NO_FIXED_COLUMNS)
+      IndexListChoice.new(choice, columns.to_u32, names_whole_keys)
     end
   end
 end

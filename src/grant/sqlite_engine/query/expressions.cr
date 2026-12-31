@@ -846,9 +846,10 @@ module Grant::SQLiteEngine::Query
     getter operand : Expr
     getter list : Array(Expr)
     getter? negated : Bool
+    # How `x = a` for one value of the list compares.
+    getter collation : Collation
     @affinity_used : ExpressionAffinity
     @set_affinity : ExpressionAffinity
-    @collation : Collation
     @as_set : Bool
     @cached_set : Hash(EqualityKey, Bool)? = nil
     @cached_set_has_null = false

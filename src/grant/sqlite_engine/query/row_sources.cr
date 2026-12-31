@@ -272,6 +272,7 @@ module Grant::SQLiteEngine::Query
     @position = 0
     @cursor : TableCursor? = nil
     @buffer = [] of Value
+    getter slot : Int32
 
     def initialize(@database : Database, @table : TableInfo, @slot : Int32, @key_expressions : Array(Expr),
                    @use : ColumnUse = ColumnUse.new.tap(&.mark_all))
@@ -329,6 +330,87 @@ module Grant::SQLiteEngine::Query
         return true
       end
       false
+    end
+  end
+
+  # The rows of a rowid table found through an index by a list of values for a
+  # key column, `a IN (...)`, with one value or a list for each key column before
+  # it. The rows come in rowid order, as a scan of the table gives them, or in
+  # `row_order`; the WHERE clause is still checked on every row.
+  class IndexListSource < RowidLookupSource
+    @index_cursor : IndexCursor? = nil
+    @entry = [] of Value
+    # The order of the index at *root_page*: by the table's *columns*, equal ones
+    # by rowid.
+    record RowOrder, columns : Array(Int32), order : IndexOrder, root_page : UInt32
+
+    # The order to give the rows in; nil: rowid order.
+    property row_order : RowOrder? = nil
+
+    # *list_of_values* holds the values of each key column, each with the
+    # affinity to convert it with.
+    def initialize(database : Database, table : TableInfo, slot : Int32, @order : IndexOrder, @root_page : UInt32,
+                   @list_of_values : Array(Array({Expr, ExpressionAffinity})), use : ColumnUse)
+      super(database, table, slot, [] of Expr, use)
+    end
+
+    def open(frame : Frame) : Nil
+      @table.check_readable
+      open_cursor(frame)
+      @keys = in_row_order(rowids(frame))
+      @keys.reverse! if @is_reverse_scan
+      @position = 0
+    end
+
+    private def in_row_order(rowids : Array(Int64)) : Array(Int64)
+      wanted = @row_order
+      cursor = @cursor
+      return rowids unless wanted && cursor && rowids.size > 1
+      use = ColumnUse.new
+      wanted.columns.each { |column| use.mark(column) }
+      rows = rowids.compact_map do |rowid|
+        next unless cursor.seek(rowid) && cursor.rowid == rowid
+        cursor.row(@table, use, row = [] of Value)
+        {rowid, wanted.columns.map { |column| row[column] }}
+      end
+      rows.sort! do |(left_rowid, left), (right_rowid, right)|
+        comparison = wanted.order.compare(left, right)
+        comparison == 0 ? left_rowid <=> right_rowid : comparison
+      end
+      rows.map(&.first)
+    end
+
+    # The rowids of the entries that hold one of the keys, each once. The index
+    # cursor keeps no place: a write between two rows cannot move it.
+    private def rowids(frame : Frame) : Array(Int64)
+      found = Set(Int64).new
+      cursor = @index_cursor ||= IndexCursor.new(@database, @root_page, @order)
+      Indexable.each_cartesian(converted_values(frame)) do |probe|
+        cursor.forget_position
+        inside = cursor.seek(probe)
+        while inside
+          frame.session.tick
+          entry = cursor.record(@entry)
+          break unless @order.compare(entry, probe) == 0
+          rowid = entry.last?
+          found << rowid if rowid.is_a?(Int64)
+          inside = cursor.advance
+        end
+      end
+      cursor.forget_position
+      found.to_a.sort!
+    end
+
+    # The values to look for. `=` and IN never match a NULL; IS does.
+    private def converted_values(frame : Frame) : Array(Array(Value))
+      @list_of_values.map do |values|
+        converted_list = Array(Value).new(values.size)
+        values.each do |expression, affinity|
+          converted = ValueSemantics.apply_record_affinity(Expr.value_of(expression, frame), affinity)
+          converted_list << converted unless converted.nil? && !expression.is_a?(IsKeyExpr)
+        end
+        converted_list
+      end
     end
   end
 
