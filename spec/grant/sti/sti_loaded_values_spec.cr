@@ -39,8 +39,7 @@ end
   end
 {% end %}
 
-class LoadedValuesAdmin < LoadedValuesMember
-end
+class LoadedValuesAdmin < LoadedValuesMember; end
 
 class LoadedValuesOwner < LoadedValuesAdmin
   detect_mutation :settings
@@ -51,24 +50,15 @@ LOADED_VALUES_CLASSES = %w[LoadedValuesMember LoadedValuesAdmin LoadedValuesOwne
 LOADED_VALUES_ROADS   = %w[find first all find_each association includes preload reload]
 LOADED_VALUES_SAVES   = %w[save save! update]
 
-record LoadedValuesChange, column : String, value : String | Bool | Nil,
-  changes : Hash(String, Tuple(Grant::Base::DirtyValue, Grant::Base::DirtyValue)), row : Tuple(String?, Bool)
+record LoadedValuesChange, column : String, was : String | Bool, value : String | Bool | Nil, row : Tuple(String?, Bool)
 
-# What each new value changes, and the name and `active` the row holds after the save.
+# The stored and the new value, and the name and `active` the row holds after the save.
 LOADED_VALUES_CHANGES = {
-  "nil"         => LoadedValuesChange.new("name", nil, loaded_values_changes("name", "Ann", nil), {nil, false}),
-  "the default" => LoadedValuesChange.new("active", true, loaded_values_changes("active", false, true), {"Ann", true}),
-  "another"     => LoadedValuesChange.new("name", "Bea", loaded_values_changes("name", "Ann", "Bea"), {"Bea", false}),
-  "the same"    => LoadedValuesChange.new("name", "Ann", loaded_values_changes, {"Ann", false}),
+  "nil"         => LoadedValuesChange.new("name", "Ann", nil, {nil, false}),
+  "the default" => LoadedValuesChange.new("active", false, true, {"Ann", true}),
+  "another"     => LoadedValuesChange.new("name", "Ann", "Bea", {"Bea", false}),
+  "the same"    => LoadedValuesChange.new("name", "Ann", "Ann", {"Ann", false}),
 }
-
-def loaded_values_changes
-  {} of String => Tuple(Grant::Base::DirtyValue, Grant::Base::DirtyValue)
-end
-
-def loaded_values_changes(name : String, before : Grant::Base::DirtyValue, after : Grant::Base::DirtyValue)
-  loaded_values_changes.merge({name => {before, after}})
-end
 
 # Loads the only row through *model*, whose association on the team is *members*.
 macro loaded_values_by(road, model, members)
@@ -107,7 +97,7 @@ def store_loaded_value(owner : LoadedValuesMember, change : LoadedValuesChange, 
   return owner.update({change.column => change.value}) if save == "update"
 
   owner.write_attribute(change.column, change.value)
-  owner.changes.should eq(change.changes)
+  owner.changes.should eq(change.was == change.value ? {} of String => String : {change.column => {change.was, change.value}})
   save == "save" ? owner.save : owner.save!
 end
 
@@ -125,9 +115,7 @@ describe "the stored values of a subclass record" do
             it "stores #{title} value with #{save}" do
               owner = load_stored_owner(through, road)
               owner.changed?.should be_false
-
               store_loaded_value(owner, change, save).should be_true
-
               owner.changed?.should be_false
               stored = LoadedValuesOwner.find!(owner.id)
               {stored.name, stored.active}.should eq(change.row)
@@ -167,7 +155,6 @@ describe "the stored values of a subclass record" do
         it "stores a serialized object that is changed in place" do
           owner = load_stored_owner(through, road)
           owner.settings.try(&.theme = "dark")
-
           owner.changed.should eq(["_serialized_settings"])
           owner.save.should be_true
           LoadedValuesOwner.find!(owner.id).settings.try(&.theme).should eq("dark")
