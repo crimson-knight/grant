@@ -146,6 +146,17 @@ describe Grant::SQLiteEngine::Query::DensityPace do
     # 4,000,000 rows, one in forty a match.
     first.after(40, 100_000).reads.should be <= 103_000
   end
+
+  it "finds one match in two hundred by itself at most where each of 200,000 rows is a match" do
+    pace = Grant::SQLiteEngine::Query::DensityPace.new
+    rows = matches = 0_u32
+    while rows < 200_000
+      rows += 1
+      matches += 1
+      rows += pace.dense - 1 if pace.next_match.measure?
+    end
+    matches.should be <= 1_000
+  end
 end
 
 describe Grant::SQLiteEngine::Query::ReadBalance do

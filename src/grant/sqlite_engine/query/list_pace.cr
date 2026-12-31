@@ -107,6 +107,9 @@ module Grant::SQLiteEngine::Query
     MEASURED_MATCHES = 16_u32
     # The matches before the first measure: enough to pay for it (`ReadBalance`).
     FIRST_MEASURE = 256_u32
+    # The matches between a stretch and the next measure. The search finds each
+    # of them, at the price of many rows of a scan, so they are few.
+    AFTER_STRETCH = 32_u32
     # The most matches between two measures.
     LAST_MEASURE = 4_096_u32
     # The rows that the scan reads at a stretch: the first and the longest.
@@ -150,7 +153,7 @@ module Grant::SQLiteEngine::Query
       rows = @stretch
       @matches = 0_u32
       @interval = FIRST_MEASURE
-      @measure_at = FIRST_MEASURE
+      @measure_at = AFTER_STRETCH
       @stretch = Math.min(rows * 2, LAST_STRETCH)
       rows
     end

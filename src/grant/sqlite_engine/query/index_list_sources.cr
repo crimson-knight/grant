@@ -148,7 +148,6 @@ module Grant::SQLiteEngine::Query
         return false unless cursor.seek(rowid) && cursor.rowid == rowid
         cursor.row(target.table, target.use, @buffer)
       end
-      frame.list_of_pending[target.slot] = nil
       frame.list_of_rows[target.slot] = @buffer
       frame.list_of_rowids[target.slot] = rowid
       @given_rowid = rowid
