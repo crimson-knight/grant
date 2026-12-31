@@ -54,9 +54,9 @@ module Grant::SQLiteEngine::Query
       Math.min(Math.max(@owed, 0_i64) + ROWS_FOR_A_READ * reads, UInt32::MAX.to_i64 - 1).to_u32
     end
 
-    # The search has read *count* entries or rows.
-    def search_reads(count : Int32 = 1) : Nil
-      @owed += ROWS_FOR_A_READ * count
+    # The search has read one entry or row.
+    def search_reads : Nil
+      @owed += ROWS_FOR_A_READ
     end
 
     # The plain plan has read *count* rows.
@@ -93,15 +93,6 @@ module Grant::SQLiteEngine::Query
   # index is quicker while most rows do not match. Where at least one row in
   # `SPARSE_ROWS` does, reading each row costs less than finding each match.
   class DensityPace
-    # What to do with a match of the search.
-    enum Moment : UInt8
-      Go
-      # Remember its rowid: the measure starts here.
-      Mark
-      # Count the rows since the mark.
-      Measure
-    end
-
     SPARSE_ROWS = 4_u32
     # The matches that one measure spans.
     MEASURED_MATCHES = 16_u32
@@ -121,6 +112,8 @@ module Grant::SQLiteEngine::Query
     DENSE_ROWS = MEASURED_MATCHES * SPARSE_ROWS
 
     @matches = 0_u32
+    # The place of the match at which the measure starts.
+    @mark = 0_i64
     @measure_at = FIRST_MEASURE
     @interval = FIRST_MEASURE
     @stretch = FIRST_STRETCH
@@ -132,24 +125,31 @@ module Grant::SQLiteEngine::Query
       @stretch = FIRST_STRETCH
     end
 
-    # Counts one match of the search.
-    def next_match : Moment
+    # The step of the search for one match at *place*: the rows that the scan
+    # reads from there on, 0 when the search goes on. The block gives the rows
+    # from the place of an earlier match to this one; it is asked when a measure
+    # is due, and more than `DENSE_ROWS` rows need not be told apart.
+    def rows_for_the_scan(place : Int64, & : Int64 -> UInt32) : UInt32
       @matches += 1
-      return Moment::Measure if @matches == @measure_at
-      @matches + MEASURED_MATCHES == @measure_at ? Moment::Mark : Moment::Go
+      @mark = place if @matches + MEASURED_MATCHES == @measure_at
+      return 0_u32 unless @matches == @measure_at
+      (yield @mark) <= DENSE_ROWS ? dense : sparse
     end
 
     # The matches lie far apart: the search goes on, and measures half as often.
-    def sparse : Nil
+    # collar: none, only #rows_for_the_scan calls it; its examples in list_pace_spec.cr cover it
+    private def sparse : UInt32
       @matches = 0_u32
       @interval = Math.min(@interval * 2, LAST_MEASURE)
       @measure_at = @interval
       @stretch = FIRST_STRETCH
+      0_u32
     end
 
     # The matches lie close: the rows that the scan reads now, twice as many as
     # the last time.
-    def dense : UInt32
+    # collar: none, only #rows_for_the_scan calls it; its examples in list_pace_spec.cr cover it
+    private def dense : UInt32
       rows = @stretch
       @matches = 0_u32
       @interval = FIRST_MEASURE

@@ -4,7 +4,7 @@ module Grant::SQLiteEngine::Query
   # index. A combination is made when it is asked for.
   class ListedKeys
     @columns : Array(Array(Value))
-    @places : Array(Int32)
+    @places : Array(UInt32)
     @key = [] of Value
     @constant : Array(Bool)
     @read_for : Frame? = nil
@@ -14,7 +14,7 @@ module Grant::SQLiteEngine::Query
     # affinity to convert it with. A reverse scan meets the keys backward.
     def initialize(@list_of_values : Array(Array({Expr, ExpressionAffinity})), @order : IndexOrder, @is_reverse_scan : Bool)
       @columns = Array.new(@list_of_values.size) { [] of Value }
-      @places = Array.new(@list_of_values.size, 0)
+      @places = Array.new(@list_of_values.size, 0_u32)
       @constant = @list_of_values.map(&.all? { |(value, _)| ExpressionWalk.constant_term?(value) })
     end
 
@@ -25,7 +25,7 @@ module Grant::SQLiteEngine::Query
     protected def read(frame : Frame) : Bool
       again = frame.same_run?(@read_for, @read_run)
       @read_for = nil
-      @list_of_values.each_with_index do |values, column|
+      @list_of_values.each_with_index(0_u32) do |values, column|
         read_column(values, column, frame) unless again && @constant.unsafe_fetch(column)
       end
       @read_for = frame
@@ -36,7 +36,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # collar: none, only #read calls it; "merged: a repeated value and NULL" and "merged: values of other types" in index_list_spec.cr cover it
-    private def read_column(values : Array({Expr, ExpressionAffinity}), column : Int32, frame : Frame) : Nil
+    private def read_column(values : Array({Expr, ExpressionAffinity}), column : UInt32, frame : Frame) : Nil
       found = @columns[column]
       found.clear
       values.each do |expression, affinity|
@@ -46,13 +46,13 @@ module Grant::SQLiteEngine::Query
       end
       return if found.size < 2
       found.sort! { |left, right| compare(left, right, column) }
-      kept = 1
+      kept = 1_u32
       (1...found.size).each do |index|
         next if compare(found[index], found[kept - 1], column) == 0
         found[kept] = found[index]
         kept += 1
       end
-      found.truncate(0, kept)
+      found.truncate(0, kept.to_i)
     end
 
     # The most keys that the values can give, known before they are read.
@@ -70,7 +70,7 @@ module Grant::SQLiteEngine::Query
     # collar: none, only AlongIndexSource and GatheredListSource call it; the kinds "along" and "gathered" in index_list_spec.cr cover it
     protected def at_or_after(entry : Array(Value), strict : Bool = false) : Array(Value)?
       return if @columns.any?(&.empty?)
-      column = 0
+      column = 0_u32
       while column < @columns.size && column < entry.size
         values = @columns.unsafe_fetch(column)
         place = first_place(values, entry.unsafe_fetch(column), column)
@@ -84,7 +84,7 @@ module Grant::SQLiteEngine::Query
 
     # The next combination by the columns before *column*.
     # collar: none, only #at_or_after calls it; the kinds "along" in index_list_spec.cr cover it
-    private def after_column(column : Int32) : Array(Value)?
+    private def after_column(column : UInt32) : Array(Value)?
       while column > 0
         column -= 1
         @places[column] += 1
@@ -93,8 +93,8 @@ module Grant::SQLiteEngine::Query
     end
 
     # The key at the current places, the columns from *column* on at their first.
-    private def key_from(column : Int32) : Array(Value)
-      (column...@places.size).each { |later| @places[later] = 0 }
+    private def key_from(column : UInt32) : Array(Value)
+      (column...@places.size).each { |later| @places[later] = 0_u32 }
       @key.clear
       @columns.each_with_index { |values, index| @key << values[@places[index]] }
       @key
@@ -109,13 +109,13 @@ module Grant::SQLiteEngine::Query
     end
 
     # collar: none, only #at_or_after calls it; the kinds "along" in index_list_spec.cr cover it
-    private def first_place(values : Array(Value), wanted : Value, column : Int32) : Int32
-      values.bsearch_index { |value, _| compare(value, wanted, column) >= 0 } || values.size
+    private def first_place(values : Array(Value), wanted : Value, column : UInt32) : UInt32
+      (values.bsearch_index { |value, _| compare(value, wanted, column) >= 0 } || values.size).to_u32
     end
 
     # Compares two values of one key column in the order of the scan.
     # collar: none, only this class calls it; "along: in the order of the index" in index_list_spec.cr covers it
-    private def compare(left : Value, right : Value, column : Int32) : Int32
+    private def compare(left : Value, right : Value, column : UInt32) : Int32
       comparison = ValueSemantics.compare(left, right, @order.collations[column]? || Collation::Binary)
       @order.descending[column]? == !@is_reverse_scan ? -comparison : comparison
     end

@@ -257,13 +257,12 @@ module Grant::SQLiteEngine::Query
 
     @list_of_runs = [] of Run
     # The runs in use; 0: none has its key yet.
-    @run_count = 0
+    @run_count = 0_u32
     @placed = false
     # The run whose entry was used last: it moves on before the next row.
     @used : Run? = nil
     @bounds : {Int64, Int64} = {Int64::MIN, Int64::MAX}
     @pace = DensityPace.new
-    @mark = 0_i64
     @measuring_cursor : TableCursor? = nil
 
     # *measured*: the plain source reads the whole table or a range of rowids, not
@@ -282,7 +281,7 @@ module Grant::SQLiteEngine::Query
       @used = nil
       @pace.restart
       @bounds = @source.rowid_bounds
-      @run_count = 0
+      @run_count = 0_u32
       first = @balance.goes_first?
       @plain = !first || !keys?(frame)
       pause_plain_after(@balance.rows_before(@keys.most_keys)) unless first
@@ -393,35 +392,32 @@ module Grant::SQLiteEngine::Query
     end
 
     # Whether the scan reads the next stretch of the table, from *rowid* on.
+    # collar: none, only #advance asks it; "merged: a list with most rows, counted" in index_list_spec.cr covers it
     private def left_to_scan?(frame : Frame, rowid : Int64) : Bool
-      case @pace.next_match
-      in .go?      then return false
-      in .mark?    then @mark = rowid
-      in .measure? then return leave_to_scan(rowid) if close?(frame, rowid)
-      end
-      false
-    end
-
-    private def leave_to_scan(rowid : Int64) : Bool
+      rows = @pace.rows_for_the_scan(rowid) { |mark| rows_between(frame, mark, rowid) }
+      return false if rows == 0
       @source.resume_at(rowid)
-      pause_plain_after(@pace.dense)
+      pause_plain_after(rows)
       @plain = true
     end
 
-    # Whether few enough rows lie between the mark and *rowid*.
-    private def close?(frame : Frame, rowid : Int64) : Bool
+    # The rows of the table from the one at *mark* to the one at *rowid*, in either
+    # direction; one more than `DensityPace::DENSE_ROWS` when they are more.
+    # collar: none, only #left_to_scan? asks it; "one match in four rows" in index_list_spec.cr covers its limit
+    private def rows_between(frame : Frame, mark : Int64, rowid : Int64) : UInt32
       cursor = @measuring_cursor ||= TableCursor.new(@target.database, @target.table.root_page)
       cursor.forget_position
-      last = Math.max(@mark, rowid)
-      moved = cursor.seek(Math.min(@mark, rowid))
-      DensityPace::DENSE_ROWS.times do
-        return true if !moved || cursor.rowid >= last
+      first, last = {mark, rowid}.minmax
+      rows = 0_u32
+      moved = cursor.seek(first)
+      while moved && cursor.rowid < last
+        rows += 1
+        break if rows > DensityPace::DENSE_ROWS
         frame.session.tick
         @balance.search_reads
         moved = cursor.advance
       end
-      @pace.sparse
-      false
+      rows
     end
   end
 
@@ -436,7 +432,7 @@ module Grant::SQLiteEngine::Query
     @list_of_rowids = [] of Int64
     # The matches after the plain source's last row, each by its place in the order.
     @list_of_places = [] of Array(Value)
-    @position = 0
+    @position = 0_u32
     @started = false
     @complete = false
     @rows = 0_u64
@@ -555,7 +551,7 @@ module Grant::SQLiteEngine::Query
     end
 
     private def sort_places(frame : Frame) : Nil
-      @position = 0
+      @position = 0_u32
       @list_of_places.clear
       last = @last_place
       @list_of_rowids.each do |rowid|

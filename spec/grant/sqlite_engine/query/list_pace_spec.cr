@@ -7,40 +7,36 @@ module ListPaceWalk
 
   # A pace that hands the scan one row at a time: the walk must notice it.
   class ShortStretchPace < Pace
-    def dense : UInt32
+    private def dense : UInt32
       super
       1_u32
     end
   end
 
   # What a search has read when it has come to one place of the table.
-  record State, pace : Pace, table_rows : UInt64 = 0, reads : UInt64 = 0, scan_until : UInt64 = 0, mark : UInt64 = 0 do
-    # The state after *matches* matches, each *gap* rows after the one before.
-    # `MergedListSource` reads the same: an entry for each match, up to
-    # `DENSE_ROWS` rows for a measure, every row of a stretch that the scan has,
-    # and after one the first entries of each key, which it has read before it too.
+  record State, pace : Pace, table_rows : UInt64 = 0, reads : UInt64 = 0, scan_until : UInt64 = 0 do
+    # The state after *matches* matches, each *gap* rows after the one before. The
+    # pace decides by the very step that `MergedListSource` takes for a match. That
+    # source reads the same: an entry for each match, up to `DENSE_ROWS` rows for a
+    # measure, every row of a stretch that the scan has, and after one the first
+    # entries of each key, which it has read before it too.
     def after(gap : UInt32, matches : UInt32) : State
       pace = @pace.dup
-      row, reads, scan_until, mark = table_rows, @reads, @scan_until, @mark
+      row, reads, scan_until = table_rows, @reads, @scan_until
       matches.times do
         row += gap
         next if row <= scan_until
         reads += 1
-        case pace.next_match
-        in .go?   then next
-        in .mark? then mark = row
-        in .measure?
-          reads += Math.min(row - mark, Pace::DENSE_ROWS)
-          if row - mark <= Pace::DENSE_ROWS
-            stretch = pace.dense
-            scan_until = row + stretch - 1
-            reads += stretch + 2 * Grant::SQLiteEngine::Query::ListPace::FEW_KEYS
-          else
-            pace.sparse
-          end
+        stretch = pace.rows_for_the_scan(row.to_i64) do |mark|
+          distance = row - mark
+          reads += Math.min(distance, Pace::DENSE_ROWS)
+          Math.min(distance, Pace::DENSE_ROWS + 1).to_u32
         end
+        next if stretch == 0
+        scan_until = row + stretch - 1
+        reads += stretch + 2 * Grant::SQLiteEngine::Query::ListPace::FEW_KEYS
       end
-      State.new(pace, row, reads, scan_until, mark)
+      State.new(pace, row, reads, scan_until)
     end
 
     # The rows that the scan alone reads up to here, those of a stretch that has
@@ -52,6 +48,25 @@ module ListPaceWalk
     def reads_too_much? : Bool
       reads > rows_of_a_scan + rows_of_a_scan // 4 + 48
     end
+  end
+
+  # The rows that the scan gets for each of *matches* matches, each *gap* rows after
+  # the one before; 0 where the search goes on.
+  def self.stretches(pace : Pace, gap : UInt32, matches : UInt32) : Array(UInt32)
+    Array.new(matches) { |index| pace.rows_for_the_scan(index.to_i64 * gap) { |mark| (index.to_i64 * gap - mark).to_u32 } }
+  end
+
+  # The matches at which *pace* measures, counted from 1, among *matches* that lie
+  # *gap* rows apart, each with the place of its mark.
+  def self.measures(pace : Pace, gap : UInt32, matches : UInt32) : Array({UInt32, Int64})
+    found = [] of {UInt32, Int64}
+    (1_u32..matches).each do |match|
+      pace.rows_for_the_scan(match.to_i64) do |mark|
+        found << {match, mark}
+        gap * Pace::MEASURED_MATCHES
+      end
+    end
+    found
   end
 
   # The rows from match to match: on both sides of the limit of one row in four.
@@ -88,7 +103,7 @@ module ListPaceWalk
       reads += wait
       balance.plain_reads(wait)
     end
-    balance.search_reads(keys.to_i)
+    keys.times { balance.search_reads }
     if run.stops_at
       balance.row_given
     elsif run.is_whole
@@ -153,39 +168,81 @@ describe Grant::SQLiteEngine::Query::DensityPace do
     while rows < 200_000
       rows += 1
       matches += 1
-      rows += pace.dense - 1 if pace.next_match.measure?
+      stretch = pace.rows_for_the_scan(rows.to_i64) { |mark| (rows - mark).to_u32 }
+      rows += stretch - 1 if stretch > 0
     end
     matches.should be <= 1_000
   end
 
-  describe "#next_match" do
-    it "measures the first time after 256 matches, from a mark 16 before" do
-      pace = Grant::SQLiteEngine::Query::DensityPace.new
-      list_of_moments = Array.new(256) { pace.next_match }
-      list_of_moments.index(&.mark?).should eq(239)
-      list_of_moments.index(&.measure?).should eq(255)
-      list_of_moments.count(&.go?).should eq(254)
+  describe "#rows_for_the_scan" do
+    it "measures the first time after 256 matches, from the place of the one 16 before" do
+      ListPaceWalk.measures(ListPaceWalk::Pace.new, 1, 256).should eq([{256, 240}])
     end
 
-    context "at the boundary: the 32nd match after a stretch" do
-      it "measures from the 16th on" do
-        pace = Grant::SQLiteEngine::Query::DensityPace.new
-        pace.dense
-        list_of_moments = Array.new(32) { pace.next_match }
-        list_of_moments.index(&.mark?).should eq(15)
-        list_of_moments.index(&.measure?).should eq(31)
+    it "takes the mark again for each measure" do
+      # Dense: 32 matches after each stretch. Far apart: 512, then 1,024.
+      ListPaceWalk.measures(ListPaceWalk::Pace.new, 1, 320).should eq([{256, 240}, {288, 272}, {320, 304}])
+      ListPaceWalk.measures(ListPaceWalk::Pace.new, 5, 1_792).should eq([{256, 240}, {768, 752}, {1_792, 1_776}])
+    end
+
+    it "gives a stretch of 256 rows again after one place where the matches lie far apart" do
+      pace = ListPaceWalk::Pace.new
+      # The state before: the third stretch in a row would be 1,024 rows.
+      ListPaceWalk.stretches(pace, 1, 288).reject(0).should eq([256, 512])
+      # The measure that finds them far apart, then the first one after it.
+      ListPaceWalk.stretches(pace, 5, 32).reject(0).should be_empty
+      list_of_stretches = ListPaceWalk.stretches(pace, 1, 512)
+      list_of_stretches.index { |rows| rows > 0 }.should eq(511)
+      list_of_stretches[511].should eq(256)
+    end
+
+    context "at the boundary: 64 rows from the mark, and the longest interval and stretch" do
+      it "leaves the stretch to the scan" do
+        ListPaceWalk.stretches(ListPaceWalk::Pace.new, 4, 256)[255].should eq(256)
+      end
+
+      it "doubles the stretch up to 16,384 rows" do
+        # The first after 256 matches, then six more, each after 32.
+        ListPaceWalk.stretches(ListPaceWalk::Pace.new, 1, 256_u32 + 6 * 32).reject(0).should eq([256, 512, 1_024, 2_048, 4_096, 8_192, 16_384])
+      end
+
+      it "doubles the matches between two measures up to 4,096" do
+        measured = ListPaceWalk.measures(ListPaceWalk::Pace.new, 5, 256_u32 + 512 + 1_024 + 2_048 + 4_096).map(&.first)
+        measured.should eq([256, 768, 1_792, 3_840, 7_936])
       end
     end
 
-    context "just past the boundary: far apart after a stretch" do
-      it "measures after 512 matches, not after 32" do
-        pace = Grant::SQLiteEngine::Query::DensityPace.new
-        pace.dense
-        pace.sparse
-        list_of_moments = Array.new(512) { pace.next_match }
-        list_of_moments[31].should_not eq(Grant::SQLiteEngine::Query::DensityPace::Moment::Measure)
-        list_of_moments.index(&.measure?).should eq(511)
+    context "just past the boundary: 65 rows from the mark, and one step more" do
+      it "goes on with the search" do
+        pace = ListPaceWalk::Pace.new
+        255.times { |index| pace.rows_for_the_scan(index.to_i64) { 0_u32 } }
+        rows = pace.rows_for_the_scan(255) { 65_u32 }
+        rows.should_not eq(256)
+        rows.should eq(0)
       end
+
+      it "gives 16,384 rows again, not 32,768" do
+        list_of_stretches = ListPaceWalk.stretches(ListPaceWalk::Pace.new, 1, 256_u32 + 7 * 32).reject(0)
+        list_of_stretches.last.should_not eq(32_768)
+        list_of_stretches.last(2).should eq([16_384, 16_384])
+      end
+
+      it "measures after 4,096 matches again, not 8,192" do
+        measured = ListPaceWalk.measures(ListPaceWalk::Pace.new, 5, 7_936_u32 + 8_192).map(&.first)
+        measured[5]?.should_not eq(7_936 + 8_192)
+        measured[5..].should eq([7_936 + 4_096, 7_936 + 8_192])
+      end
+    end
+  end
+
+  describe "#restart" do
+    it "measures after 256 matches again and gives a stretch of 256 rows, for the next outer row" do
+      pace = ListPaceWalk::Pace.new
+      ListPaceWalk.stretches(pace, 1, 300).reject(0).should eq([256, 512])
+      pace.restart
+      list_of_stretches = ListPaceWalk.stretches(pace, 1, 256)
+      list_of_stretches.index { |rows| rows > 0 }.should eq(255)
+      list_of_stretches[255].should eq(256)
     end
   end
 end
@@ -235,7 +292,7 @@ describe Grant::SQLiteEngine::Query::ReadBalance do
   describe "#rows_before" do
     it "asks four rows for each read of the search, and what is owed" do
       balance = Grant::SQLiteEngine::Query::ReadBalance.new
-      balance.search_reads(3)
+      3.times { balance.search_reads }
       balance.rows_before(17).should eq(80)
     end
 
@@ -259,7 +316,7 @@ describe Grant::SQLiteEngine::Query::ReadBalance do
   describe "#search_reads" do
     it "costs four rows for each read" do
       balance = Grant::SQLiteEngine::Query::ReadBalance.new
-      balance.search_reads(3)
+      3.times { balance.search_reads }
       balance.owed.should eq(12)
     end
 
@@ -267,7 +324,7 @@ describe Grant::SQLiteEngine::Query::ReadBalance do
       it "lets the next search go first" do
         balance = Grant::SQLiteEngine::Query::ReadBalance.new
         balance.plain_reads(12)
-        balance.search_reads(3)
+        3.times { balance.search_reads }
         balance.goes_first?.should be_true
       end
     end
@@ -276,7 +333,7 @@ describe Grant::SQLiteEngine::Query::ReadBalance do
       it "makes the next search wait" do
         balance = Grant::SQLiteEngine::Query::ReadBalance.new
         balance.plain_reads(11)
-        balance.search_reads(3)
+        3.times { balance.search_reads }
         balance.goes_first?.should_not be_true
       end
     end
