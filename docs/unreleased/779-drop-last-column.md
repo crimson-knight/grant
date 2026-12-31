@@ -1,4 +1,4 @@
-- #748: **On Grant's SQLite engine, dropping the last column of a table could cut off the column before it.** It
+- #779: **On Grant's SQLite engine, dropping the last column of a table could cut off the column before it.** It
   happened when the table's `CREATE TABLE` text holds a character that is not ASCII, such as `DEFAULT 'José'` or a
   column `größe`. `ALTER TABLE ... DROP COLUMN` and `remove_timestamps` then stored `zip TEX` in place of
   `zip TEXT` with no error, and every text in the column that reads as a number became that number: `'01234'`
