@@ -111,8 +111,8 @@ module Grant::SQLiteEngine::Query
       @rows_until_pause = 1 if @rows_until_pause == 0
     end
 
-    # collar: none, only the subclasses' #advance calls it; list_pace_spec.cr covers the pauses
     @[AlwaysInline]
+    # collar: none, only the subclasses' #advance calls it; "keeps the limit that a list of 17 waits for 72 rows" in index_list_spec.cr covers it
     protected def pause_now? : Bool
       return false if @rows_until_pause == UInt32::MAX
       return @paused = true if @rows_until_pause == 0
@@ -128,11 +128,13 @@ module Grant::SQLiteEngine::Query
     protected abstract def resume_after(place : Array(Value)) : Nil
 
     # Starts again with the first row at or after *rowid*, in rowid order.
+    # collar: none, the sources that MergedListSource starts again replace it, so no statement comes here
     protected def resume_at(rowid : Int64) : Nil
       raise UnsupportedSQL.new("a start by rowid in the order of an index")
     end
 
     # The rowid after *rowid* in the direction of the scan; nil past the last one.
+    # collar: none, only the sources call it; "goes on after a write between two rows" in index_list_spec.cr covers it
     protected def rowid_beside(rowid : Int64) : Int64?
       return if rowid == (is_reverse_scan? ? Int64::MIN : Int64::MAX)
       is_reverse_scan? ? rowid - 1 : rowid + 1
@@ -185,11 +187,13 @@ module Grant::SQLiteEngine::Query
     @first_rowid : Int64? = nil
     @exhausted = false
 
+    # collar: none, only the sources of a list ask it; "17 keys are gathered" in index_list_spec.cr covers it
     def last_place : Array(Value)
       cursor = @table_cursor
       cursor ? [cursor.rowid] of Value : [] of Value
     end
 
+    # collar: none, only GatheredListSource calls it; "goes on after a write between two rows" in index_list_spec.cr covers it
     protected def resume_after(place : Array(Value)) : Nil
       rowid = place.last?
       following = rowid.is_a?(Int64) ? rowid_beside(rowid) : nil
@@ -461,11 +465,13 @@ module Grant::SQLiteEngine::Query
       pause_after(UInt32::MAX)
     end
 
+    # collar: none, only the sources of a list ask it; "ends once, also when it is asked for another row" in index_list_spec.cr covers it
     def last_place : Array(Value)
       cursor = @cursor
       cursor ? [cursor.rowid] of Value : [] of Value
     end
 
+    # collar: none, only GatheredListSource calls it; "goes on after a write between two rows" in index_list_spec.cr covers it
     protected def resume_after(place : Array(Value)) : Nil
       rowid = place.last?
       following = rowid.is_a?(Int64) ? rowid_beside(rowid) : nil
@@ -473,11 +479,13 @@ module Grant::SQLiteEngine::Query
       @empty = true
     end
 
+    # collar: none, only MergedListSource and #resume_after call it; "merged: a batch" in index_list_spec.cr covers it
     protected def resume_at(rowid : Int64) : Nil
       is_reverse_scan? ? (@high = rowid) : (@start = rowid)
       @started = false
     end
 
+    # collar: none, only MergedListSource asks it; "merged: beside a range of ids" in index_list_spec.cr covers it
     def rowid_bounds : {Int64, Int64}
       # No rowid lies between these two.
       return {Int64::MAX, Int64::MIN} if @empty
@@ -579,6 +587,7 @@ module Grant::SQLiteEngine::Query
       pause_after(UInt32::MAX)
     end
 
+    # collar: none, only GatheredListSource asks it; "gathered: whole keys beside an equality" in index_list_spec.cr covers it
     def last_place : Array(Value)
       cursor = @index_cursor
       cursor ? cursor.record : [] of Value

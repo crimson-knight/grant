@@ -157,6 +157,37 @@ describe Grant::SQLiteEngine::Query::DensityPace do
     end
     matches.should be <= 1_000
   end
+
+  describe "#next_match" do
+    it "measures the first time after 256 matches, from a mark 16 before" do
+      pace = Grant::SQLiteEngine::Query::DensityPace.new
+      list_of_moments = Array.new(256) { pace.next_match }
+      list_of_moments.index(&.mark?).should eq(239)
+      list_of_moments.index(&.measure?).should eq(255)
+      list_of_moments.count(&.go?).should eq(254)
+    end
+
+    context "at the boundary: the 32nd match after a stretch" do
+      it "measures from the 16th on" do
+        pace = Grant::SQLiteEngine::Query::DensityPace.new
+        pace.dense
+        list_of_moments = Array.new(32) { pace.next_match }
+        list_of_moments.index(&.mark?).should eq(15)
+        list_of_moments.index(&.measure?).should eq(31)
+      end
+    end
+
+    context "just past the boundary: far apart after a stretch" do
+      it "measures after 512 matches, not after 32" do
+        pace = Grant::SQLiteEngine::Query::DensityPace.new
+        pace.dense
+        pace.sparse
+        list_of_moments = Array.new(512) { pace.next_match }
+        list_of_moments[31].should_not eq(Grant::SQLiteEngine::Query::DensityPace::Moment::Measure)
+        list_of_moments.index(&.measure?).should eq(511)
+      end
+    end
+  end
 end
 
 describe Grant::SQLiteEngine::Query::ReadBalance do

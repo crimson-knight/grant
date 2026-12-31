@@ -13,10 +13,12 @@ module Grant::SQLiteEngine::Query
 
       # How well it narrows the rows, to be compared: whole keys that are few,
       # then the number of columns.
+      # collar: none, only #choose_index_list compares it; "merged: a list alone" and "gathered: whole keys beside an equality" in index_list_spec.cr cover the choice
       def rank : {UInt8, Int32}
         {names_few_rows? ? 1_u8 : 0_u8, list_of_values.size}
       end
 
+      # collar: none, only #rank and the planner ask it; "16 keys are read side by side" and "17 keys are gathered" in index_list_spec.cr cover its limit
       def names_few_rows? : Bool
         has_whole_keys && key_count <= ListPace::FEW_KEYS
       end

@@ -62,6 +62,7 @@ module Grant::SQLiteEngine::Query
     # Reads the values of the lists unless this run has done so: a run that ends
     # before its search starts never needs them. False when one raises an error;
     # the plain source then goes on alone.
+    # collar: none, only #open and #advance of the subclasses call it; "a value that raises an error on a table without rows" in index_list_spec.cr covers it
     private def keys?(frame : Frame) : Bool
       return @has_keys if @keys_read
       @keys_read = true
@@ -118,6 +119,7 @@ module Grant::SQLiteEngine::Query
       IndexCursor.new(@target.database, @target.root_page, @target.order, plain_source.is_reverse_scan?)
     end
 
+    # collar: none, only the subclasses' #advance calls it; "ends once, also when it is asked for another row" in index_list_spec.cr covers it
     private def advance_plain(frame : Frame) : Bool
       @given_rowid = nil
       source = plain_source
@@ -130,6 +132,7 @@ module Grant::SQLiteEngine::Query
     @covers : Bool? = nil
 
     # Rechecks at run time that the key columns hold every column read.
+    # collar: none, only #put_row? asks it; "merged: a list whose columns the index holds" in index_list_spec.cr covers it
     private def covers?(positions : Array(Int32)) : Bool
       covers = @covers
       return covers unless covers.nil?
@@ -138,6 +141,7 @@ module Grant::SQLiteEngine::Query
 
     # Puts the row at *rowid* in its slot, from the index *entry* when that holds
     # all that the statement reads. False when the condition rejects it.
+    # collar: none, only the subclasses' #advance calls it; each kind but "plain" in index_list_spec.cr covers it
     private def put_row?(frame : Frame, rowid : Int64, entry : Array(Value)?) : Bool
       target = @target
       covering = target.covering

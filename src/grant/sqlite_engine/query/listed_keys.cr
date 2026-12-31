@@ -21,6 +21,7 @@ module Grant::SQLiteEngine::Query
     # Evaluates the values, those of a constant list once for each run. False
     # when one raises an error: the plain plan then runs alone, which raises it
     # when it reads a row, as it does without a search.
+    # collar: none, only IndexListSource#keys? calls it; "searches for the values bound now" in index_list_spec.cr covers it
     protected def read(frame : Frame) : Bool
       again = frame.same_run?(@read_for, @read_run)
       @read_for = nil
@@ -34,6 +35,7 @@ module Grant::SQLiteEngine::Query
       false
     end
 
+    # collar: none, only #read calls it; "merged: a repeated value and NULL" and "merged: values of other types" in index_list_spec.cr cover it
     private def read_column(values : Array({Expr, ExpressionAffinity}), column : Int32, frame : Frame) : Nil
       found = @columns[column]
       found.clear
@@ -64,6 +66,7 @@ module Grant::SQLiteEngine::Query
     # The first key at or after *entry* in the order of the scan, compared by the
     # key's columns; *entry* may hold fewer. Nil when there is none. The array is
     # filled again by the next call.
+    # collar: none, only AlongIndexSource and GatheredListSource call it; the kinds "along" and "gathered" in index_list_spec.cr cover it
     protected def at_or_after(entry : Array(Value)) : Array(Value)?
       return if @columns.any?(&.empty?)
       column = 0
@@ -79,6 +82,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # The next combination by the columns before *column*.
+    # collar: none, only #at_or_after calls it; the kinds "along" in index_list_spec.cr cover it
     private def after_column(column : Int32) : Array(Value)?
       while column > 0
         column -= 1
@@ -103,11 +107,13 @@ module Grant::SQLiteEngine::Query
       end
     end
 
+    # collar: none, only #at_or_after calls it; the kinds "along" in index_list_spec.cr cover it
     private def first_place(values : Array(Value), wanted : Value, column : Int32) : Int32
       values.bsearch_index { |value, _| compare(value, wanted, column) >= 0 } || values.size
     end
 
     # Compares two values of one key column in the order of the scan.
+    # collar: none, only this class calls it; "along: in the order of the index" in index_list_spec.cr covers it
     private def compare(left : Value, right : Value, column : Int32) : Int32
       comparison = ValueSemantics.compare(left, right, @order.collations[column]? || Collation::Binary)
       @order.descending[column]? == !@is_reverse_scan ? -comparison : comparison

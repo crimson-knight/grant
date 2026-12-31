@@ -356,6 +356,7 @@ describe "each kind of statement with a list, on Grant's SQLite engine" do
                "SELECT id, note FROM orders WHERE status IN ('open', 'closed') AND id < 900 ORDER BY id DESC",
                "SELECT id, note FROM orders WHERE shop = 3 AND name IN ('name3', 'name7', 'name11')",
                "SELECT id, note FROM orders WHERE owner IN ('owner3', 'owner7') AND id < 3000",
+               "SELECT id, note FROM orders WHERE owner IN ('owner3', 'owner7')",
                "SELECT id, note FROM orders WHERE code IN ('c3', 'c803', 'c7', 'c807', 'c603', 'c607')",
                "SELECT id, note FROM orders WHERE code IN ('c3', 'c803', 'c7', 'c807', 'c603', 'c607') ORDER BY name"}
     writes = {"DELETE FROM orders WHERE id > 100 AND id < 700 AND id % 4 = 3", "DELETE FROM orders WHERE id IN (3, 7, 200, 807)",
