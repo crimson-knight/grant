@@ -19,16 +19,28 @@ module Grant::RecordCopy
   # Returns a copy that keeps the record's identity and state (persisted, same
   # primary key, pending changes). The copy has its own dirty tracking, so
   # assigning on one does not alter the other. Cached associations and
-  # serialized column objects are shared, not copied.
+  # serialized column objects are shared, not copied. Records submitted through
+  # `<association>_attributes=` stay with the original, after `dup` too, and the
+  # copy has the link of before a submitted parent.
   def clone
     __copy(fresh_identity: false)
   end
 
-  private def __copy(*, fresh_identity : Bool)
+  # A `clone` that nested attributes write in place of the loaded member. It
+  # stands for the same record, so it stores what was submitted to it.
+  #
+  # :nodoc:
+  # collar: none, the generated nested saves alone call this helper. "a book that is written through its owner" in submission_owner_spec.cr covers it.
+  def _working_copy
+    __copy(fresh_identity: false, same_record: true)
+  end
+
+  # collar: none, dup and clone have no number to bound. "dup and clone" in submission_owner_spec.cr and dup_clone_spec.cr cover it.
+  private def __copy(*, fresh_identity : Bool, same_record : Bool = false)
     copy = self.class.allocate
     copy.as(Void*).copy_from(self.as(Void*), instance_sizeof(self))
     GC.add_finalizer(copy) if copy.responds_to?(:finalize)
-    copy.__reset_for_copy(fresh_identity)
+    copy.__reset_for_copy(fresh_identity, same_record)
     copy
   end
 
@@ -38,7 +50,7 @@ module Grant::RecordCopy
   #
   # :nodoc:
   # collar: none, dup and clone copy the active validation frame. The callback copy example in autosave_circle_spec.cr checks both.
-  def __reset_for_copy(fresh_identity : Bool) : Nil
+  def __reset_for_copy(fresh_identity : Bool, same_record : Bool = false) : Nil
     @original_attributes = @original_attributes.try(&.dup)
     @changed_attributes = @changed_attributes.try(&.dup)
     @previous_changes = @previous_changes.try(&.dup)
@@ -55,6 +67,14 @@ module Grant::RecordCopy
       {% end %}
     {% end %}
 
+    @loaded_associations = fresh_identity ? nil : @loaded_associations.try(&.dup)
+    unless same_record
+      _give_back_nested_links(self)
+      _leave_submissions_to_original
+      # A built record belongs to the owner that built it.
+      @_autosave_staged = fresh_identity ? nil : @_autosave_staged.try(&.transform_values(&.dup))
+    end
+
     if fresh_identity
       {% for ivar in @type.instance_vars %}
         {% ann = ivar.annotation(Grant::Column) %}
@@ -67,7 +87,6 @@ module Grant::RecordCopy
           @{{ ivar.name.id }} = nil
         {% end %}
       {% end %}
-      @loaded_associations = nil
       # Commit callbacks and save results belong to the original's writes.
       @_pending_commit_callbacks = nil
       @last_save_failed_validation = false
@@ -78,8 +97,6 @@ module Grant::RecordCopy
       # A dup is a newly built record, so its `after_initialize` callbacks run,
       # as ActiveRecord's do.
       __after_initialize
-    else
-      @loaded_associations = @loaded_associations.try(&.dup)
     end
   end
 end

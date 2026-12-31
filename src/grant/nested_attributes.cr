@@ -1,7 +1,19 @@
 require "./nested_attributes/entry"
+require "./nested_attributes/ownership"
 
 # Improved nested attributes implementation with explicit types
 module Grant::NestedAttributes
+  # Why a stored owner stored nothing for `update_only`.
+  # :nodoc:
+  NOTHING_TO_UPDATE = "Associated record not found for update_only nested attributes"
+
+  # Why an entry that names a record stored nothing.
+  # :nodoc:
+  # collar: none, generated saves and validations call this helper. submission_owner_spec.cr checks both texts.
+  def self.missing_member(id : Grant::Columns::Type, destroys : Bool) : String
+    destroys ? "Nested record is not associated with this record" : "Record with id #{id} is not associated with this record"
+  end
+
   # Refuses an empty list only while the owner holds the live parent
   # that took the submission and that parent still has work to save.
   # :nodoc:
@@ -30,15 +42,101 @@ module Grant::NestedAttributes
 
     @[JSON::Field(ignore: true)]
     @[YAML::Field(ignore: true)]
-    @_grant_nested_owner_foreign_keys_to_skip : Array(String)?
+    @_grant_submitted_state : Grant::NestedAttributes::SubmittedState?
 
     def _grant_skip_nested_owner_foreign_key_validation(foreign_key : String) : Nil
-      keys = @_grant_nested_owner_foreign_keys_to_skip ||= [] of String
+      state = @_grant_submitted_state ||= Grant::NestedAttributes::SubmittedState.new
+      keys = state.owner_foreign_keys_to_skip
       keys << foreign_key unless keys.includes?(foreign_key)
     end
 
     def _grant_nested_owner_foreign_key_skipped?(foreign_key : String) : Bool
-      @_grant_nested_owner_foreign_keys_to_skip.try(&.includes?(foreign_key)) || false
+      @_grant_submitted_state.try(&.owner_foreign_keys_to_skip.includes?(foreign_key)) || false
+    end
+
+    # Sets submitted *fields*, and keeps them for a rollback of the open
+    # transaction: it takes the columns back to a moment before them.
+    #
+    # :nodoc:
+    # collar: none, the generated parent setter alone calls this helper. "a rollback" in submission_owner_spec.cr covers it.
+    def _grant_submit(fields : Hash(String, Grant::Columns::Type)) : Nil
+      set_attributes(fields)
+      if Grant::Transaction.in_explicit_transaction?
+        state = @_grant_submitted_state ||= Grant::NestedAttributes::SubmittedState.new
+        state.edits << fields
+      else
+        @_grant_submitted_state.try(&.forget_edits)
+      end
+    end
+
+    # The number of edits submitted in the open transaction before this save.
+    private def _grant_note_saved_edits : UInt32
+      return 0_u32 unless state = @_grant_submitted_state
+      state.saved_edits = state.edits.size.to_u32
+    end
+
+    # Sets the edits again that were submitted after the first *known* ones.
+    private def _grant_submit_again(known : UInt32) : Nil
+      return unless state = @_grant_submitted_state
+      state.saved_edits = known
+      (known...state.edits.size.to_u32).each { |position| set_attributes(state.edits[position]) }
+    end
+
+    # Forgets the edits since the last save: a reset dropped them.
+    #
+    # :nodoc:
+    # collar: none, the generated parent methods alone call this helper. submission_owner_walk_spec.cr covers it.
+    def _grant_drop_unsaved_edits : Nil
+      @_grant_submitted_state.try { |state| state.edits.truncate(0, state.saved_edits.to_i) }
+    end
+
+    # Takes the edits that were submitted to *other*, which stands for the row
+    # that a rollback took from this record.
+    #
+    # :nodoc:
+    # collar: none, the generated parent methods alone call this helper. submission_owner_walk_spec.cr covers it.
+    def _grant_take_edits(other : Grant::Base) : Nil
+      other._grant_edits.each { |fields| _grant_submit_later(fields) }
+      mark_for_destruction if other.marked_for_destruction?
+    end
+
+    # :nodoc:
+    # collar: none, the method above and the generated parent methods alone read it. submission_owner_walk_spec.cr covers it.
+    def _grant_edits : Array(Hash(String, Grant::Columns::Type))
+      @_grant_submitted_state.try(&.edits) || [] of Hash(String, Grant::Columns::Type)
+    end
+
+    # Sets *fields* and keeps them for a rollback of a transaction around this one.
+    private def _grant_submit_later(fields : Hash(String, Grant::Columns::Type)) : Nil
+      set_attributes(fields)
+      (@_grant_submitted_state ||= Grant::NestedAttributes::SubmittedState.new).edits << fields
+    end
+
+    # Runs before a transaction takes its snapshot of this record. Each
+    # `accepts_nested_attributes_for` adds what it has to settle.
+    private def _nested_before_snapshot : Nil
+    end
+
+    # True when a reset dropped what was submitted for the association *name*.
+    # Each `belongs_to` that accepts nested attributes answers for itself.
+    private def _nested_dropped?(name : String) : Bool
+      false
+    end
+
+    # Gives *copy* the links that this record had before its submissions. Each
+    # `belongs_to` that accepts nested attributes adds its own.
+    #
+    # :nodoc:
+    def _give_back_nested_links(copy : Grant::Base) : Nil
+    end
+
+    # Makes a copy a record of its own: what was submitted stays with the
+    # original (#760).
+    #
+    # :nodoc:
+    def _leave_submissions_to_original : Nil
+      @_nested_attributes_data = nil
+      @_grant_submitted_state = nil
     end
 
     def _grant_nested_saves_enabled? : Bool
@@ -144,10 +242,6 @@ module Grant::NestedAttributes
     # Flag that this model has nested attributes
     @_has_nested_attributes = true
 
-    @[JSON::Field(ignore: true)]
-    @[YAML::Field(ignore: true)]
-    @_{{assoc_name.id}}_nested_owner_was_new : Bool? = nil
-
     private def _{{assoc_name.id}}_nested_rejector : Proc(Hash(String, Grant::Columns::Type), Bool)?
       {% if reject.is_a?(SymbolLiteral) && reject != :all_blank %}
         ->(attrs : Hash(String, Grant::Columns::Type)) { {{reject.id}}(attrs) }
@@ -210,12 +304,14 @@ module Grant::NestedAttributes
         assign_nested_{{assoc_name.id}}_parent(processed_attrs.first?)
       {% elsif assoc_type == :has_many || assoc_type == :has_one %}
         load_nested_{{ assoc_name.id }}_records(entries, assigning: true)
+        entries.each(&.aim(update_only: {{ options[:update_only] || false }}, one_child: {{ assoc_type == :has_one }}))
+        _enlist_named_children(entries) if Grant::Transaction.in_explicit_transaction?
       {% end %}
-      @_{{ assoc_name.id }}_nested_owner_was_new = self.new_record?
       _nested_attributes_data[{{ assoc_name.stringify }}] = entries
     end
 
     {% if assoc_type == :belongs_to %}
+      {% foreign_key = relationship[:foreign_key].id.stringify %}
       {% setter = @type.methods.find { |candidate| candidate.name.stringify == "#{assoc_name.id}=" } %}
 
       # Why the submitted attributes of a missing parent changed nothing. Each
@@ -234,6 +330,11 @@ module Grant::NestedAttributes
       @[JSON::Field(ignore: true)]
       @[YAML::Field(ignore: true)]
       @_{{assoc_name.id}}_nested_parent_saved_key : Grant::Columns::Type = nil
+
+      # The link that a submission changed, until the caller gives another one.
+      @[JSON::Field(ignore: true)]
+      @[YAML::Field(ignore: true)]
+      @_{{assoc_name.id}}_nested_link : Grant::NestedAttributes::SubmittedLink?
 
       # The parent that took submitted attributes last. It is saved also when
       # the association was declared with `autosave: false`.
@@ -267,6 +368,149 @@ module Grant::NestedAttributes
         previous_def
       end
 
+      {% for key_setter in @type.methods.select { |candidate| candidate.name.stringify == "#{foreign_key.id}=" && candidate.args.size == 1 } %}
+        {% key_type = key_setter.args.first.restriction %}
+        # A key given this way, `nil` too, is the caller's own link. The parent
+        # setter gives its key this way as well. An app's own setter may have no type.
+        def {{foreign_key.id}}=(value{% if key_type %} : {{key_type}}{% end %}){% unless key_setter.free_vars.empty? %} forall {{key_setter.free_vars.splat}}{% end %}
+          @_{{assoc_name.id}}_nested_link = nil
+          previous_def
+        end
+      {% end %}
+
+      # Forgets the loaded parent. A submitted one is dropped, and this record
+      # has the link of before the submission again.
+      def reset_association(name : String | Symbol) : Nil
+        {% if @type.methods.any? { |candidate| candidate.name == "reset_association" } %}
+          previous_def
+        {% else %}
+          super
+        {% end %}
+        _drop_nested_{{assoc_name.id}} if name.to_s == {{ assoc_name.stringify }}
+      end
+
+      # Forgets every loaded record, and drops a submitted parent as
+      # `reset_association` does.
+      def clear_loaded_associations
+        {% if @type.methods.any? { |candidate| candidate.name == "clear_loaded_associations" } %}
+          previous_def
+        {% else %}
+          super
+        {% end %}
+        _drop_nested_{{assoc_name.id}}
+      end
+
+      private def _drop_nested_{{assoc_name.id}} : Nil
+        return unless @_{{assoc_name.id}}_nested_link || @_{{assoc_name.id}}_nested_parent
+        # The error of a missing parent stays until the caller gives one.
+        @_nested_attributes_data.try(&.delete({{ assoc_name.stringify }})) unless @_{{assoc_name.id}}_nested_parent_error
+        _give_back_nested_{{assoc_name.id}}_link(self)
+        @_{{assoc_name.id}}_nested_parent.try(&._grant_drop_unsaved_edits)
+        @_{{assoc_name.id}}_nested_parent = nil
+        @_{{assoc_name.id}}_nested_link = Grant::NestedAttributes::SubmittedLink.new(:dropped)
+      end
+
+      private def _give_back_nested_{{assoc_name.id}}_link(record : Grant::Base) : Nil
+        return unless link = @_{{assoc_name.id}}_nested_link
+        return unless Grant::NestedAttributes::Ownership.gives_back?(link.link, read_attribute({{ foreign_key }}) == link.key_submitted)
+        record.write_attribute({{ foreign_key }}, link.key_before) if record.has_attribute?({{ foreign_key }})
+      end
+
+      # :nodoc:
+      def _give_back_nested_links(copy : Grant::Base) : Nil
+        {% if @type.methods.any? { |candidate| candidate.name == "_give_back_nested_links" } %}
+          previous_def
+        {% else %}
+          super
+        {% end %}
+        _give_back_nested_{{assoc_name.id}}_link(copy)
+      end
+
+      # :nodoc:
+      def _leave_submissions_to_original : Nil
+        {% if @type.methods.any? { |candidate| candidate.name == "_leave_submissions_to_original" } %}
+          previous_def
+        {% else %}
+          super
+        {% end %}
+        submitted = @_{{assoc_name.id}}_nested_parent
+        # The copy reads its parent again instead of sharing the submitted edit.
+        loaded_associations.delete({{ assoc_name.stringify }}) if Grant::NestedAttributes.unsaved_parent?(submitted, _autosave_record_{{assoc_name.id}})
+        @_{{assoc_name.id}}_nested_parent = nil
+        @_{{assoc_name.id}}_nested_parent_error = nil
+        @_{{assoc_name.id}}_nested_link = nil
+      end
+
+      private def _nested_dropped?(name : String) : Bool
+        return true if name == {{ assoc_name.stringify }} && @_{{assoc_name.id}}_nested_link.try(&.link.dropped?)
+        {% if @type.methods.any? { |candidate| candidate.name == "_nested_dropped?" } %}
+          previous_def
+        {% else %}
+          super
+        {% end %}
+      end
+
+      private def _nested_before_snapshot : Nil
+        {% if @type.methods.any? { |candidate| candidate.name == "_nested_before_snapshot" } %}
+          previous_def
+        {% else %}
+          super
+        {% end %}
+        {% if options[:update_only] %}
+          _find_nested_{{assoc_name.id}}_again if new_record? && @_{{assoc_name.id}}_nested_parent_error == Grant::NestedAttributes::NOTHING_TO_UPDATE
+        {% end %}
+        link = @_{{assoc_name.id}}_nested_link
+        return unless link && link.link.waiting?
+        _enlist_nested_{{assoc_name.id}}(link, @_{{assoc_name.id}}_nested_parent)
+      end
+
+      # Enlisted before the snapshot, so it runs once the columns are back. A
+      # method of its own: a save without a submission allocates no closure.
+      private def _enlist_nested_{{assoc_name.id}}(link : Grant::NestedAttributes::SubmittedLink, parent : {{target_class.id}}?) : Nil
+        Grant::Transaction.enlist_record_rollback_action(Proc(Nil).new { _settle_nested_{{assoc_name.id}}(link, parent) })
+      end
+
+      {% if options[:update_only] %}
+        # A stored owner had no parent to update. A rollback made the owner new
+        # again, and a new owner gets the parent (#759).
+        private def _find_nested_{{assoc_name.id}}_again : Nil
+          _forget_nested_{{assoc_name.id}}_error_if_replaced
+          return unless @_{{assoc_name.id}}_nested_parent_error
+          entry = @_nested_attributes_data.try(&.[{{ assoc_name.stringify }}]?).try(&.first?)
+          assign_nested_{{assoc_name.id}}_parent(entry.attributes) if entry
+        end
+      {% end %}
+
+      # Settles the link after a rollback: *before* and *parent* are what this
+      # record had when the save began.
+      private def _settle_nested_{{assoc_name.id}}(before : Grant::NestedAttributes::SubmittedLink, parent : {{target_class.id}}?) : Nil
+        now = @_{{assoc_name.id}}_nested_link.try(&.link) || Grant::NestedAttributes::Ownership::Link::Caller
+        loaded = association_loaded?({{ assoc_name.stringify }})
+        held = _autosave_record_{{assoc_name.id}}
+        # A parent that was read again and edited stands for the submitted one.
+        # Without a stored row there is nothing to read again.
+        row = before.parent_row
+        read_again = held && parent && row && !parent.same?(held) && !held._grant_edits.empty? && held.primary_key_value == row
+        holds_submitted = !parent.nil? && (read_again || parent.same?(held))
+        case Grant::NestedAttributes::Ownership.after_rollback(now, holds_submitted, loaded)
+        in .submission?
+          if read_again && parent && held
+            parent._grant_take_edits(held)
+            self.{{assoc_name.id}} = parent
+            @_{{assoc_name.id}}_nested_parent = parent
+            # The edits may have given the parent another key.
+            before.key_submitted = read_attribute({{ foreign_key }})
+          end
+          @_{{assoc_name.id}}_nested_link = before
+        in .before?
+          loaded_associations.delete({{ assoc_name.stringify }})
+          write_attribute({{ foreign_key }}, before.key_before)
+          @_{{assoc_name.id}}_nested_link = before.with(:dropped)
+        in .given?
+          self.{{assoc_name.id}} = held
+        end
+      end
+
       # Forgets the submitted attributes, the parent that took them and the
       # error of a parent they did not find.
       #
@@ -278,6 +522,10 @@ module Grant::NestedAttributes
           super
         {% end %}
         @_nested_attributes_data.try(&.delete({{ assoc_name.stringify }}))
+        if @_{{assoc_name.id}}_nested_link || @_{{assoc_name.id}}_nested_parent
+          @_{{assoc_name.id}}_nested_link = Grant::NestedAttributes::SubmittedLink.new(:dropped)
+        end
+        @_{{assoc_name.id}}_nested_parent.try(&._grant_drop_unsaved_edits)
         @_{{assoc_name.id}}_nested_parent = nil
         @_{{assoc_name.id}}_nested_parent_error = nil
       end
@@ -286,7 +534,13 @@ module Grant::NestedAttributes
       # What is new before it came from the caller.
       private def _autosave_before_save_{{assoc_name.id}} : Nil
         _forget_nested_{{assoc_name.id}}_error_if_replaced
+        link = @_{{assoc_name.id}}_nested_link
         previous_def
+        if link
+          # A rollback finds an edit of the row by its primary key, also after a reset.
+          link.parent_row = @_{{assoc_name.id}}_nested_parent.try(&.primary_key_value.as(Grant::Columns::Type)) if link.link.waiting?
+          @_{{assoc_name.id}}_nested_link = link.with(Grant::NestedAttributes::Ownership.after_save(link.link))
+        end
         @_{{assoc_name.id}}_nested_parent_saved_key = read_attribute({{ relationship[:foreign_key].id.stringify }})
       end
 
@@ -323,12 +577,16 @@ module Grant::NestedAttributes
         id = nil if id.nil? || (id.is_a?(String) && id.blank?)
         assignable = {} of String => Grant::Columns::Type
         attrs.each { |key, value| assignable[key] = value unless key == "id" || key == "_destroy" }
+        link = @_{{assoc_name.id}}_nested_link
+        key_before = read_attribute({{ foreign_key }})
+        key_before = link.key_before if link && Grant::NestedAttributes::Ownership.gives_back?(link.link, key_before == link.key_submitted)
+        displaced = false
 
         current = self.{{assoc_name.id}}
         if current && current.destroyed?
           # A parent that an earlier save destroyed is gone. The foreign key
           # may name another one by now.
-          reset_association({{ assoc_name.stringify }})
+          loaded_associations.delete({{ assoc_name.stringify }})
           current = read_attribute({{ relationship[:foreign_key].id.stringify }}).nil? ? nil : self.{{assoc_name.id}}
         end
         if current && (update_only || (id && current.primary_key_value.to_s == id.to_s))
@@ -336,11 +594,12 @@ module Grant::NestedAttributes
           @_{{assoc_name.id}}_nested_parent = current
           if destroy_requested && current.new_record?
             self.{{assoc_name.id}} = nil
+            displaced = true
           elsif destroy_requested
             current.mark_for_destruction
           else
             current.reset_destruction
-            current.set_attributes(assignable)
+            current._grant_submit(assignable)
           end
         elsif id
           raise Grant::RecordNotFound.new("Couldn't find {{ target_class.id }} with #{{{ target_class.id }}.primary_name}=#{id} for #{self.class.name} with #{self.class.primary_name}=#{primary_key_value}")
@@ -349,14 +608,28 @@ module Grant::NestedAttributes
           parent.set_attributes(assignable)
           self.{{assoc_name.id}} = parent
           @_{{assoc_name.id}}_nested_parent = parent
+          displaced = true
         elsif update_only || attrs.has_key?("id")
-          @_{{assoc_name.id}}_nested_parent_error = destroy_requested ? "Nested record is not associated with this record" : "Associated record not found for update_only nested attributes"
+          @_{{assoc_name.id}}_nested_parent_error = destroy_requested ? "Nested record is not associated with this record" : Grant::NestedAttributes::NOTHING_TO_UPDATE
           foreign_key = read_attribute({{ relationship[:foreign_key].id.stringify }})
           @_{{assoc_name.id}}_nested_parent_key = foreign_key
           @_{{assoc_name.id}}_nested_parent_saved_key = foreign_key
         end
+        now = Grant::NestedAttributes::Ownership.after_submission(link.try(&.link) || Grant::NestedAttributes::Ownership::Link::Caller, displaced)
+        @_{{assoc_name.id}}_nested_link = now.caller? ? nil : Grant::NestedAttributes::SubmittedLink.new(now, key_before, read_attribute({{ foreign_key }}))
       end
     {% elsif assoc_type == :has_many || assoc_type == :has_one %}
+      {% if options[:update_only] %}
+        private def _nested_before_snapshot : Nil
+          {% if @type.methods.any? { |candidate| candidate.name == "_nested_before_snapshot" } %}
+            previous_def
+          {% else %}
+            super
+          {% end %}
+          @_nested_attributes_data.try(&.[{{ assoc_name.stringify }}]?).try(&.each(&.give_to_new_owner)) if new_record?
+        end
+      {% end %}
+
       # Resolves the submitted ids with one IN query (or the loaded records) and
       # raises `Grant::RecordNotFound` for an id outside this association.
       protected def load_nested_{{ assoc_name.id }}_records(list : Array(Grant::NestedAttributes::Entry), assigning : Bool = false) : Hash(String, {{ target_class.id }})
@@ -380,12 +653,19 @@ module Grant::NestedAttributes
                     [] of {{target_class.id}}
                   end
         {% end %}
+        # A loaded member may be one whose row a rollback took back.
+        if !assigning && !found.empty? && association_loaded?({{ assoc_name.stringify }}) && list.any?(&.may_have_lost_row?)
+          loaded_keys = found.map(&.primary_key_value.as(Grant::Columns::Type))
+          stored = Grant::AssociationLoader.where_in({{target_class.id}}.unscoped, {{target_class.id}}.primary_name, loaded_keys).select
+          stored_keys = stored.map(&.primary_key_value.to_s)
+          found = found.select { |record| stored_keys.includes?(record.primary_key_value.to_s) }
+        end
         by_id = {} of String => {{target_class.id}}
         # A query already returns private records. A loaded member belongs to
         # the app and to autosave, including after a refused nested write.
         isolated = !assigning && association_loaded?({{ assoc_name.stringify }})
         found.each do |record|
-          member = isolated ? record.clone : record
+          member = isolated ? record._working_copy : record
           {% if assoc_type == :has_one %}
             # Singular ID updates historically used the persisted fields.
             member.restore_attributes if isolated && member.changed?
@@ -419,9 +699,16 @@ module Grant::NestedAttributes
                               when Int32, Int64 then destroy_value == 1
                               else                   false
                               end
-          next if {{options[:allow_destroy] || false}} && destroy_requested
-
+          destroys = {{options[:allow_destroy] || false}} && destroy_requested
           submitted_id = attrs["id"]?
+          # The row went with a rollback. Nothing is stored in its place, so
+          # the save says so instead of answering true.
+          if submitted_id && entry.may_have_lost_row? && !resolved.has_key?(submitted_id.to_s)
+            owner.errors << Grant::Error.new("{{ assoc_name.id }}", Grant::NestedAttributes.missing_member(submitted_id, destroys))
+            nested_valid = false
+          end
+          next if destroys
+
           nested_record = if submitted_id
                             # The write reports an absent member once, alongside sibling errors.
                             resolved[submitted_id.to_s]? || next
@@ -469,7 +756,7 @@ module Grant::NestedAttributes
       unless message = @_{{ assoc_name.id }}_nested_parent_error
         if entries = _nested_attributes_data[{{ assoc_name.stringify }}]?
           state = Grant::Transaction.current_state_for?({{ target_class }}.transaction_adapter)
-          entries.each { |entry| entry.mark_stored(state.try(&.list_of_record_rollback_actions)) }
+          entries.each { |entry| mark_nested_entry({{ assoc_name.stringify }}, entry, state) }
         end
         finish_nested_submission unless _grant_nested_saves_enabled?
         return true
@@ -484,9 +771,9 @@ module Grant::NestedAttributes
     private def first_nested_{{assoc_name.id}} : {{target_class.id}}?
       association = self.{{assoc_name.id}}
       if association.responds_to?(:all)
-        association.all.to_a.first?.try(&.clone)
+        association.all.to_a.first?.try(&._working_copy)
       elsif record = association
-        record.clone unless record.new_record?
+        record._working_copy unless record.new_record?
       end
     end
 
@@ -516,10 +803,10 @@ module Grant::NestedAttributes
         prefix = indexed ? "{{ assoc_name.id }}[#{position}]" : "{{ assoc_name.id }}"
         begin
           if config[:allow_destroy] && should_destroy?(attr_hash)
-            # Handle destroy
+            removes_current = Grant::NestedAttributes::Ownership.removes_current?(config[:update_only], entry.continues?)
             record = if id = attr_hash["id"]?
                        resolved[id.to_s]?
-                     elsif config[:update_only]
+                     elsif removes_current
                        first_nested_{{assoc_name.id}}
                      end
 
@@ -527,6 +814,7 @@ module Grant::NestedAttributes
                 record.mark_for_destruction
                 record.errors.clear
                 if record.destroy
+                  entry.took_away(record.primary_key_value)
                   changed_association = true
                 else
                   record.errors.each do |error|
@@ -534,13 +822,13 @@ module Grant::NestedAttributes
                   end
                   success = false
                 end
-            elsif attr_hash.has_key?("id") || config[:update_only]
-              self.errors << Grant::Error.new("{{ assoc_name.id }}", "Nested record is not associated with this record")
+            elsif attr_hash.has_key?("id") || removes_current
+              self.errors << Grant::Error.new("{{ assoc_name.id }}", Grant::NestedAttributes.missing_member(id, destroys: true))
               success = false
             end
           else
             id = attr_hash["id"]?
-            updating = config[:update_only] && !@_{{ assoc_name.id }}_nested_owner_was_new
+            updating = Grant::NestedAttributes::Ownership.updates_only?(config[:update_only], entry.for_new_owner?)
             record = if id
                        resolved[id.to_s]?
                      elsif updating
@@ -553,7 +841,8 @@ module Grant::NestedAttributes
               if record.new_record? && (assoc_type == :has_many || assoc_type == :has_one) && self.id
                 record.set_attributes({foreign_key_name => self.id.to_s})
               end
-              if record.new_record? || record.changed?
+              creates = record.new_record?
+              if creates || record.changed?
                 if record.save
                   changed_association = true
                 else
@@ -563,8 +852,9 @@ module Grant::NestedAttributes
                   success = false
                 end
               end
+              entry.wrote(record.primary_key_value, creates) if success
             else
-              message = id ? "Record with id #{id} is not associated with this record" : "Associated record not found for update_only nested attributes"
+              message = id ? Grant::NestedAttributes.missing_member(id, destroys: false) : Grant::NestedAttributes::NOTHING_TO_UPDATE
               self.errors << Grant::Error.new("{{ assoc_name.id }}", message)
               success = false
             end
@@ -580,7 +870,7 @@ module Grant::NestedAttributes
         end
         if success
           state = Grant::Transaction.current_state_for?({{ target_class }}.transaction_adapter)
-          entry.mark_stored(state.try(&.list_of_record_rollback_actions))
+          mark_nested_entry({{ assoc_name.stringify }}, entry, state)
         else
           left += 1
         end
@@ -641,11 +931,47 @@ module Grant::NestedAttributes
     end
   end
 
-  # A rollback can still undo a completed association beside a refused one.
+  # Releases a form once all of it is stored.
   # collar: none, generated save callbacks finish the form. nested_attributes_spec.cr checks the last write and an empty replacement.
   private def finish_nested_submission : Nil
     submission = _nested_attributes_data
-    submission.clear if Entry.finished?(submission)
+    return if submission.empty? || !Entry.finished?(submission)
+    submission.each { |name, entries| enlist_nested_entry(name, nil) if entries.empty? }
+    submission.clear
+  end
+
+  # Marks an entry as stored. A rollback takes the mark back, and brings the
+  # entry back unless a newer list has taken its place by then (#758).
+  # collar: none, generated saves call this helper. "a rollback" in submission_owner_spec.cr covers it.
+  private def mark_nested_entry(name : String, entry : Entry, state : Grant::Transaction::TransactionState?) : Nil
+    return if entry.stored?
+    entry.mark_stored(state.try(&.list_of_record_rollback_actions))
+    enlist_nested_entry(name, entry)
+  end
+
+  # Prepares a stored entry, or an empty list, for a rollback of the open transaction.
+  # collar: none, the two methods above alone call it. "a rollback" in submission_owner_spec.cr covers it.
+  private def enlist_nested_entry(name : String, entry : Entry?) : Nil
+    return unless Grant::Transaction.in_explicit_transaction?
+    @_grant_submitted_state.try(&.forget_returned)
+    Grant::Transaction.enlist_record_rollback_action(Proc(Nil).new { return_nested_entry(name, entry) })
+  end
+
+  # Prepares a submitted list for a rollback of the open transaction: the rows
+  # that it names may be gone then.
+  # collar: none, the generated setter alone calls it. "an edit of a child that is gone" in submission_owner_spec.cr covers it.
+  private def _enlist_named_children(entries : Array(Entry)) : Nil
+    return unless entries.any?(&.target.named?)
+    Grant::Transaction.enlist_record_rollback_action(Proc(Nil).new { entries.each(&.suspect_lost_row) })
+  end
+
+  # Brings a stored entry back, except for one that was replaced or dropped since.
+  # collar: none, a rollback alone calls it. "a rollback" in submission_owner_spec.cr covers it.
+  private def return_nested_entry(name : String, entry : Entry?) : Nil
+    return if _nested_dropped?(name)
+    state = @_grant_submitted_state ||= SubmittedState.new
+    submission = _nested_attributes_data
+    submission[name] = Entry.joined(state.return_to_owner(name, entry, submission[name]?))
   end
 
   private def pending_nested_attributes(entries : Array(Entry)) : Array(Hash(String, Grant::Columns::Type))?

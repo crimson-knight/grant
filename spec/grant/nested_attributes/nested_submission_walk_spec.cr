@@ -11,7 +11,7 @@ require "../../spec_helper"
     RULE_ONCE     = "attributes that a save stored are not stored again"
     RULE_REPORTED = "attributes that ended in an error are tried and reported again, with their position in the submission"
     RULE_LEFT     = "a save leaves only the attributes that are not stored"
-    RULE_ROLLBACK = "a rollback clears new marks on submissions still pending"
+    RULE_ROLLBACK = "a rollback clears new marks, and brings a finished form back unless a newer one took its place"
 
     RULE_TARGET = "a replacement writes only its submitted ID"
     RULE_MEMBER = "a retry uses the current members and values"
@@ -217,7 +217,10 @@ require "../../spec_helper"
             end
           end
         end
-        @submission.clear if Progress.finished?(@submission)
+        return unless Progress.finished?(@submission)
+        finished = @submission.dup
+        @undo << Proc(Nil).new { finished.each { |association, marks| @submission[association] ||= marks } }
+        @submission.clear
       end
 
       def begin_transaction : Nil
@@ -236,6 +239,7 @@ require "../../spec_helper"
     class Witness
       getter inputs = {} of String => Array(Entry)
       @written = Set({String, UInt32}).new
+      @released = {} of String => Array(Entry)
       @snapshot : {Hash(String, Array(Entry)), Set({String, UInt32}), Bool}?
       @deleted = false
 
@@ -249,6 +253,7 @@ require "../../spec_helper"
       end
 
       def begin_transaction : Nil
+        @released = {} of String => Array(Entry)
         @snapshot = {inputs.dup, @written.dup, @deleted}
       end
 
@@ -256,6 +261,13 @@ require "../../spec_helper"
         snapshot = @snapshot
         raise "missing witness snapshot" unless snapshot
         previous, written, @deleted = snapshot
+        @released.each do |association, entries|
+          next if inputs.has_key?(association)
+          # What an earlier save stored for good needs no place in the form.
+          kept = previous[association]?.same?(entries)
+          returned = entries.reject { |entry| kept && written.includes?({association, entry.position}) }
+          inputs[association] = returned unless returned.empty?
+        end
         @written = written.select! { |position| inputs[position[0]]?.try(&.same?(previous[position[0]]?)) || false }
         @snapshot = nil
       end
@@ -287,9 +299,10 @@ require "../../spec_helper"
         end
       end
 
-      # Once released, the whole form stays released even if a later rollback
-      # removes its rows. A partial submission retains every original position.
+      # A finished form is released, and only a rollback of its rows brings them
+      # back. A partial submission retains every original position.
       def release : Nil
+        @released.merge!(inputs)
         inputs.clear
         @written.clear
       end
@@ -501,7 +514,7 @@ require "../../spec_helper"
       private def check_retained(walked : Case, moment : String, rule : String) : Nil
         retained = @owner.@_nested_attributes_data || {} of String => Array(Progress)
         inputs = @witness.inputs
-        differ(walked, rule, "held associations #{moment}", retained.keys, inputs.keys) if retained.keys != inputs.keys
+        differ(walked, rule, "held associations #{moment}", retained.keys, inputs.keys) if retained.keys.sort! != inputs.keys.sort!
         inputs.each do |name, entries|
           actual = (retained[name]? || [] of Progress).map { |entry| {entry.position, entry.attributes} }
           wanted = entries.map { |entry| {entry.position, entry.attributes} }

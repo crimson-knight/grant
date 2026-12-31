@@ -130,6 +130,10 @@ attributes update the existing associated record even when the `id` is omitted.
 If no associated record exists, the parent receives an association error rather
 than silently dropping the submitted attributes.
 
+`update_only` looks at the owner at the moment of the save. A new owner gets the
+child; a stored owner without a child gets the error. An owner whose first save
+was rolled back is new again, so its next save creates the child.
+
 ### reject_if
 
 Rejects nested attributes based on conditions:
@@ -229,7 +233,7 @@ end
 
 3. When `enable_nested_saves` is called, it sets up an `after_save` callback. A `belongs_to` parent does not wait for it: the parent is saved before the record, with or without `enable_nested_saves`. With `autosave: false` on the association, only a parent that took nested attributes is saved. Any other parent is treated as if there were no `accepts_nested_attributes_for`.
 
-   Attributes for a `belongs_to` parent that the record does not have are reported as an error on the record by every save (with `enable_nested_saves`). That ends when the record gets another parent (through `publisher=` or a new value of the foreign key), when attributes are submitted again, and with `reload`. Reading the parent again with `reload_publisher` or `reset_publisher` changes nothing about it. `reload` also discards the attributes submitted for the parent, and so do `lock!`, `reload_with_lock` and `with_lock`.
+   Attributes for a `belongs_to` parent that the record does not have are reported as an error on the record by every save (with `enable_nested_saves`). That ends when the record gets another parent (through `publisher=` or a new value of the foreign key), when attributes are submitted again, and with `reload`. Reading the parent again with `reload_publisher` or `reset_publisher` leaves that error in place. `reload` also discards the attributes submitted for the parent, and so do `lock!`, `reload_with_lock` and `with_lock`.
 
 4. After the parent record saves successfully, the callback processes all nested attributes:
    - Creates new records (unless `update_only: true`)
@@ -240,7 +244,7 @@ end
 
 6. A retry skips entries already stored. If the first post succeeds and the next two fail, `posts_nested_attributes` and `nested_attributes_data["posts"]` return copies of just those two attribute hashes in order. Their errors still use positions 1 and 2. Once all posts succeed, the first reader returns `nil` and the second hash omits `"posts"`. The submission copies mutable values, including arrays and byte buffers, on input and again for each reader and child. Editing any of these copies leaves the pending work unchanged. Use `posts_attributes=` to replace the pending posts. Include the IDs of stored posts you intend to update.
 
-7. A new child receives the saved owner's key before validation. If a transaction rolls back while a submission is still pending, its entries written in that transaction become eligible again. For example, if an article succeeds and its cover fails, a commit leaves just the cover pending. A rollback or savepoint rollback makes both pending. The owner releases the submission when every association succeeds. A later rollback of a fully completed form does not restore that form. A replacement submission keeps its own progress.
+7. A new child receives the saved owner's key before validation. If a transaction rolls back while a submission is still pending, its entries written in that transaction become eligible again. For example, if an article succeeds and its cover fails, a commit leaves just the cover pending. A rollback or savepoint rollback makes both pending. The owner releases the submission when every association succeeds, and a rollback of that save brings it back. A replacement submission keeps its own progress. See [Who a submitted record belongs to](#who-a-submitted-record-belongs-to).
 
 8. An empty list cancels pending child entries for a `has_many` or `has_one` association. If an ID check raises `Grant::RecordNotFound`, the previous child submission stays pending. A child callback that refuses an update adds its error to the owner. Check the owner's errors after saving, then correct the problem and save again.
 
@@ -261,6 +265,59 @@ book.publisher_attributes = {id: publisher.id, city: "X"}
 book.save!
 publisher.reload
 # publisher.name == "Typo" and publisher.city == "X"
+```
+
+### Who a submitted record belongs to
+
+Whatever a form submitted is stored exactly once, under the record it was
+submitted to, or the save says why not. A link that was not submitted anew stays
+as it was.
+
+- **`reset_`**: `reset_pub` drops the submitted publisher and gives the book back
+  the link it had before the submission. A link the caller set after the
+  submission stays as the caller set it. A book without a publisher still has
+  none. `reload_pub`, `reset_association(:pub)`, `reload_association(:pub)` and
+  `clear_loaded_associations` do the same. Once the book is saved, the submitted
+  publisher is its link, and a reset keeps it. For `has_many` and `has_one`,
+  `reset_notes` only forgets the loaded notes; submit `[]` to take back the
+  submitted ones.
+- **A rollback**: after a rollback, the next save stores the newest submitted
+  edit, once. It holds for an edit that was only submitted, for one that was
+  saved before the rollback, and for a savepoint. It also holds for submitted
+  children: a list that was stored and rolled back waits for the next save again,
+  unless you submitted another list, or `[]`, since. A list that edits, by its
+  `id`, a child that an earlier list created in that transaction replaces
+  nothing: the child gets the fields of all its edits, a removed child is not
+  stored, and what you submitted since that child waits too. An edit whose child
+  was not submitted and is gone after the rollback makes `save` return `false`,
+  with the reason in `errors`.
+- **`dup` and `clone`**: a submission belongs to the record it was given to.
+  `dup` and `clone` start with an empty list of submitted records; the original
+  keeps its own. Saving, replacing or emptying one list leaves the other as it
+  was. The copy of a book with a submitted publisher has the link of before the
+  submission.
+
+```crystal
+book.pub_attributes = {name: "Other"}
+copy = book.dup
+book.reset_pub
+book.save! # the book still has its first publisher, and so does the copy
+
+Book.transaction do
+  book.pub_attributes = {name: "First"}
+  book.save!
+  book.pub_attributes = {id: book.pub_id, name: "Second"}
+  raise Grant::Transaction::Rollback.new
+end
+book.save! # stores one new publisher, "Second"
+
+Book.transaction do
+  book.notes_attributes = [{text: "One"}, {text: "Two"}]
+  book.save!
+  book.notes_attributes = {id: book.notes.first!.id, text: "Edited"}
+  raise Grant::Transaction::Rollback.new
+end
+book.save! # stores two new notes, "Edited" and "Two"
 ```
 
 ## Limitations

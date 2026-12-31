@@ -412,6 +412,7 @@ module Grant::STI
 
     # Copies all column attributes (preserving nil and false), dirty-tracking
     # state, and lifecycle flags from `self` to `target`.
+    # collar: none, becomes alone calls it. "when becomes makes another class of it" in submission_owner_spec.cr covers the links.
     protected def __sti_copy_state_to(target)
       # Allow the type column to be written during the copy.
       target._sti_type_mutable = true
@@ -433,6 +434,8 @@ module Grant::STI
       # tracking hashes itself.
       ensure_dirty_tracking_initialized
       target.__sti_copy_dirty_from(@original_attributes, @changed_attributes, @previous_changes)
+      # What was submitted to this record stays here; the target has the links of before.
+      _give_back_nested_links(target)
     end
 
     # :nodoc: setter for the destroyed flag (no public setter exists).

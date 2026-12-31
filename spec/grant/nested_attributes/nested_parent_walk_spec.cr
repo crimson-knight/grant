@@ -4,7 +4,7 @@ require "../../spec_helper"
 #
 # Every combination of the options runs on an in-memory SQLite database. From
 # each way to start, the walk tries a submission, an empty list, a parent given,
-# taken away, marked, or read again, a new foreign key, `reload` and a save. It
+# taken away, marked, or read again, a new foreign key, `reload`, a copy and a save. It
 # goes on from each state it has not seen, until there is no new one. `Expected`
 # says what must be there; it knows the rules and nothing of Grant.
 module NestedParentWalk
@@ -146,6 +146,9 @@ end
       ResetParent
       # `mark_for_destruction` on the stored parent in memory
       MarkParent
+      # `dup` and `clone`: the record itself stays as it was
+      Dup
+      Clone
     end
 
     alias Move = Submission | GivenParent | Step
@@ -174,6 +177,8 @@ end
     RULE_FOREIGN   = "an id that is not the parent's raises Grant::RecordNotFound and changes nothing"
     RULE_WAITS     = "only a save stores anything"
     RULE_LEFT      = "with autosave: false, a parent that took no submitted attributes is treated as if there were no nested attributes"
+    RULE_BEFORE    = "a dropped submission leaves the link of before it"
+    RULE_COPY      = "a copy has the link of before the submission and no submitted attributes"
     RULE_SAME      = "save answers the same with and without enable_nested_saves"
 
     # What a parent in memory decides about every later move.
@@ -182,7 +187,7 @@ end
     # What decides about every later move, see `Expected#state`.
     record State, stored : Bool, in_memory : Bool, parent : ParentState?, holds_a_destroyed_parent : Bool,
       has_a_key : Bool, linked : Bool, key_is_stored : Bool, key_is_the_parents : Bool, to_report : {String, String}?,
-      skipped : Bool
+      skipped : Bool, waits : Bool, has_a_link_before : Bool, link_before_is_stored : Bool
 
     # What must be there, told from the rules alone.
     class Expected
@@ -237,6 +242,10 @@ end
       # The record still holds the parent that a save destroyed, and its id.
       getter? holds_a_destroyed_parent : Bool = false
       @to_report : {String, String}? = nil
+      # A submission left the record without a key, and `@before` is the row
+      # that the key named until then.
+      getter? waits : Bool = false
+      @before : Row? = nil
 
       def initialize(@options : Options, @nested_saves : Bool, start : Start)
         @stored = start.record.stored?
@@ -269,6 +278,26 @@ end
         @key = parent.try(&.row)
         @holds_a_destroyed_parent = false
         @to_report = nil
+        @waits = false
+      end
+
+      # Holds what a submission left, a new parent or none, and remembers the
+      # link of before the first one.
+      private def hold_submitted(parent : Parent?) : Nil
+        before = waits? ? @before : @key
+        hold(parent)
+        @before = before
+        @waits = true
+      end
+
+      private def give_back_link : Nil
+        @key = @before if waits?
+        @waits = false
+      end
+
+      # The row that the key of a copy names.
+      def copied_key : Row?
+        waits? ? @before : @key
       end
 
       private def add_row : Row
@@ -284,7 +313,7 @@ end
           @holds_a_destroyed_parent || !parent.try(&.row).nil?
         elsif move.is_a?(Step)
           case move
-          in .empty_list?, .save?, .take_away?, .replace_key?, .reload_parent?, .reset_parent? then true
+          in .empty_list?, .save?, .take_away?, .replace_key?, .reload_parent?, .reset_parent?, .dup?, .clone? then true
           in .reload?                                                            then stored?
           in .reload_and_give_back?                                              then stored? && !parent.nil?
           in .mark_parent?                                                       then !held.try(&.row).nil?
@@ -305,6 +334,7 @@ end
       def replace_key : Nil
         @key = add_row
         @to_report = nil
+        @waits = false
       end
 
       def reload : Nil
@@ -313,6 +343,7 @@ end
         @holds_a_destroyed_parent = false
         @key = linked
         @to_report = nil
+        @waits = false
       end
 
       def reload_and_give_back : Nil
@@ -323,12 +354,14 @@ end
       end
 
       def reload_parent : Nil
+        give_back_link
         @held = @key.try { |row| Parent.new(row.name, row) }
         @in_memory = true
         @holds_a_destroyed_parent = false
       end
 
       def reset_parent : Nil
+        give_back_link
         @held = nil
         @in_memory = false
         @holds_a_destroyed_parent = false
@@ -362,15 +395,17 @@ end
         elsif @options.update_only && stored?
           @to_report = NOT_THERE
         else
-          hold(Parent.new(submission.name, submitted: true))
+          hold_submitted(Parent.new(submission.name, submitted: true))
         end
         true
       end
 
       private def change(parent : Parent, name : String, destroys : Bool) : Nil
-        return hold(nil) if destroys && parent.row.nil?
+        return hold_submitted(nil) if destroys && parent.row.nil?
 
+        waited = waits?
         hold(parent)
+        @waits = waited
         parent.submitted = true
         parent.leaves = destroys
         parent.name = name unless destroys
@@ -407,6 +442,7 @@ end
 
         @rule = RULE_ONE_ROW unless left_alone
         store(parent) if parent && !left_alone
+        @waits = false
         @linked = @key
         @stored = true
         if message = @to_report
@@ -447,7 +483,8 @@ end
         State.new(stored: stored?, in_memory: @in_memory, parent: @held.try(&.state),
           holds_a_destroyed_parent: @holds_a_destroyed_parent, has_a_key: !@key.nil?, linked: !linked.nil?,
           key_is_stored: @key.same?(linked), key_is_the_parents: @key.same?(@held.try(&.row)), to_report: @to_report,
-          skipped: skipped?)
+          skipped: skipped?, waits: waits?, has_a_link_before: waits? && !@before.nil?,
+          link_before_is_stored: waits? && @before.same?(linked))
       end
     end
 
@@ -469,7 +506,7 @@ end
 
       # Below 16,000 for the 24 combinations.
       getter states : UInt16 = 0_u16
-      # Two for each of the 31 moves from a state at most, up to 992,000.
+      # Two for each of the 33 moves from a state at most, up to 1,056,000.
       getter cases : UInt32 = 0_u32
       # A state rules out seven moves at most (four submissions, the mark and
       # both reloads), for two models: up to 224,000.
@@ -671,7 +708,25 @@ end
         in .mark_parent?
           expected.mark_parent
           @book.publisher.try(&.mark_for_destruction)
+        in .dup?
+          compare_copy(@book.dup)
+        in .clone?
+          compare_copy(@book.clone)
         end
+        return unless step.reset_parent? || step.reload_parent?
+        differ(RULE_BEFORE, "the link", key_name(@book).inspect, expected.copied_key.try(&.name).inspect) if key_name(@book) != expected.copied_key.try(&.name)
+      end
+
+      private def compare_copy(copy : T) : Nil
+        wanted = expected.copied_key.try(&.name)
+        differ(RULE_COPY, "the link", key_name(copy).inspect, wanted.inspect) if key_name(copy) != wanted
+        differ(RULE_COPY, "the submission", copy.nested_attributes_data.to_s, "none") unless copy.nested_attributes_data.empty?
+      end
+
+      # The name of the row that the foreign key in memory names.
+      private def key_name(book : T) : String?
+        key = book.publisher_id
+        @connection.query_one?("SELECT name FROM walk_publishers WHERE id = ?", key, as: String) if key
       end
 
       private def submit(submission : Submission) : Nil
@@ -848,7 +903,7 @@ end
         walk = NestedParentWalk::Walk.run
 
         walk.failures.should be_empty
-        {walk.states, walk.cases, walk.skipped}.should eq({7842_u16, 345_504_u32, 25_752_u32})
+        {walk.states, walk.cases, walk.skipped}.should eq({8454_u16, 393_936_u32, 31_368_u32})
       end
     end
   end
