@@ -10,7 +10,8 @@ module Grant::NestedAttributes
   #   has none.
   # * #758: after a rollback, the next save stores the newest submitted edit,
   #   once. It holds for an edit that was only submitted, for one that was saved
-  #   before the rollback, and for a savepoint.
+  #   before the rollback, and for a savepoint. A list that names a child of the
+  #   list before it continues that list; any other list replaces it.
   # * #759: `update_only` looks at the owner at the moment of the save. A new
   #   owner gets the child; a stored owner without a child still gets the
   #   present error.
@@ -79,11 +80,51 @@ module Grant::NestedAttributes
       update_only && !for_new_owner
     end
 
-    # True when a finished list that a rollback undid waits for the next save
-    # again (#758). A newer submission has taken its place, an empty one too.
+    # Which child of its owner a submitted entry stands for.
+    enum Target : UInt8
+      # A new one.
+      Another
+      # The one whose key was submitted.
+      Named
+      # The first one: `update_only` on a list.
+      First
+      # The one there is: `update_only` on a `has_one`.
+      Only
+    end
+
+    # The child that an entry stands for.
     # collar: none, internal decision over plain values. submission_owner_walk_spec.cr checks its every answer.
-    def self.waits_again?(newer : Bool, dropped : Bool) : Bool
-      !newer && !dropped
+    def self.target(names_a_key : Bool, update_only : Bool, one_child : Bool) : Target
+      return Target::Named if names_a_key
+      return Target::Another unless update_only
+      one_child ? Target::Only : Target::First
+    end
+
+    # What a rollback makes of a list whose rows it took back.
+    enum ListOutcome : UInt8
+      # The list waits for the next save again.
+      Waits
+      # It waits together with the newer list, which edits its children.
+      Continued
+      # The newer list, an empty one too, or a reset took its place.
+      Replaced
+    end
+
+    # What a rollback makes of a stored list (#758). *newer* tells that another
+    # list was submitted since, *names_its_child* that this one stands for a
+    # child of the stored list.
+    # collar: none, internal decision over plain values. submission_owner_walk_spec.cr checks its every answer.
+    def self.list_after_rollback(newer : Bool, dropped : Bool, names_its_child : Bool) : ListOutcome
+      return ListOutcome::Replaced if dropped
+      return ListOutcome::Waits unless newer
+      names_its_child ? ListOutcome::Continued : ListOutcome::Replaced
+    end
+
+    # True when `_destroy` without a key takes away the child that is there. A
+    # child that a rollback took back is gone already.
+    # collar: none, internal decision over plain values. submission_owner_walk_spec.cr checks its every answer.
+    def self.removes_current?(update_only : Bool, for_new_owner : Bool, continues : Bool) : Bool
+      update_only && !(for_new_owner && continues)
     end
   end
 

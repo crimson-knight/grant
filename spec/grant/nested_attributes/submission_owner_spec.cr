@@ -23,6 +23,7 @@ module SubmissionOwner
       column id : Int64, primary: true
       column book_id : Int64?
       column text : String?
+      column page : String?
       before_save :refuse
 
       class_property? refusing = false
@@ -37,6 +38,7 @@ module SubmissionOwner
       table submission_owner_covers
       column id : Int64, primary: true
       column color : String?
+      column size : String?
       belongs_to :book, class_name: Book, foreign_key: book_id : Int64?, optional: true
       before_save :refuse
 
@@ -71,6 +73,28 @@ module SubmissionOwner
       has_many :notes, class_name: Note, foreign_key: :book_id
       accepts_nested_attributes_for pub : Pub, update_only: true, allow_destroy: true
       accepts_nested_attributes_for notes : Note, update_only: true
+      enable_nested_saves
+    end
+
+    # A child whose key the application sets.
+    class Stamp < Grant::Base
+      connection {{ adapter_literal }}
+      table submission_owner_stamps
+      column code : String, primary: true, auto: false
+      column book_id : Int64?
+      column text : String?
+    end
+
+    # The same tables with a `has_one` that is replaced, not updated.
+    class Folder < Grant::Base
+      connection {{ adapter_literal }}
+      table submission_owner_books
+      column id : Int64, primary: true
+      column title : String?
+      has_one :cover, class_name: Cover, foreign_key: :book_id
+      has_many :stamps, class_name: Stamp, foreign_key: :book_id
+      accepts_nested_attributes_for cover : Cover, allow_destroy: true
+      accepts_nested_attributes_for stamps : Stamp, allow_destroy: true
       enable_nested_saves
     end
 
@@ -118,13 +142,13 @@ module SubmissionOwner
   NOT_FOUND = "Associated record not found for update_only nested attributes"
 
   def self.create_tables : Nil
-    {% for model in %w(Pub Note Cover Book Shelf Print) %}
+    {% for model in %w(Pub Note Cover Stamp Book Shelf Print) %}
       {{ model.id }}.migrator.drop_and_create
     {% end %}
   end
 
   def self.drop_tables : Nil
-    {% for model in %w(Pub Note Cover Book Shelf Print) %}
+    {% for model in %w(Pub Note Cover Stamp Book Shelf Print) %}
       {{ model.id }}.migrator.drop
     {% end %}
   end
@@ -152,7 +176,7 @@ module SubmissionOwner
     Note.where(book_id: book.id).order(id: :asc).to_a.map(&.text)
   end
 
-  def self.covers_of(book : Book) : Array(String?)
+  def self.covers_of(book : Book | Folder) : Array(String?)
     Cover.where(book_id: book.id).order(id: :asc).to_a.map(&.color)
   end
 end
@@ -469,6 +493,251 @@ describe "nested attributes: whose submission it is" do
       end
       SubmissionOwner.notes_of(book).should eq(["Old", "Gone"])
       book.save.should be_true
+      SubmissionOwner.notes_of(book).should eq(["New"])
+    end
+  end
+
+  describe "a rollback of a new child that was edited by its id" do
+    it "stores the child of a list with its newest edit, once" do
+      {true, false}.each do |saved|
+        book = SubmissionOwner.stored_book
+        SubmissionOwner.rolled_back do
+          book.notes_attributes = {text: "First", page: "1"}
+          book.save.should be_true
+          book.notes_attributes = {id: SubmissionOwner::Note.first!.id, text: "Second"}
+          book.save.should be_true if saved
+        end
+        book.notes_nested_attributes.should eq([{"text" => "Second", "page" => "1"}])
+        2.times { book.save.should be_true }
+        book.errors.should be_empty
+        SubmissionOwner::Note.where(book_id: book.id).to_a.map { |note| {note.text, note.page} }.should eq([{"Second", "1"}])
+        SubmissionOwner::Note.clear
+      end
+    end
+
+    it "stores the child of a has_one with its newest edit, once" do
+      {true, false}.each do |saved|
+        folder = SubmissionOwner::Folder.create!(title: "Folder")
+        SubmissionOwner.rolled_back do
+          folder.cover_attributes = {color: "Red", size: "A4"}
+          folder.save.should be_true
+          folder.cover_attributes = {id: folder.cover!.id, color: "Blue"}
+          folder.save.should be_true if saved
+        end
+        2.times { folder.save.should be_true }
+        folder.errors.should be_empty
+        SubmissionOwner::Cover.where(book_id: folder.id).to_a.map { |cover| {cover.color, cover.size} }.should eq([{"Blue", "A4"}])
+        SubmissionOwner::Cover.clear
+      end
+    end
+
+    it "does the same with update_only, with and without the id" do
+      Indexable.each_cartesian([[true, false], [true, false]]) do |(saved, with_id)|
+        book = SubmissionOwner::Book.new(title: "Book")
+        SubmissionOwner.rolled_back do
+          book.cover_attributes = {color: "Red", size: "A4"}
+          book.save.should be_true
+          book.cover_attributes = with_id ? {"id" => book.cover!.id, "color" => "Blue"} : {"color" => "Blue"}
+          book.save.should be_true if saved
+        end
+        2.times { book.save.should be_true }
+        book.errors.should be_empty
+        SubmissionOwner::Cover.where(book_id: book.id).to_a.map { |cover| {cover.color, cover.size} }.should eq([{"Blue", "A4"}])
+      end
+    end
+
+    it "edits the first child of a list with update_only" do
+      {true, false}.each do |saved|
+        leaflet = SubmissionOwner::Leaflet.new
+        SubmissionOwner.rolled_back do
+          leaflet.notes_attributes = [{text: "One", page: "1"}, {text: "Two", page: "2"}]
+          leaflet.save.should be_true
+          leaflet.notes_attributes = {text: "Edited"}
+          leaflet.save.should be_true if saved
+        end
+        leaflet.save.should be_true
+        leaflet.errors.should be_empty
+        SubmissionOwner::Note.where(book_id: leaflet.id).order(id: :asc).to_a.map { |note| {note.text, note.page} }.should eq([{"Edited", "1"}, {"Two", "2"}])
+      end
+    end
+
+    it "keeps the children beside it, the new ones and the edited ones" do
+      book = SubmissionOwner.stored_book
+      old = SubmissionOwner::Note.create!(book_id: book.id, text: "Old")
+      SubmissionOwner.rolled_back do
+        book.notes_attributes = [{"text" => "One"}, {"id" => old.id, "text" => "New"}, {"text" => "Two"}]
+        book.save.should be_true
+        two = SubmissionOwner::Note.find_by!(text: "Two")
+        book.notes_attributes = [{"text" => "Three"}, {"id" => two.id, "text" => "Second"}]
+      end
+      book.save.should be_true
+      book.errors.should be_empty
+      SubmissionOwner.notes_of(book).should eq(["New", "One", "Second", "Three"])
+    end
+
+    it "keeps every field of several edits, in one list and in several" do
+      book = SubmissionOwner.stored_book
+      SubmissionOwner.rolled_back do
+        book.notes_attributes = {text: "First"}
+        book.save.should be_true
+        id = SubmissionOwner::Note.first!.id
+        book.notes_attributes = [{"id" => id, "page" => "7"}, {"id" => id.to_s, "text" => "Second"}]
+        book.save.should be_true
+        book.notes_attributes = {id: id, text: "Third"}
+        book.save.should be_true
+        book.notes_attributes = {id: id, text: "Fourth"}
+      end
+      book.save.should be_true
+      SubmissionOwner::Note.all.to_a.map { |note| {note.text, note.page} }.should eq([{"Fourth", "7"}])
+    end
+
+    it "keeps both edits of a child that was there before" do
+      book = SubmissionOwner.stored_book
+      note = SubmissionOwner::Note.create!(book_id: book.id, text: "Old")
+      SubmissionOwner.rolled_back do
+        book.notes_attributes = {id: note.id, text: "New"}
+        book.save.should be_true
+        book.notes_attributes = {id: note.id, page: "7"}
+      end
+      book.save.should be_true
+      SubmissionOwner::Note.all.to_a.map { |stored| {stored.id, stored.text, stored.page} }.should eq([{note.id, "New", "7"}])
+    end
+
+    it "stores nothing for a child that was removed, and the children beside it" do
+      {true, false}.each do |saved|
+        book = SubmissionOwner.stored_book
+        folder = SubmissionOwner::Folder.create!(title: "Folder")
+        SubmissionOwner.rolled_back do
+          book.notes_attributes = [{text: "One"}, {text: "Two"}]
+          folder.cover_attributes = {color: "Red"}
+          book.save.should be_true
+          folder.save.should be_true
+          book.notes_attributes = {"id" => SubmissionOwner::Note.find_by!(text: "One").id, "_destroy" => true}
+          folder.cover_attributes = {"id" => folder.cover!.id, "_destroy" => "1"}
+          book.save.should be_true if saved
+          folder.save.should be_true if saved
+        end
+        {book, folder}.each do |owner|
+          owner.save.should be_true
+          owner.errors.should be_empty
+        end
+        SubmissionOwner.notes_of(book).should eq(["Two"])
+        SubmissionOwner.covers_of(folder).should be_empty
+      end
+    end
+
+    it "keeps the edit when only a savepoint rolls back, and when the transaction does too" do
+      {true, false}.each do |all|
+        book = SubmissionOwner.stored_book
+        SubmissionOwner::Book.transaction do
+          book.notes_attributes = {text: "First", page: "1"}
+          book.save.should be_true
+          SubmissionOwner.rolled_back(savepoint: true) do
+            book.notes_attributes = {id: SubmissionOwner::Note.where(book_id: book.id).first!.id, text: "Second"}
+            book.save.should be_true
+          end
+          SubmissionOwner.notes_of(book).should eq(["First"])
+          book.save.should be_true
+          SubmissionOwner.notes_of(book).should eq(["Second"])
+          raise Grant::Transaction::Rollback.new if all
+        end
+        2.times { book.save.should be_true }
+        SubmissionOwner::Note.where(book_id: book.id).to_a.map { |note| {note.text, note.page} }.should eq([{"Second", "1"}])
+      end
+    end
+
+    it "keeps a child whose key the application sets" do
+      folder = SubmissionOwner::Folder.create!(title: "Folder")
+      SubmissionOwner.rolled_back do
+        folder.stamps_attributes = {code: "A1", text: "First"}
+        folder.save.should be_true
+        folder.stamps_attributes = {id: "A1", text: "Second"}
+      end
+      2.times { folder.save.should be_true }
+      folder.errors.should be_empty
+      SubmissionOwner::Stamp.all.to_a.map { |stamp| {stamp.code, stamp.text} }.should eq([{"A1", "Second"}])
+    end
+
+    it "keeps the edit when the owner is read again, or its children, between the steps" do
+      {"reload", "read", "reset"}.each do |way|
+        book = SubmissionOwner.stored_book
+        SubmissionOwner.rolled_back do
+          book.notes_attributes = {text: "First"}
+          book.save.should be_true
+          case way
+          when "reload" then book.reload
+          when "read"   then book.notes.to_a.size.should eq(1)
+          else               book.reset_notes
+          end
+          book.notes_attributes = {id: SubmissionOwner::Note.where(book_id: book.id).first!.id, text: "Second"}
+          book.notes.to_a.size.should eq(1)
+        end
+        book.reload if way == "reload"
+        book.save.should be_true
+        SubmissionOwner.notes_of(book).should eq(["Second"])
+      end
+    end
+
+    it "keeps a list that was stored while another part of the form was refused" do
+      book = SubmissionOwner::Book.new(title: "Book")
+      SubmissionOwner::Cover.refusing = true
+      SubmissionOwner.rolled_back do
+        book.notes_attributes = [{text: "One"}, {text: "Two"}]
+        book.cover_attributes = {color: "Red"}
+        book.save.should be_true
+        book.errors.size.should eq(1)
+        book.notes_attributes = {id: SubmissionOwner::Note.find_by!(text: "One").id, text: "Second"}
+      end
+      SubmissionOwner::Cover.refusing = false
+      book.save.should be_true
+      SubmissionOwner.notes_of(book).should eq(["Second", "Two"])
+      SubmissionOwner.covers_of(book).should eq(["Red"])
+    end
+  end
+
+  describe "an edit of a child that is gone" do
+    it "makes the save answer false and say why, until another list is submitted" do
+      {({"text" => "Second"} of String => Grant::Columns::Type) => "Record with id %s is not associated with this record",
+       ({"_destroy" => true} of String => Grant::Columns::Type) => "Nested record is not associated with this record"}.each do |fields, message|
+        {true, false}.each do |loaded|
+          book = SubmissionOwner.stored_book
+          id = nil
+          SubmissionOwner.rolled_back do
+            id = SubmissionOwner::Note.create!(book_id: book.id, text: "By hand").id
+            book.notes.to_a if loaded
+            book.notes_attributes = fields.merge({"id" => id.as(Grant::Columns::Type)})
+          end
+          book.title = "Changed"
+          2.times do
+            book.save.should be_false
+            book.errors.map(&.to_s).should eq(["Notes #{message % id}"])
+          end
+          SubmissionOwner::Book.find!(book.id).title.should eq("Book")
+          book.notes_attributes = [] of Hash(String, String)
+          book.save.should be_true
+          SubmissionOwner::Note.count.should eq(0)
+        end
+      end
+    end
+
+    it "says the same for a has_one" do
+      folder = SubmissionOwner::Folder.create!(title: "Folder")
+      id = nil
+      SubmissionOwner.rolled_back do
+        id = SubmissionOwner::Cover.create!(book_id: folder.id, color: "By hand").id
+        folder.cover_attributes = {id: id, color: "Blue"}
+      end
+      folder.save.should be_false
+      folder.errors.map(&.message).should eq(["Record with id #{id} is not associated with this record"])
+    end
+
+    it "stores the edit of a child that a rollback left in place" do
+      book = SubmissionOwner.stored_book
+      note = SubmissionOwner::Note.create!(book_id: book.id, text: "Old")
+      book.notes.to_a
+      SubmissionOwner.rolled_back { book.notes_attributes = {id: note.id, text: "New"} }
+      book.save.should be_true
+      book.errors.should be_empty
       SubmissionOwner.notes_of(book).should eq(["New"])
     end
   end

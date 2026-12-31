@@ -285,7 +285,11 @@ as it was.
   edit, once. It holds for an edit that was only submitted, for one that was
   saved before the rollback, and for a savepoint. It also holds for submitted
   children: a list that was stored and rolled back waits for the next save again,
-  unless you submitted another list, or `[]`, since.
+  unless you submitted another list, or `[]`, since. A list that names a child of
+  the earlier one by its `id` edits that list instead of replacing it: the child
+  gets the fields of both, a removed child is not stored, and the other children
+  wait too. An edit whose child was not submitted and is gone after the rollback
+  makes `save` return `false`, with the reason in `errors`.
 - **`dup` and `clone`**: a submission belongs to the record it was given to.
   `dup` and `clone` start with an empty list of submitted records; the original
   keeps its own. Saving, replacing or emptying one list leaves the other as it
@@ -305,6 +309,14 @@ Book.transaction do
   raise Grant::Transaction::Rollback.new
 end
 book.save! # stores one new publisher, "Second"
+
+Book.transaction do
+  book.notes_attributes = [{text: "One"}, {text: "Two"}]
+  book.save!
+  book.notes_attributes = {id: book.notes.first!.id, text: "Edited"}
+  raise Grant::Transaction::Rollback.new
+end
+book.save! # stores two new notes, "Edited" and "Two"
 ```
 
 ## Limitations

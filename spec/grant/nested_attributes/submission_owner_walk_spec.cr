@@ -4,8 +4,10 @@ require "../../support/test_connection"
 # owner, and until when.
 #
 # From three ways to start, every order of the moves up to a length runs on a
-# real record: submissions, a reset, a parent given by the caller, saves,
-# transactions and savepoints that stay or roll back, copies. `Expected` is a
+# real record: submissions, edits and removals of a child by its id, a reset, a
+# parent given by the caller, saves, transactions and savepoints that stay or
+# roll back, copies. A second walk starts inside a transaction that has saved a
+# submission already, so it reaches the longer orders. `Expected` is a
 # plain list of who submitted what; it knows the four decisions and nothing of
 # Grant. The parent and the children are walked one after the other, because no
 # move of one reads what the other holds.
@@ -14,15 +16,16 @@ module SubmissionOwnerWalk
   # SQLite answers in memory, from a database of the walk's own. A server gets
   # the shorter walk, on the connection of the run.
   IN_MEMORY = {{ (env("CURRENT_ADAPTER") || "sqlite") == "sqlite" }}
-  # The most moves in a path.
-  LONGEST = IN_MEMORY ? 5 : 3
+  # The most moves in a path, and after a beginning that is given.
+  LONGEST       = IN_MEMORY ? 5_u32 : 3_u32
+  LONGEST_AFTER = IN_MEMORY ? 4_u32 : 2_u32
 
   RULE_LINK     = "#757: a dropped submission leaves the link of before it"
   RULE_NEWEST   = "#758: the newest submission is stored once, after a rollback too"
   RULE_OWNER    = "#759: update_only looks at the owner at the moment of the save"
   RULE_COPY     = "#760: a copy has no submission and the original keeps its own"
   NO_COVER      = "Associated record not found for update_only nested attributes"
-  MOST_FAILURES = 10
+  MOST_FAILURES = 10_u32
 
   class Pub < Grant::Base
     connection {{ (env("CURRENT_ADAPTER") || "sqlite") == "sqlite" ? "submission_owner_walk" : env("CURRENT_ADAPTER") }}
@@ -37,6 +40,8 @@ module SubmissionOwnerWalk
     column id : Int64, primary: true
     column book_id : Int64?
     column name : String?
+    # An edit by id leaves it out, so it shows whether the child kept it.
+    column origin : String?
   end
 
   class Cover < Grant::Base
@@ -45,6 +50,8 @@ module SubmissionOwnerWalk
     column id : Int64, primary: true
     column book_id : Int64?
     column name : String?
+    # An edit by id leaves it out, so it shows whether the child kept it.
+    column origin : String?
   end
 
   class Book < Grant::Base
@@ -55,8 +62,8 @@ module SubmissionOwnerWalk
     has_many :notes, class_name: Note, foreign_key: :book_id
     has_one :cover, class_name: Cover, foreign_key: :book_id
     accepts_nested_attributes_for pub : Pub
-    accepts_nested_attributes_for notes : Note
-    accepts_nested_attributes_for cover : Cover, update_only: true
+    accepts_nested_attributes_for notes : Note, allow_destroy: true
+    accepts_nested_attributes_for cover : Cover, update_only: true, allow_destroy: true
     enable_nested_saves
   end
 
@@ -74,7 +81,12 @@ module SubmissionOwnerWalk
     GivePub
     Notes
     NoNotes
+    # The last note of the book, by its id.
+    EditNote
+    DropNote
     Cover
+    # The cover that is there, by its id.
+    EditCover
     Save
     Dup
     Clone
@@ -83,26 +95,108 @@ module SubmissionOwnerWalk
     RollBack
   end
 
-  SHARED        = [Move::Save, Move::Dup, Move::Clone, Move::Begin, Move::Commit, Move::RollBack]
-  PARENT_MOVES  = [Move::NewPub, Move::EditPub, Move::ResetPub, Move::GivePub] + SHARED
-  CHILD_MOVES   = [Move::Notes, Move::NoNotes, Move::Cover] + SHARED
-  MOST_OPEN     = 2
+  SHARED       = [Move::Save, Move::Dup, Move::Clone, Move::Begin, Move::Commit, Move::RollBack]
+  PARENT_MOVES = [Move::NewPub, Move::EditPub, Move::ResetPub, Move::GivePub] + SHARED
+  CHILD_MOVES  = [Move::Notes, Move::NoNotes, Move::EditNote, Move::DropNote, Move::Cover, Move::EditCover] + SHARED
+  MOST_OPEN    = 2_u32
+  # The orders that the issues and the review of this change describe.
+  ISSUE_ORDERS = [
+    [Move::Begin, Move::NewPub, Move::Save, Move::EditPub, Move::RollBack],
+    [Move::Begin, Move::NewPub, Move::Save, Move::EditPub, Move::Save, Move::RollBack],
+    [Move::Begin, Move::Notes, Move::Save, Move::EditNote, Move::RollBack],
+    [Move::Begin, Move::Notes, Move::Save, Move::EditNote, Move::Save, Move::RollBack],
+    [Move::Begin, Move::Cover, Move::Save, Move::EditCover, Move::RollBack],
+    [Move::Begin, Move::Cover, Move::Save, Move::EditCover, Move::Save, Move::RollBack],
+  ]
   NO_SUBMISSION = {} of String => Array(Hash(String, Grant::Columns::Type))
 
   # One submitted record, and the row it became, if any.
   class Submitted
     getter name : String
-    property row : Int32?
+    property row : UInt32?
 
-    def initialize(@name : String, @row : Int32? = nil)
+    def initialize(@name : String, @row : UInt32? = nil)
     end
   end
 
+  # One child, whatever becomes of its row.
+  class Child
+    property row : UInt32?
+  end
+
+  # What a list says about one child: its fields, or that it goes. Without a
+  # child it is about the one that is there at the save.
+  class Item
+    getter name : String
+    getter? drops : Bool
+    property? done = false
+    property child : Child?
+    property origin : String?
+
+    def initialize(@name : String, @child : Child?, @origin : String? = nil, @drops : Bool = false)
+    end
+  end
+
+  alias List = Array(Item)
+  alias ChildRow = {UInt32, UInt32, String, String?}
+
   # Both tables of names and links, as a transaction would keep them.
-  record Tables, pubs : Hash(Int32, String), books : Hash(Int32, Int32?), notes : Array({Int32, Int32, String}),
-    covers : Array({Int32, Int32, String}) do
+  record Tables, pubs : Hash(UInt32, String), books : Hash(UInt32, UInt32?), notes : Array(ChildRow), covers : Array(ChildRow) do
     def copy : Tables
       Tables.new(pubs.dup, books.dup, notes.dup, covers.dup)
+    end
+  end
+
+  # What was submitted for one association with children: the list of now, and
+  # the lists that each open transaction has stored, oldest first.
+  class Submissions
+    property list = List.new
+    @stored = [] of Array(List)
+
+    def begin : Nil
+      @stored << [] of List
+    end
+
+    def commit : Nil
+      inner = @stored.pop
+      @stored.last?.try(&.concat(inner))
+    end
+
+    def note_stored : Nil
+      lists = @stored.last?
+      lists << list if lists && !list.empty? && list.all?(&.done?) && !lists.any?(&.same?(list))
+    end
+
+    # What was stored is submitted again. A list that is about a child of the
+    # one before it continues that one; any other list took its place.
+    def roll_back : Nil
+      lists = @stored.pop
+      lists.each(&.each(&.done = false))
+      lists.reverse_each do |earlier|
+        @list = join(earlier, list) unless earlier.same?(list)
+      end
+    end
+
+    private def join(earlier : List, newer : List) : List
+      return newer unless newer.any? { |item| about(item, earlier) }
+      joined = earlier.dup
+      newer.each do |item|
+        if child = about(item, earlier)
+          item.child = child
+          place = joined.index! { |other| other.child.same?(child) }
+          item.origin ||= joined[place].origin
+          joined[place] = item
+        else
+          joined << item
+        end
+      end
+      joined
+    end
+
+    private def about(item : Item, earlier : List) : Child?
+      child = item.child
+      return earlier.last.child unless child
+      child if earlier.any?(&.child.same?(child))
     end
   end
 
@@ -112,31 +206,31 @@ module SubmissionOwnerWalk
     getter tables : Tables
     getter? reports_no_cover = false
     # The links that the book had, the last one last.
-    @links : Array(Int32?)
+    @links : Array(UInt32?)
     # The publisher that was submitted last and was not dropped since.
     @pub : Submitted?
-    # The lists that were submitted last.
-    @notes = [] of Submitted
-    @cover : Submitted?
-    @book : Int32? = nil
+    @notes = Submissions.new
+    @cover = Submissions.new
+    @children = {} of UInt32 => Child
+    @book : UInt32? = nil
     @open = [] of Tables
-    @last_row = 1
+    @last_row = 1_u32
 
     def initialize(start : Start)
-      @tables = Tables.new({1 => "Original"}, {} of Int32 => Int32?, [] of {Int32, Int32, String}, [] of {Int32, Int32, String})
-      @links = [start.stored_without_pub? ? nil : 1] of Int32?
+      @tables = Tables.new({1_u32 => "Original"}, {} of UInt32 => UInt32?, [] of ChildRow, [] of ChildRow)
+      @links = [start.stored_without_pub? ? nil : 1_u32] of UInt32?
       unless start.new?
-        @book = 1
-        @tables.books[1] = @links.last
+        @book = 1_u32
+        @tables.books[1_u32] = @links.last
       end
     end
 
-    private def next_row : Int32
+    private def next_row : UInt32
       @last_row += 1
     end
 
     # The row of the publisher that the book points at now.
-    def pub_row : Int32?
+    def pub_row : UInt32?
       if pub = @pub
         return pub.row
       end
@@ -148,7 +242,7 @@ module SubmissionOwnerWalk
     end
 
     # The link of a copy: a publisher that waits stays with the original.
-    def copied_link : Int32?
+    def copied_link : UInt32?
       pub_row || @links.last
     end
 
@@ -156,15 +250,23 @@ module SubmissionOwnerWalk
       copied_link.try { |row| tables.pubs[row] }
     end
 
-    def allows?(move : Move, open : Int32) : Bool
+    # The last child of the book in *rows*.
+    private def child_in(rows : Array(ChildRow)) : Child?
+      return unless book = @book
+      rows.reverse_each.find { |row| row[1] == book }.try { |row| @children[row[0]] }
+    end
+
+    def allows?(move : Move, open : UInt32) : Bool
       case move
-      when .edit_pub?  then !pub_row.nil?
-      when .give_pub?  then open.zero?
-      when .begin?     then open < MOST_OPEN
-      when .commit?    then open > 0
-      when .roll_back? then open > 0
-      when .clone?     then !book_is_new?
-      else                  true
+      when .edit_pub?               then !pub_row.nil?
+      when .give_pub?               then open.zero?
+      when .edit_note?, .drop_note? then !child_in(tables.notes).nil?
+      when .edit_cover?             then !child_in(tables.covers).nil?
+      when .begin?                  then open < MOST_OPEN
+      when .commit?                 then open > 0
+      when .roll_back?              then open > 0
+      when .clone?                  then !book_is_new?
+      else                               true
       end
     end
 
@@ -180,26 +282,32 @@ module SubmissionOwnerWalk
         tables.pubs[row] = name
         @pub = nil
         @links << row
-      in .notes?    then @notes = [Submitted.new("#{name}a"), Submitted.new("#{name}b")]
-      in .no_notes? then @notes = [] of Submitted
-      in .cover?    then @cover = Submitted.new(name)
-      in .save?     then save
-      in .dup?      then tables.books[next_row] = copied_link
-      in .clone?    then @book.try { |book| tables.books[book] = copied_link }
-      in .begin?    then @open << tables.copy
-      in .commit?   then @open.pop
+      in .notes?      then @notes.list = [Item.new("#{name}a", Child.new, "new"), Item.new("#{name}b", Child.new, "new")]
+      in .no_notes?   then @notes.list = List.new
+      in .edit_note?  then @notes.list = [Item.new(name, child_in(tables.notes))]
+      in .drop_note?  then @notes.list = [Item.new(name, child_in(tables.notes), drops: true)]
+      in .cover?      then @cover.list = [Item.new(name, nil, name)]
+      in .edit_cover? then @cover.list = [Item.new(name, child_in(tables.covers))]
+      in .save?       then save
+      in .dup?        then tables.books[next_row] = copied_link
+      in .clone?      then @book.try { |book| tables.books[book] = copied_link }
+      in .begin?
+        @open << tables.copy
+        {@notes, @cover}.each(&.begin)
+      in .commit?
+        @open.pop
+        {@notes, @cover}.each(&.commit)
       in .roll_back?
         @tables = @open.pop
         # Whatever has no row now is submitted and not stored.
         forget_lost_rows
+        {@notes, @cover}.each(&.roll_back)
       end
     end
 
     private def forget_lost_rows : Nil
       @links.select! { |row| row.nil? || tables.pubs.has_key?(row) }
       @pub.try { |pub| pub.row = nil unless tables.pubs.has_key?(pub.row) }
-      @notes.each { |note| note.row = nil unless tables.notes.any? { |row| row[0] == note.row } }
-      @cover.try { |cover| cover.row = nil unless tables.covers.any? { |row| row[0] == cover.row && row[2] == cover.name } }
       @book = nil unless tables.books.has_key?(@book)
     end
 
@@ -212,36 +320,35 @@ module SubmissionOwnerWalk
       end
       book = @book ||= next_row
       tables.books[book] = pub_row
-      @notes.each do |note|
-        next if note.row
-        row = note.row = next_row
-        tables.notes << {row, book, note.name}
+      @reports_no_cover = false
+      {({@notes, tables.notes}), ({@cover, tables.covers})}.each do |submissions, rows|
+        submissions.list.each { |item| store(item, rows, book, was_new) unless item.done? }
+        submissions.note_stored
       end
-      save_cover(book, was_new)
     end
 
-    private def save_cover(book : Int32, was_new : Bool) : Nil
-      @reports_no_cover = false
-      return unless cover = @cover
-      return if cover.row
-      if was_new
-        row = cover.row = next_row
-        tables.covers << {row, book, cover.name}
-      elsif index = tables.covers.index { |row| row[1] == book }
-        row = tables.covers[index][0]
-        cover.row = row
-        tables.covers[index] = {row, book, cover.name}
+    private def store(item : Item, rows : Array(ChildRow), book : UInt32, was_new : Bool) : Nil
+      child = item.child ||= was_new ? Child.new : child_in(rows)
+      return @reports_no_cover = true unless child
+      item.done = true
+      index = rows.index { |row| row[0] == child.row }
+      if item.drops?
+        rows.delete_at(index) if index
+      elsif index
+        rows[index] = {rows[index][0], book, item.name, item.origin || rows[index][3]}
       else
-        @reports_no_cover = true
+        row = child.row = next_row
+        @children[row] = child
+        rows << {row, book, item.name, item.origin}
       end
     end
 
     # The names of the publishers, of each book's publisher, and of each child
-    # with the place of its book.
+    # with the place of its book and its origin.
     def names
       places = tables.books.keys
       {tables.pubs.values, tables.books.values.map { |row| row.try { |pub| tables.pubs[pub] } },
-       tables.notes.map { |row| {places.index!(row[1]), row[2]} }, tables.covers.map { |row| {places.index!(row[1]), row[2]} }}
+       tables.notes.map { |row| {places.index!(row[1]), row[2], row[3]} }, tables.covers.map { |row| {places.index!(row[1]), row[2], row[3]} }}
     end
   end
 
@@ -250,7 +357,7 @@ module SubmissionOwnerWalk
     getter expected : Expected
     getter wrong : String? = nil
     @book : Book
-    @made = 0
+    @made = 0_u32
 
     def initialize(start : Start)
       {% for model in %w(Note Cover Book Pub) %}
@@ -265,7 +372,7 @@ module SubmissionOwnerWalk
 
     # Makes the moves from *position* on, up to the end of the transaction that
     # is open there. Gives the position after it.
-    def follow(path : Array(Move), position : Int32) : Int32
+    def follow(path : Array(Move), position : UInt32) : UInt32
       while position < path.size
         move = path[position]
         position += 1
@@ -279,7 +386,7 @@ module SubmissionOwnerWalk
       position
     end
 
-    private def transact(path : Array(Move), position : Int32) : Int32
+    private def transact(path : Array(Move), position : UInt32) : UInt32
       expected.make(Move::Begin, "")
       after = position
       Book.transaction(requires_new: true) do
@@ -295,15 +402,19 @@ module SubmissionOwnerWalk
     def make(move : Move) : Nil
       name = "#{move}#{@made += 1}"
       link = expected.copied_link_name
+      last_note = Note.where(book_id: @book.id).order(id: :desc).first.try(&.id) if move.edit_note? || move.drop_note?
       expected.make(move, name)
       case move
-      when .new_pub?   then @book.pub_attributes = {name: name}
-      when .edit_pub?  then @book.pub_attributes = {id: @book.pub_id, name: name}
-      when .reset_pub? then @book.reset_pub
-      when .give_pub?  then @book.pub = Pub.create!(name: name)
-      when .notes?     then @book.notes_attributes = [{name: "#{name}a"}, {name: "#{name}b"}]
-      when .no_notes?  then @book.notes_attributes = [] of Hash(String, String)
-      when .cover?     then @book.cover_attributes = {name: name}
+      when .new_pub?    then @book.pub_attributes = {name: name}
+      when .edit_pub?   then @book.pub_attributes = {id: @book.pub_id, name: name}
+      when .reset_pub?  then @book.reset_pub
+      when .give_pub?   then @book.pub = Pub.create!(name: name)
+      when .notes?      then @book.notes_attributes = [{name: "#{name}a", origin: "new"}, {name: "#{name}b", origin: "new"}]
+      when .no_notes?   then @book.notes_attributes = [] of Hash(String, String)
+      when .edit_note?  then @book.notes_attributes = {id: last_note, name: name}
+      when .drop_note?  then @book.notes_attributes = {"id" => last_note, "name" => name, "_destroy" => true}
+      when .cover?      then @book.cover_attributes = {name: name, origin: name}
+      when .edit_cover? then @book.cover_attributes = {id: Cover.find_by!(book_id: @book.id).id, name: name}
       when .save?
         differ("#{RULE_NEWEST}: save", @book.save, true)
         differ(RULE_OWNER, @book.errors.map(&.message), expected.reports_no_cover? ? [NO_COVER] : [] of String)
@@ -326,8 +437,8 @@ module SubmissionOwnerWalk
       books = Book.order(id: :asc).to_a
       places = books.map(&.id)
       names = {pubs.map(&.name), books.map { |book| pubs.find { |pub| pub.id == book.pub_id }.try(&.name) },
-               Note.order(id: :asc).to_a.map { |note| {places.index(note.book_id), note.name} },
-               Cover.order(id: :asc).to_a.map { |cover| {places.index(cover.book_id), cover.name} }}
+               Note.order(id: :asc).to_a.map { |note| {places.index(note.book_id), note.name, note.origin} },
+               Cover.order(id: :asc).to_a.map { |cover| {places.index(cover.book_id), cover.name, cover.origin} }}
       differ("#{rule}, after #{move}", names, expected.names)
     end
 
@@ -339,27 +450,39 @@ module SubmissionOwnerWalk
   class Walk
     getter cases = 0_u32
     getter failures = [] of String
+    # The paths of `ISSUE_ORDERS` that were tried.
+    getter issue_orders = Set(Array(Move)).new
 
-    def initialize(@moves : Array(Move), @longest : Int32)
+    def initialize(@moves : Array(Move), @beginning : Array(Move), more : UInt32)
+      @longest = @beginning.size.to_u32 + more
     end
 
     def run : self
-      Start.each { |start| extend_path(start, [] of Move, Expected.new(start), 0) }
+      Start.each do |start|
+        expected = Expected.new(start)
+        next unless @beginning.each_with_index.all? { |move, index| expected.allows?(move, 0_u32).tap { expected.make(move, "#{index}") } }
+        extend_path(start, @beginning.dup, expected, @beginning.count(&.begin?).to_u32)
+      end
       self
     end
 
     # Tries every path that ends with its transactions closed, and two saves
-    # after it. The plain list alone decides which moves say something.
-    private def extend_path(start : Start, path : Array(Move), expected : Expected, open : Int32) : Nil
+    # after it. The plain list alone decides which moves say something. The last
+    # move of a path may be the one that ends a transaction.
+    private def extend_path(start : Start, path : Array(Move), expected : Expected, open : UInt32) : Nil
       check(start, path) if open.zero? && !path.empty?
-      return if path.size + open >= @longest
+      return if path.size >= @longest
 
       @moves.each do |move|
+        # A path that cannot close its transactions any more is no case.
+        still_open = move.begin? ? open + 1 : (move.commit? || move.roll_back?) && open > 0 ? open - 1 : open
+        next if path.size + 1 + still_open > @longest
         now = Expected.new(start)
         path.each_with_index { |earlier, index| now.make(earlier, "#{index}") }
         next unless now.allows?(move, open)
+        now.make(move, "#{path.size}")
         path << move
-        extend_path(start, path, now, open + (move.begin? ? 1 : (move.commit? || move.roll_back?) ? -1 : 0))
+        extend_path(start, path, now, still_open)
         path.pop
       end
     end
@@ -367,8 +490,9 @@ module SubmissionOwnerWalk
     private def check(start : Start, path : Array(Move)) : Nil
       return if failures.size >= MOST_FAILURES
       @cases += 1
+      issue_orders << path.dup if ISSUE_ORDERS.includes?(path)
       trial = Trial.new(start)
-      trial.follow(path + [Move::Save, Move::Save], 0)
+      trial.follow(path + [Move::Save, Move::Save], 0_u32)
       trial.wrong.try { |wrong| failures << "#{start}: #{path.join(", ")}: #{wrong}" }
     end
   end
@@ -421,21 +545,44 @@ describe Grant::NestedAttributes::Ownership do
     end
   end
 
-  it "updates only for a stored owner, and brings back only a list that nothing replaced" do
+  it "updates only for a stored owner, and leaves nothing to remove of a child that a rollback took back" do
     { {true, false}, {true, true}, {false, false}, {false, true} }.map { |update_only, for_new| Rules.updates_only?(update_only, for_new) }.should eq({true, false, false, false})
-    { {false, false}, {true, false}, {false, true}, {true, true} }.map { |newer, dropped| Rules.waits_again?(newer, dropped) }.should eq({true, false, false, false})
+    answers = [] of Bool
+    Indexable.each_cartesian([[true, false], [true, false], [true, false]]) { |(update_only, for_new, continues)| answers << Rules.removes_current?(update_only, for_new, continues) }
+    answers.should eq([false, true, true, true, false, false, false, false])
+  end
+
+  it "brings back a list that nothing replaced, and joins the one that edits its children" do
+    waits, continued, replaced = Rules::ListOutcome::Waits, Rules::ListOutcome::Continued, Rules::ListOutcome::Replaced
+    { {false, false, false}, {true, false, true}, {true, false, false}, {false, true, false}, {true, true, true}, {true, true, false} }
+      .map { |newer, dropped, names| Rules.list_after_rollback(newer, dropped, names) }
+      .should eq({waits, continued, replaced, replaced, replaced, replaced})
+  end
+
+  it "answers which child an entry stands for" do
+    answers = [] of Rules::Target
+    Indexable.each_cartesian([[true, false], [true, false], [true, false]]) { |(key, update_only, one)| answers << Rules.target(key, update_only, one) }
+    another, named = Rules::Target::Another, Rules::Target::Named
+    answers.should eq([named, named, named, named, Rules::Target::Only, Rules::Target::First, another, another])
   end
 end
 
 describe Grant::NestedAttributes do
   describe "who a submitted record belongs to, in every order of the moves" do
-    { {"a parent", SubmissionOwnerWalk::PARENT_MOVES, 49_884_u32, 966_u32}, {"children", SubmissionOwnerWalk::CHILD_MOVES, 32_290_u32, 727_u32} }.each do |name, moves, cases, cases_on_a_server|
+    { {"a parent", SubmissionOwnerWalk::PARENT_MOVES, [] of SubmissionOwnerWalk::Move, 1_u32, 1_u32, 1_u32},
+     {"children", SubmissionOwnerWalk::CHILD_MOVES, [] of SubmissionOwnerWalk::Move, 2_u32, 1_u32, 1_u32},
+     {"a parent that a transaction has saved", SubmissionOwnerWalk::PARENT_MOVES, [SubmissionOwnerWalk::Move::Begin, SubmissionOwnerWalk::Move::NewPub, SubmissionOwnerWalk::Move::Save], 2_u32, 1_u32, 1_u32},
+     {"notes that a transaction has saved", SubmissionOwnerWalk::CHILD_MOVES, [SubmissionOwnerWalk::Move::Begin, SubmissionOwnerWalk::Move::Notes, SubmissionOwnerWalk::Move::Save], 2_u32, 1_u32, 1_u32},
+     {"a cover that a transaction has saved", SubmissionOwnerWalk::CHILD_MOVES, [SubmissionOwnerWalk::Move::Begin, SubmissionOwnerWalk::Move::Cover, SubmissionOwnerWalk::Move::Save], 2_u32, 1_u32, 1_u32},
+    }.each do |name, moves, beginning, issue_orders, cases, cases_on_a_server|
       it "keeps the four decisions for #{name}", tags: "walk757" do
         SubmissionOwnerWalk.with_tables do
           started = Time.instant
-          walk = SubmissionOwnerWalk::Walk.new(moves, SubmissionOwnerWalk::LONGEST).run
+          more = beginning.empty? ? SubmissionOwnerWalk::LONGEST : SubmissionOwnerWalk::LONGEST_AFTER
+          walk = SubmissionOwnerWalk::Walk.new(moves, beginning, more).run
           STDERR.puts "#{name}: #{walk.cases} cases, #{(Time.instant - started).total_seconds.round(1)} s" if ENV["WALK_REPORT"]?
           walk.failures.should be_empty
+          walk.issue_orders.size.should eq(issue_orders) if SubmissionOwnerWalk::IN_MEMORY || !beginning.empty?
           walk.cases.should eq(SubmissionOwnerWalk::IN_MEMORY ? cases : cases_on_a_server)
         end
       end

@@ -57,6 +57,48 @@ describe Grant::NestedAttributes::Entry do
     end
   end
 
+  describe ".continued" do
+    # The entries of *lists of fields*, each stored under the key given for it.
+    stored = ->(rows : Array(String?), undo : Array(Proc(Nil))) do
+      fields = rows.map { |row| {"title" => "Old #{row}", "page" => 1_i64} of String => Grant::Columns::Type }
+      Grant::NestedAttributes::Entry.submission(fields).each_with_index do |entry, position|
+        entry.row = rows[position]
+        entry.mark_stored(undo)
+      end
+    end
+    edits = ->(ids : Array(Grant::Columns::Type)) do
+      list = Grant::NestedAttributes::Entry.submission(ids.map { |id| {"id" => id, "title" => "New"} of String => Grant::Columns::Type })
+      list.each(&.aim(update_only: false, one_child: false))
+    end
+
+    it "gives nil when the newer list is empty or edits no child of the stored one" do
+      list = stored.call(["1", nil], [] of Proc(Nil))
+      {[] of Grant::Columns::Type, [2_i64] of Grant::Columns::Type, [nil, ""] of Grant::Columns::Type}.each do |ids|
+        Grant::NestedAttributes::Entry.continued(list, edits.call(ids)).should be_nil
+      end
+      Grant::NestedAttributes::Entry.continued([] of Grant::NestedAttributes::Entry, edits.call([1_i64] of Grant::Columns::Type)).should be_nil
+    end
+
+    it "puts an edit in the place of its child, a new child last, and numbers them anew" do
+      undo = [] of Proc(Nil)
+      newer = edits.call([nil, "2"] of Grant::Columns::Type)
+      list = Grant::NestedAttributes::Entry.continued(stored.call(["1", "2"], undo), newer).should_not be_nil
+      list.map(&.position).should eq([0_u32, 1_u32, 2_u32])
+      # The marks go after the lists are joined, and the fields follow them.
+      list[1].continues?.should be_false
+      list[1].attributes.should eq({"id" => "2", "title" => "New"})
+      undo.reverse_each(&.call)
+      list[1].continues?.should be_true
+      list.map(&.attributes).should eq([{"title" => "Old 1", "page" => 1_i64}, {"title" => "New", "page" => 1_i64}, {"id" => nil, "title" => "New"}])
+    end
+
+    it "leaves an edit as it is while the row of its child stays" do
+      list = Grant::NestedAttributes::Entry.continued(stored.call(["1"], [] of Proc(Nil)), edits.call([1_i64] of Grant::Columns::Type)).should_not be_nil
+      list.map(&.pending_copy).should eq([{"id" => 1_i64, "title" => "New"}])
+      list.first.continues?.should be_false
+    end
+  end
+
   describe ".finished?" do
     context "at the boundary of an empty association" do
       it "has nothing to write" do
