@@ -33,6 +33,7 @@ end
     column name : String?
     column active : Bool = true
     serialized_column :settings, LoadedValuesSettings, format: :json
+    serialized_column :badge, LoadedValuesSettings, format: :json
 
     belongs_to :team, class_name: LoadedValuesTeam, foreign_key: team_id : Int64?, optional: true, counter_cache: :members_count
   end
@@ -88,7 +89,10 @@ def load_stored_owner(through : String, road : String) : LoadedValuesMember
   LoadedValuesMember.clear
   LoadedValuesTeam.clear
   team = LoadedValuesTeam.create!
-  LoadedValuesOwner.create!(name: "Ann", active: false, team_id: team.id, settings: LoadedValuesSettings.new("light"))
+  stored = LoadedValuesOwner.new(name: "Ann", active: false, team_id: team.id)
+  stored.settings = LoadedValuesSettings.new("light")
+  stored.badge = LoadedValuesSettings.new("gold")
+  stored.save!
 
   owner = case through
           when "LoadedValuesMember" then loaded_values_by(road, LoadedValuesMember, :members)
@@ -167,6 +171,16 @@ describe "the stored values of a subclass record" do
           owner.changed.should eq(["_serialized_settings"])
           owner.save.should be_true
           LoadedValuesOwner.find!(owner.id).settings.try(&.theme).should eq("dark")
+        end
+
+        it "stores the removal of a serialized object" do
+          owner = load_stored_owner(through, road)
+          owner.attribute_was("_serialized_badge").should eq(%({"theme":"gold"}))
+
+          owner.badge = nil
+          owner.changed.should eq(["_serialized_badge"])
+          owner.save.should be_true
+          LoadedValuesOwner.find!(owner.id).badge.should be_nil
         end
       end
     end

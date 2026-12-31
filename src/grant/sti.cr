@@ -362,12 +362,14 @@ module Grant::STI
     # values as the dirty-tracking baseline (the standard `from_rs` does this
     # for sequential loads; the polymorphic path must do it explicitly). The
     # copy went through the setters, which kept the new instance's `nil` and
-    # default values as originals, so those are cleared first.
+    # default values as originals, so those are cleared first. A serialized
+    # column keeps its loaded text, as after a sequential load.
     # :nodoc:
     def __sti_capture_loaded_state
       originals, pending, _ = dirty_tracking_hashes
       originals.clear
       pending.clear
+      __capture_loaded_serialized_baselines
       capture_original_attributes
     end
 
