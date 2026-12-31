@@ -287,14 +287,37 @@ describe "ALTER TABLE ... DROP COLUMN against C SQLite 3.51.0" do
     end
   end
 
-  # C cuts at the comma inside the comment, and the first CHECK ends up inside
-  # what is left of that comment: C runs the statement and loses the rule.
+  # C cuts at the comma inside the comment, and the first table constraint ends
+  # up inside what is left of that comment: a CHECK or FOREIGN KEY is lost with
+  # no error, and a PRIMARY KEY or UNIQUE leaves its index without an owner.
   it "keeps the table constraint that C loses in a comment" do
-    table = "CREATE TABLE t(a TEXT, -- x, y\n b TEXT, CHECK (a <> 'é'),\n CHECK (a <> 'z'))"
-    connection = SQLiteQueryOracle::Connection.new(":memory:")
-    [table, "ALTER TABLE t DROP COLUMN b"].each { |sql| connection.exec(sql).should be_nil }
-    connection.query("SELECT sql FROM sqlite_schema").list_of_rows.should eq([["CREATE TABLE t(a TEXT, -- x, CHECK (a <> 'é'),\n CHECK (a <> 'z'))"]])
-    connection.close
-    DropColumnFixture::Alteration.without_column(table, 1).should eq("CREATE TABLE t(a TEXT, CHECK (a <> 'é'),\n CHECK (a <> 'z'))")
+    {
+      "CHECK (a <> 'é')"                     => {nil, "INSERT INTO t VALUES ('é')", "CHECK constraint failed: a <> 'é'"},
+      "FOREIGN KEY (a) REFERENCES parent(é)" => {nil, "INSERT INTO t VALUES ('é')", "FOREIGN KEY constraint failed"},
+      "PRIMARY KEY (a)"                      => {"sqlite_autoindex_t_1", "INSERT INTO t VALUES ('01')", "UNIQUE constraint failed: t.a"},
+      "UNIQUE (a)"                           => {"sqlite_autoindex_t_1", "INSERT INTO t VALUES ('01')", "UNIQUE constraint failed: t.a"},
+    }.each do |constraint, (orphan, breaking_insert, refusal)|
+      directory = File.tempname("drop-column-constraint")
+      pair = SQLiteWriteOracle::Pair.new(directory)
+      begin
+        ["PRAGMA foreign_keys = ON", "CREATE TABLE parent(é TEXT PRIMARY KEY)", "INSERT INTO parent VALUES ('01')",
+         "CREATE TABLE t(a TEXT, -- x, y\n b TEXT, #{constraint},\n CHECK (a <> 'z'))", "INSERT INTO t VALUES ('01', '02')"].each { |sql| pair.step(sql).should be_nil }
+        error_of_c = pair.c_step("ALTER TABLE t DROP COLUMN b").outcome.error
+        if orphan
+          error_of_c.should eq("error in index #{orphan} after drop column: orphan index")
+        else
+          error_of_c.should be_nil
+          pair.c_connection.query("SELECT sql FROM sqlite_schema WHERE name = 't'").list_of_rows.should eq([["CREATE TABLE t(a TEXT, -- x, #{constraint},\n CHECK (a <> 'z'))"]])
+          pair.c_step(breaking_insert).outcome.error.should be_nil
+        end
+        pair.engine_step("ALTER TABLE t DROP COLUMN b").outcome.error.should be_nil
+        pair.engine_step("SELECT sql FROM sqlite_schema WHERE name = 't'").outcome.list_of_rows.should eq([["CREATE TABLE t(a TEXT, #{constraint},\n CHECK (a <> 'z'))"]])
+        pair.engine_step(breaking_insert).outcome.error.should eq(refusal)
+        SQLiteWriteOracle::Pair.checked_dump(pair.engine_path).first.should eq("ok")
+      ensure
+        pair.close
+        FileUtils.rm_rf(directory)
+      end
+    end
   end
 end
