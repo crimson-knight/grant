@@ -114,6 +114,22 @@ describe "Timestamp DDL" do
       SchemaFixture.adapter.schema.columns(:m02a_stamps).find! { |column| column.name == "created_at" }.null?.should be_true
     end
 
+    it "keeps the type of the column before removed timestamps, behind a default that is not ASCII" do
+      statements.drop_table(:m02a_stamps, if_exists: true)
+      statements.create_table(:m02a_stamps) do |t|
+        t.string :name, default: "José €"
+        t.string :zip
+        t.timestamps null: true
+      end
+      type = SchemaFixture.adapter.schema.columns(:m02a_stamps).find! { |column| column.name == "zip" }.sql_type
+      statements.remove_timestamps(:m02a_stamps)
+      SchemaFixture.adapter.schema.columns(:m02a_stamps).find! { |column| column.name == "zip" }.sql_type.should eq type
+      SchemaFixture.adapter.open do |db|
+        db.exec "INSERT INTO m02a_stamps (zip) VALUES ('01234')"
+        db.query_one("SELECT name, zip FROM m02a_stamps", as: {String, String}).should eq({"José €", "01234"})
+      end
+    end
+
     it "enforces NOT NULL on a model column declared null: false" do
       TestConnection.ensure_registered
       M02aStampedRow.migrator.drop_and_create
