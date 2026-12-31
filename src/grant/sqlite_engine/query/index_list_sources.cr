@@ -485,7 +485,6 @@ module Grant::SQLiteEngine::Query
       unless @plain
         place = @position > 0 ? @list_of_places[@position - 1] : @last_place
         @source.resume_after(place) if place
-        @last_place = place
         @plain = true
       end
       # The plain source reads one row at least after a write (see its method of
