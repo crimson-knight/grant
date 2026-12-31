@@ -224,7 +224,7 @@ module Grant::SQLiteEngine::Query
         moved = cursor.advance
       else
         @started = true
-        first = @keys.at_or_after(@lookup.first_place)
+        first = @keys.at_or_after(@lookup.first_place, strict: @lookup.skips_first_place?)
         moved = first ? cursor.seek(first) : false
       end
       while moved

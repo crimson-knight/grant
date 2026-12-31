@@ -64,10 +64,11 @@ module Grant::SQLiteEngine::Query
     end
 
     # The first key at or after *entry* in the order of the scan, compared by the
-    # key's columns; *entry* may hold fewer. Nil when there is none. The array is
+    # key's columns; *entry* may hold fewer. With *strict* a key that holds the
+    # values of *entry* is passed over too. Nil when there is none. The array is
     # filled again by the next call.
     # collar: none, only AlongIndexSource and GatheredListSource call it; the kinds "along" and "gathered" in index_list_spec.cr cover it
-    protected def at_or_after(entry : Array(Value)) : Array(Value)?
+    protected def at_or_after(entry : Array(Value), strict : Bool = false) : Array(Value)?
       return if @columns.any?(&.empty?)
       column = 0
       while column < @columns.size && column < entry.size
@@ -76,9 +77,9 @@ module Grant::SQLiteEngine::Query
         return after_column(column) if place == values.size
         @places[column] = place
         column += 1
-        break unless compare(values.unsafe_fetch(place), entry.unsafe_fetch(column - 1), column - 1) == 0
+        return key_from(column) unless compare(values.unsafe_fetch(place), entry.unsafe_fetch(column - 1), column - 1) == 0
       end
-      key_from(column)
+      strict ? after_column(column) : key_from(column)
     end
 
     # The next combination by the columns before *column*.

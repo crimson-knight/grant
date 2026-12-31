@@ -605,6 +605,12 @@ module Grant::SQLiteEngine::Query
       @seek_key
     end
 
+    # Whether it starts behind the entries with these values: a `>` or `<` bound.
+    # collar: none, only AlongIndexSource asks it; "goes on within a strict bound" in index_list_spec.cr covers it
+    def skips_first_place? : Bool
+      @strict_low
+    end
+
     # Whether no entry can match: a value to compare with is NULL.
     def matches_nothing? : Bool
       @empty
