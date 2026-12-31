@@ -3,7 +3,7 @@ require "./deadlock_rescue_note"
 require "./sql_recorder"
 
 private alias ConflictNote = DeadlockRescueNote
-private alias Start = Grant::Transaction::Start
+private alias Start = Grant::Bulk::TransactionStart
 
 private RAW_OPEN   = "A crystal-db transaction is already open on this connection. Use Model.transaction for the whole block."
 private GRANT_OPEN = "A Grant transaction is already open on this connection. Use Model.transaction for the whole block."
@@ -49,7 +49,7 @@ private def check_conflict(message : String, expected_callbacks : Array(String),
   end
 end
 
-describe Grant::Transaction::Start do
+describe Grant::Bulk::TransactionStart do
   describe "#conflicts_with?" do
     it "refuses exactly the other manager across all 35 starts and endings" do
       # Expected conflicts in request order. Settlement asks for no new owner.

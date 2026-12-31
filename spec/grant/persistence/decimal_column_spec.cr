@@ -149,6 +149,21 @@ describe Grant::Counters::DecimalColumn do
     end
   end
 
+  {% if env("CURRENT_ADAPTER") == "mysql" %}
+    it "rounds once past the last place that MySQL has" do
+      last = "0.#{"0" * 29}"
+      # The start and the sum in units of the 30th place, the amount in parts of it.
+      {
+        {1, "0499999", 1}, {1, "05", 2}, {1, "050000001", 2}, {0, "0#{"9" * 40}", 1},
+        {-2, "0499999", -2}, {-2, "05", -2}, {-2, "050000001", -1}, {-2, "05#{"0" * 60}1", -1}, {-1, "2", 1},
+      }.each do |start, amount, sum|
+        id = DecimalWalkRow.create!(edge: BigDecimal.new(start, 30)).id!
+        DecimalWalkRow.update_counters(id, {"edge" => BigDecimal.new(last + amount)})
+        DecimalWalkRow.find!(id).edge.should eq(BigDecimal.new(sum, 30))
+      end
+    end
+  {% end %}
+
   it "checks scale before narrowing at both Int32 limits and across UInt16 maximum" do
     {"smallest", "last", "past", "largest"}.each do |field|
       DecimalScaleProbe.__decimal_column(field).should be_nil

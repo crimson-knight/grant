@@ -17,21 +17,21 @@ module Grant
   end
 end
 
-module Grant::Transaction
-  # The manager asking to start a transaction. Settlement starts neither.
-  # :nodoc:
-  enum Start : UInt8
-    None
-    Model
-    Driver
+# The manager asking to start a transaction. Settlement starts neither.
+# :nodoc:
+enum Grant::Bulk::TransactionStart : UInt8
+  None
+  Model
+  Driver
 
-    # Refuses only the other manager. Each manager handles its own nesting.
-    # collar: none, DB::Connection#grant_check_transaction! calls this internal rule. The 35 cases in transaction_conflict_spec.cr exercise it directly.
-    def conflicts_with?(driver_open : Bool, grant_open : Bool) : Bool
-      (model? && driver_open) || (driver? && grant_open)
-    end
+  # Refuses only the other manager. Each manager handles its own nesting.
+  # collar: none, DB::Connection#grant_check_transaction! calls this internal rule. The 35 cases in transaction_conflict_spec.cr exercise it directly.
+  def conflicts_with?(driver_open : Bool, grant_open : Bool) : Bool
+    (model? && driver_open) || (driver? && grant_open)
   end
+end
 
+module Grant::Transaction
   # Raise this inside a `transaction` block to roll the transaction back without
   # propagating an error past the block. The block returns normally and any
   # `after_rollback` callbacks fire.

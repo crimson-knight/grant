@@ -21,11 +21,11 @@ module Grant::NestedAttributes
     # `Grant::Base+`. See issues #39/#41.
     @[JSON::Field(ignore: true)]
     @[YAML::Field(ignore: true)]
-    @_nested_attributes_data : Hash(String, Array(Grant::NestedAttributes::Entry))?
+    @_nested_attributes_data : Hash(String, Array(Grant::Bulk::NestedSubmission::Entry))?
 
     # Holds the current submission for each association.
-    protected def _nested_attributes_data : Hash(String, Array(Grant::NestedAttributes::Entry))
-      @_nested_attributes_data ||= {} of String => Array(Grant::NestedAttributes::Entry)
+    protected def _nested_attributes_data : Hash(String, Array(Grant::Bulk::NestedSubmission::Entry))
+      @_nested_attributes_data ||= {} of String => Array(Grant::Bulk::NestedSubmission::Entry)
     end
 
     @[JSON::Field(ignore: true)]
@@ -205,7 +205,7 @@ module Grant::NestedAttributes
           raise ArgumentError.new("Maximum 1 record is allowed. Got #{processed_attrs.size} records instead.")
         end
       {% end %}
-      entries = Grant::NestedAttributes::Entry.submission(processed_attrs)
+      entries = Grant::Bulk::NestedSubmission::Entry.submission(processed_attrs)
       {% if assoc_type == :belongs_to %}
         assign_nested_{{assoc_name.id}}_parent(processed_attrs.first?)
       {% elsif assoc_type == :has_many || assoc_type == :has_one %}
@@ -359,7 +359,7 @@ module Grant::NestedAttributes
     {% elsif assoc_type == :has_many || assoc_type == :has_one %}
       # Resolves the submitted ids with one IN query (or the loaded records) and
       # raises `Grant::RecordNotFound` for an id outside this association.
-      protected def load_nested_{{ assoc_name.id }}_records(list : Array(Grant::NestedAttributes::Entry), assigning : Bool = false) : Hash(String, {{ target_class.id }})
+      protected def load_nested_{{ assoc_name.id }}_records(list : Array(Grant::Bulk::NestedSubmission::Entry), assigning : Bool = false) : Hash(String, {{ target_class.id }})
         keys = [] of Grant::Columns::Type
         list.each do |entry|
           next if entry.stored?
@@ -645,10 +645,10 @@ module Grant::NestedAttributes
   # collar: none, generated save callbacks finish the form. nested_attributes_spec.cr checks the last write and an empty replacement.
   private def finish_nested_submission : Nil
     submission = _nested_attributes_data
-    submission.clear if Entry.finished?(submission)
+    submission.clear if Grant::Bulk::NestedSubmission::Entry.finished?(submission)
   end
 
-  private def pending_nested_attributes(entries : Array(Entry)) : Array(Hash(String, Grant::Columns::Type))?
+  private def pending_nested_attributes(entries : Array(Grant::Bulk::NestedSubmission::Entry)) : Array(Hash(String, Grant::Columns::Type))?
     pending = entries.compact_map(&.pending_copy)
     pending if entries.empty? || !pending.empty?
   end
