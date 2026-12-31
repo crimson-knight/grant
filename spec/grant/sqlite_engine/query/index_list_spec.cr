@@ -38,7 +38,7 @@ module IndexListFixture
     {"SELECT id FROM amounts WHERE code = ? OR code = '777' OR code = '777.0'", ["10.00"] of Value, nil},
     {"SELECT id FROM amounts WHERE code IN ('7.00', '3.00') AND shop > 0", [] of Value, 9},
     {"SELECT code FROM amounts WHERE code IN ('7.00', '30.00', '11.00')", [] of Value, 12},
-    {"SELECT id FROM amounts WHERE n IN (9, 3, 303) AND note IS NOT NULL AND shop > 100", [] of Value, 48},
+    {"SELECT id FROM amounts WHERE n IN (9, 3, 303) AND note IS NOT NULL AND shop > 100", [] of Value, 60},
     {"SELECT id FROM amounts WHERE code IN ('412.00', '101.00', '111.00') AND note = 'kept' AND shop > 100", [] of Value, 16},
     {"SELECT id FROM amounts WHERE code IN ('412.00', '1.00', '111.00') AND shop > 100 AND note = 'kept' ORDER BY name", [] of Value, 16},
     {"SELECT id FROM amounts WHERE shop = 3 AND name IN ('name3', 'name1', 'name5')", [] of Value, 24},
@@ -111,6 +111,27 @@ module IndexListKinds
     WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 20000) INSERT INTO long SELECT i, i FROM c;
     SQL
 
+  # The most that a statement reads beside *plain* reads of the plan without a
+  # search: a quarter more, and the first search for up to 16 keys.
+  def self.most_reads(plain : UInt32) : UInt32
+    plain + plain // 4 + 48
+  end
+
+  # Statements that read much more when each search goes on or starts unpaid.
+  # `many` has as many rows as the example says, `tiny` five.
+  COSTLY = [
+    "SELECT count(*) FROM many m WHERE EXISTS (SELECT 1 FROM many o WHERE o.id >= m.id AND o.kind IN (#{(1..16).join(", ")}))",
+    "SELECT count(*) FROM many m WHERE EXISTS (SELECT 1 FROM many o WHERE o.kind IN (#{(1..15).join(", ")}, m.kind))",
+    "SELECT count(*) FROM many m JOIN tiny t ON t.code IN ('v1', 'v2', #{(1..14).join(", ")})",
+    "SELECT count(*) FROM many m, many o WHERE o.id BETWEEN m.id AND m.id + 1 AND o.kind IN (#{(1..16).join(", ")})",
+    "SELECT count(*) FROM many m WHERE (SELECT o.id FROM many o WHERE o.code IN (#{(1..16).join(", ")}, m.id) ORDER BY o.kind LIMIT 1) > 0 AND m.id <= 60",
+    "SELECT id FROM many WHERE part IN (1, 2) ORDER BY kind",
+    "SELECT id FROM many WHERE part IN (1, 2) ORDER BY id LIMIT 1",
+    "SELECT id FROM many WHERE part IN (1, 2, 3, 4, 5, 6, 7)",
+    "SELECT count(*) FROM many WHERE kind IN (1, 2, 3)",
+    "SELECT id FROM many WHERE code IN (#{(1..16).join(", ")}) ORDER BY kind LIMIT 1",
+  ]
+
   # *count* texts of which the table holds the first ones.
   def self.list(prefix : String, count : Int32) : String
     Array.new(count) { |key| "'#{prefix}#{key + 1}'" }.join(", ")
@@ -166,7 +187,7 @@ module IndexListKinds
     {"merged: values of other types", "SELECT id FROM orders WHERE n IN (7, '8', 9.0, x'39') AND note IS NOT NULL", 12},
     {"merged: a descending index", "SELECT id, note FROM orders WHERE name IN ('name3', 'NAME7')", 14},
     {"merged: a join by the outer row", "SELECT t.id, o.id FROM tiny t JOIN orders o ON o.code IN ('c' || t.id, t.code)", 30},
-    {"merged: a LEFT JOIN", "SELECT t.id, o.id FROM tiny t LEFT JOIN orders o ON o.code IN ('c' || t.id, 'gone') AND o.id > 2", 30},
+    {"merged: a LEFT JOIN", "SELECT t.id, o.id FROM tiny t LEFT JOIN orders o ON o.code IN ('c' || t.id, 'gone') AND o.id > 2", 40},
     {"merged: a subquery without the outer row as a value", "SELECT id FROM orders WHERE code IN ((SELECT max(code) FROM tiny), 'c4')", 14},
     {"along: beside an equality", "SELECT id, note FROM orders WHERE shop = 3 AND name IN ('name3', 'name7')", 14},
     {"along: beside IS NULL", "SELECT id, note FROM orders WHERE shop IS NULL AND name IN ('name4', 'name8')", 14},
@@ -324,9 +345,7 @@ describe "each kind of statement with a list, on Grant's SQLite engine" do
         SQLiteQueryOracle.difference(oracle.query(sql), searched, false).should be_nil
       end
       read.should be <= most if most
-      # Never much more than the plan without a search: a quarter of its reads,
-      # one check of how close the matches are, and the first places.
-      read.should be <= plain_read + plain_read // 4 + 160
+      read.should be <= IndexListKinds.most_reads(plain_read)
     end
   end
 
@@ -424,13 +443,33 @@ describe "each kind of statement with a list, on Grant's SQLite engine" do
     end
   end
 
-  # On both sides of each limit, with values that no row holds.
+  {120_u32, 50_000_u32}.each do |rows|
+    it "reads a quarter more than the plan without a search at most, in a table of #{rows} rows" do
+      SQLiteQueryOracle.engine_query(session, "BEGIN").error.should be_nil
+      ["CREATE TABLE many (id INTEGER PRIMARY KEY, kind INTEGER, part INTEGER, code INTEGER)",
+       "CREATE INDEX many_kind ON many (kind)", "CREATE INDEX many_part ON many (part, code)", "CREATE UNIQUE INDEX many_code ON many (code)",
+       "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < #{rows}) INSERT INTO many SELECT i, i % 16 + 1, i % 8, i FROM c",
+      ].each { |sql| SQLiteQueryOracle.engine_query(session, sql).error.should be_nil }
+      list_of_faults = IndexListKinds::COSTLY.compact_map do |sql|
+        searched, read = counted.call(sql)
+        plain, plain_read = counted.call(IndexListKinds.without_search(sql))
+        {sql, plain_read, read} if searched.error || searched.list_of_rows != plain.list_of_rows || read > IndexListKinds.most_reads(plain_read)
+      end
+      SQLiteQueryOracle.engine_query(session, "ROLLBACK").error.should be_nil
+      list_of_faults.should be_empty
+    end
+  end
+
+  # On both sides of each limit, with values that no row holds. The index that
+  # INDEXED BY names has 30 entries for its key, so its search takes 31 steps,
+  # which 124 rows pay for. Its turns come after 8, 24, 40, 60, 90 and 135 rows.
+  # 29 of its rows lie past the 135th: 135 + 31 + 29 reads.
   { {"a list of 16 whole keys goes first", "orders WHERE shop = 3 AND code IN (#{IndexListKinds.list("none", 16)})", 0, 4},
    {"a list of 17 waits for 72 rows", "orders WHERE shop = 3 AND code IN (#{IndexListKinds.list("none", 17)})", 72, 76},
    {"16 keys are read side by side", "orders WHERE status IN (#{IndexListKinds.list("none", 16)})", 0, 16},
    {"17 keys are gathered", "orders WHERE status IN (#{IndexListKinds.list("none", 17)})", 72, 76},
    {"4,096 keys are searched", "long WHERE code IN (#{(1..4_096).join(", ") { |key| -key }})", 16_388, 16_392},
-   {"INDEXED BY searches the index that it names, not a quicker one", "orders INDEXED BY orders_owner WHERE owner IN ('owner3') AND code IN ('none')", 30, 200},
+   {"INDEXED BY searches the index that it names, not a quicker one", "orders INDEXED BY orders_owner WHERE owner IN ('owner3') AND code IN ('none')", 195, 195},
    {"NOT INDEXED reads the table", "orders NOT INDEXED WHERE code IN ('none')", 6_000, 6_001},
    {"4,097 keys are not", "long WHERE code IN (#{(1..4_097).join(", ") { |key| -key }})", 20_000, 20_002},
   }.each do |limit, from, least, most|

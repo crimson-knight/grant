@@ -31,6 +31,11 @@ module Grant::SQLiteEngine::Query
     @aborted = false
     # Whether the plain source gives the rows now.
     @plain = true
+    @balance = ReadBalance.new
+    @balance_for : Frame? = nil
+    @balance_run = 0
+    # The rows that the plain source was given before its pause.
+    @rows_to_pause = 0_u32
 
     # *condition* is the filter that the plain source applies by itself; nil when
     # it is applied around this source.
@@ -44,7 +49,29 @@ module Grant::SQLiteEngine::Query
       end
       forget_position
       plain_source.open(frame)
-      @plain = !@keys.read(frame)
+      @keys_read = false
+      @balance.restart unless frame.same_run?(@balance_for, @balance_run)
+      @balance_for = frame
+      @balance_run = frame.run_number
+      @balance.next_run
+    end
+
+    @keys_read = false
+    @has_keys = false
+
+    # Reads the values of the lists unless this run has done so: a run that ends
+    # before its search starts never needs them. False when one raises an error;
+    # the plain source then goes on alone.
+    private def keys?(frame : Frame) : Bool
+      return @has_keys if @keys_read
+      @keys_read = true
+      @has_keys = @keys.read(frame)
+    end
+
+    # Lets the plain source read *rows* more rows.
+    private def pause_plain_after(rows : UInt32) : Nil
+      @rows_to_pause = rows
+      plain_source.pause_after(rows)
     end
 
     protected abstract def plain_source : RestartableSource
@@ -151,6 +178,7 @@ module Grant::SQLiteEngine::Query
 
     def open(frame : Frame) : Nil
       super
+      @plain = !keys?(frame)
       @started = false
       @done = @lookup.matches_nothing?
     end
@@ -222,6 +250,7 @@ module Grant::SQLiteEngine::Query
     end
 
     @list_of_runs = [] of Run
+    # The runs in use; 0: none has its key yet.
     @run_count = 0
     @placed = false
     # The run whose entry was used last: it moves on before the next row.
@@ -245,10 +274,15 @@ module Grant::SQLiteEngine::Query
       super
       @placed = false
       @used = nil
-      return if @plain
       @pace.restart
       @bounds = @source.rowid_bounds
       @run_count = 0
+      first = @balance.goes_first?
+      @plain = !first || !keys?(frame)
+      pause_plain_after(@balance.rows_before(@keys.most_keys)) unless first
+    end
+
+    private def give_keys_to_runs : Nil
       @keys.each do |key|
         run = @list_of_runs[@run_count]? || Run.new(new_index_cursor).tap { |added| @list_of_runs << added }
         ValueBuffer.refill(run.key, key)
@@ -272,6 +306,11 @@ module Grant::SQLiteEngine::Query
         if @plain
           return true if advance_plain(frame)
           return false unless @source.paused?
+          @balance.plain_reads(@rows_to_pause)
+          unless keys?(frame)
+            pause_plain_after(UInt32::MAX)
+            next
+          end
           last = @source.last_place.last?
           @source.forget_position
           return false unless last.is_a?(Int64)
@@ -279,9 +318,13 @@ module Grant::SQLiteEngine::Query
           @plain = @placed = false
         end
         run = next_run(frame)
-        return false unless run && (rowid = run.rowid)
+        unless run && (rowid = run.rowid)
+          @balance.whole_table_read if @source.reads_whole_table?
+          return false
+        end
         next if @measured && left_to_scan?(frame, rowid)
         @used = run
+        @balance.row_given
         return true if put_row?(frame, rowid, run.entry)
       end
     end
@@ -293,6 +336,7 @@ module Grant::SQLiteEngine::Query
         settle(frame, used, used.cursor.advance)
       elsif !@placed
         @placed = true
+        give_keys_to_runs if @run_count == 0
         place_runs(frame)
       end
       nearest = nil
@@ -324,6 +368,7 @@ module Grant::SQLiteEngine::Query
       run.rowid = nil
       return unless moved
       frame.session.tick
+      @balance.search_reads
       entry = run.cursor.record(run.entry)
       rowid = entry.last?
       return unless rowid.is_a?(Int64) && @bounds[0] <= rowid <= @bounds[1]
@@ -332,7 +377,7 @@ module Grant::SQLiteEngine::Query
 
     # Narrows the bounds to the rowids after *rowid*.
     private def start_after(rowid : Int64) : Nil
-      following = RowidStep.after(rowid, @source.is_reverse_scan?)
+      following = @source.rowid_beside(rowid)
       low, high = @bounds
       @bounds = if following.nil?
                   {Int64::MAX, Int64::MIN}
@@ -353,7 +398,7 @@ module Grant::SQLiteEngine::Query
 
     private def leave_to_scan(rowid : Int64) : Bool
       @source.resume_at(rowid)
-      @source.pause_after(@pace.dense)
+      pause_plain_after(@pace.dense)
       @plain = true
     end
 
@@ -366,6 +411,7 @@ module Grant::SQLiteEngine::Query
       DensityPace::DENSE_ROWS.times do
         return true if !moved || cursor.rowid >= last
         frame.session.tick
+        @balance.search_reads
         moved = cursor.advance
       end
       @pace.sparse
@@ -374,8 +420,8 @@ module Grant::SQLiteEngine::Query
   end
 
   # A search whose matches are sorted into the order of the plain source. It takes
-  # turns with that source (`ListPace`) and gives the rows as soon as it has found
-  # all of them.
+  # turns with that source (`ListPace`), as far as its rows pay for the search
+  # (`ReadBalance`), and gives the rows as soon as it has found all of them.
   class GatheredListSource < IndexListSource
     # The key columns of the index that gives the order; none: rowid order.
     record RowOrder, columns : Array(Int32), order : IndexOrder
@@ -388,10 +434,9 @@ module Grant::SQLiteEngine::Query
     @started = false
     @complete = false
     @rows = 0_u64
-    @steps = 0_u64
 
     # *at_once*: each key has one row at most and they are few, so the search
-    # goes first.
+    # does not take turns, and goes first when it may.
     def initialize(target : Target, keys : ListedKeys, condition : Expr?, @source : RestartableSource, @row_order : RowOrder,
                    @at_once : Bool)
       super(target, keys, condition)
@@ -403,23 +448,24 @@ module Grant::SQLiteEngine::Query
 
     def open(frame : Frame) : Nil
       super
-      @has_keys = !@plain
       @last_place = nil
       restart_search
       @plain = true
     end
 
-    @has_keys = false
     # Where the plain source stood when the search was complete.
     @last_place : Array(Value)? = nil
 
     private def restart_search : Nil
       @list_of_rowids.clear
       @started = @complete = false
-      @rows = @steps = 0_u64
-      return unless @has_keys
-      rows = @at_once ? 0_u32 : ListPace.rows_before_first_turn(@keys.size)
-      @source.pause_after(rows)
+      @rows = 0_u64
+      return if @keys_read && !@has_keys
+      # One entry of each key and the look past the last, and the row of each when
+      # its place is there.
+      reads = (@keys.most_keys + 1) * (@at_once && !@row_order.columns.empty? ? 2 : 1)
+      rows = @at_once && @balance.goes_first? ? 0_u32 : @balance.rows_before(reads)
+      pause_plain_after(rows)
       @rows = rows.to_u64
     end
 
@@ -445,14 +491,19 @@ module Grant::SQLiteEngine::Query
       while place = @list_of_places[@position]?
         @position += 1
         frame.session.tick
+        @balance.search_reads
+        @balance.row_given
         rowid = place.last?
         return true if rowid.is_a?(Int64) && put_row?(frame, rowid, nil)
       end
+      @balance.whole_table_read if @source.reads_whole_table?
       false
     end
 
     private def take_turn(frame : Frame) : Nil
-      gather(frame, @at_once ? UInt64::MAX : ListPace.steps_allowed(@rows, @steps))
+      @balance.plain_reads(@rows_to_pause)
+      return pause_plain_after(UInt32::MAX) unless keys?(frame)
+      gather(frame)
       if @complete
         @last_place = @source.last_place if @rows > 0
         @source.forget_position
@@ -460,20 +511,20 @@ module Grant::SQLiteEngine::Query
         @plain = false
       else
         rows = ListPace.rows_before_next_turn(@rows)
-        @source.pause_after(rows)
+        pause_plain_after(rows)
         @rows += rows
       end
     end
 
-    # Reads up to *steps* more entries.
-    private def gather(frame : Frame, steps : UInt64) : Nil
+    # Reads as many more entries as it may.
+    private def gather(frame : Frame) : Nil
       cursor = @index_cursor ||= new_index_cursor
       wanted = nil
       unless @started
         cursor.forget_position
         wanted = @keys.at_or_after([] of Value)
       end
-      while steps > 0
+      while @at_once || @balance.allows_a_read?
         moved = if wanted
                   cursor.seek(wanted)
                 else
@@ -481,9 +532,8 @@ module Grant::SQLiteEngine::Query
                 end
         @started = true
         return @complete = true unless moved
-        steps &-= 1
-        @steps += 1
         frame.session.tick
+        @balance.search_reads
         entry = cursor.record(@entry)
         wanted = @keys.at_or_after(entry)
         return @complete = true unless wanted
@@ -491,6 +541,8 @@ module Grant::SQLiteEngine::Query
         wanted = nil
         rowid = entry.last?
         @list_of_rowids << rowid if rowid.is_a?(Int64)
+        # The read of the row for its place, which comes when the search is complete.
+        @balance.search_reads unless @row_order.columns.empty?
       end
     end
 

@@ -99,7 +99,7 @@ module Grant::SQLiteEngine::Query
     getter? paused = false
 
     # Reads *rows* more rows, then `advance` answers false and `paused?` is true.
-    def pause_after(rows : UInt32) : Nil
+    protected def pause_after(rows : UInt32) : Nil
       @paused = false
       @rows_until_pause = rows
     end
@@ -125,24 +125,27 @@ module Grant::SQLiteEngine::Query
     abstract def last_place : Array(Value)
 
     # Starts again with the first row after *place* (see `last_place`).
-    abstract def resume_after(place : Array(Value)) : Nil
+    protected abstract def resume_after(place : Array(Value)) : Nil
 
     # Starts again with the first row at or after *rowid*, in rowid order.
-    def resume_at(rowid : Int64) : Nil
+    protected def resume_at(rowid : Int64) : Nil
       raise UnsupportedSQL.new("a start by rowid in the order of an index")
+    end
+
+    # The rowid after *rowid* in the direction of the scan; nil past the last one.
+    protected def rowid_beside(rowid : Int64) : Int64?
+      return if rowid == (is_reverse_scan? ? Int64::MIN : Int64::MAX)
+      is_reverse_scan? ? rowid - 1 : rowid + 1
+    end
+
+    # Whether it reads the whole table each time that it is opened.
+    def reads_whole_table? : Bool
+      false
     end
 
     # The lowest and the highest rowid that it reads.
     def rowid_bounds : {Int64, Int64}
       {Int64::MIN, Int64::MAX}
-    end
-  end
-
-  # The rowid beside *rowid* in the direction of a scan; nil past the last one.
-  module RowidStep
-    def self.after(rowid : Int64, reverse : Bool) : Int64?
-      return if rowid == (reverse ? Int64::MIN : Int64::MAX)
-      reverse ? rowid - 1 : rowid + 1
     end
   end
 
@@ -174,23 +177,27 @@ module Grant::SQLiteEngine::Query
       pause_after(UInt32::MAX)
     end
 
+    def reads_whole_table? : Bool
+      true
+    end
+
     # The rowid to start from; nil: the first row.
     @first_rowid : Int64? = nil
     @exhausted = false
 
     def last_place : Array(Value)
       cursor = @table_cursor
-      cursor ? [cursor.rowid.as(Value)] : [] of Value
+      cursor ? [cursor.rowid] of Value : [] of Value
     end
 
-    def resume_after(place : Array(Value)) : Nil
+    protected def resume_after(place : Array(Value)) : Nil
       rowid = place.last?
-      following = rowid.is_a?(Int64) ? RowidStep.after(rowid, is_reverse_scan?) : nil
+      following = rowid.is_a?(Int64) ? rowid_beside(rowid) : nil
       return resume_at(following) if following
       @exhausted = true
     end
 
-    def resume_at(rowid : Int64) : Nil
+    protected def resume_at(rowid : Int64) : Nil
       @first_rowid = rowid
       @started = false
     end
@@ -266,14 +273,16 @@ module Grant::SQLiteEngine::Query
     end
 
     def advance(frame : Frame) : Bool
-      frame.session.tick
       if cursor = @table_cursor
         return advance_filtered(frame, cursor) unless @list_of_terms.empty?
-        return false if pause_now? || !move(cursor)
+        return false if pause_now?
+        frame.session.tick
+        return false unless move(cursor)
         frame.list_of_rowids[@slot] = cursor.row(@table, @use, @buffer)
         frame.list_of_rows[@slot] = @buffer
         return true
       end
+      frame.session.tick
       cursor = @key_cursor
       return false unless cursor
       moved = @started ? cursor.advance : cursor.first
@@ -290,7 +299,9 @@ module Grant::SQLiteEngine::Query
       undecoded = @list_of_undecoded
       frame.list_of_pending[@slot] = nil if frame.list_of_pending.unsafe_fetch(@slot)
       loop do
-        return false if pause_now? || !move(cursor)
+        return false if pause_now?
+        frame.session.tick
+        return false unless move(cursor)
         rowid = cursor.header(@header)
         # Every column a term or the query reads is written before it is
         # read, so the buffer needs clearing only when its size is wrong.
@@ -309,7 +320,6 @@ module Grant::SQLiteEngine::Query
           @table.fill_columns(@header, rowid, @rest_positions, encoding, @buffer)
           return true
         end
-        frame.session.tick
       end
     end
 
@@ -453,17 +463,17 @@ module Grant::SQLiteEngine::Query
 
     def last_place : Array(Value)
       cursor = @cursor
-      cursor ? [cursor.rowid.as(Value)] : [] of Value
+      cursor ? [cursor.rowid] of Value : [] of Value
     end
 
-    def resume_after(place : Array(Value)) : Nil
+    protected def resume_after(place : Array(Value)) : Nil
       rowid = place.last?
-      following = rowid.is_a?(Int64) ? RowidStep.after(rowid, is_reverse_scan?) : nil
+      following = rowid.is_a?(Int64) ? rowid_beside(rowid) : nil
       return resume_at(following) if following
       @empty = true
     end
 
-    def resume_at(rowid : Int64) : Nil
+    protected def resume_at(rowid : Int64) : Nil
       is_reverse_scan? ? (@high = rowid) : (@start = rowid)
       @started = false
     end
@@ -512,8 +522,9 @@ module Grant::SQLiteEngine::Query
     end
 
     def advance(frame : Frame) : Bool
+      return false if pause_now?
       frame.session.tick
-      return false if @empty || pause_now?
+      return false if @empty
       cursor = @cursor
       return false unless cursor
       start = @is_reverse_scan ? (@high || Int64::MAX) : @start
@@ -573,7 +584,7 @@ module Grant::SQLiteEngine::Query
       cursor ? cursor.record : [] of Value
     end
 
-    def resume_after(place : Array(Value)) : Nil
+    protected def resume_after(place : Array(Value)) : Nil
       ValueBuffer.refill(@seek_key, place)
       @strict_low = true
       @started = false
@@ -799,8 +810,9 @@ module Grant::SQLiteEngine::Query
     end
 
     def advance(frame : Frame) : Bool
+      return false if pause_now?
       frame.session.tick
-      return false if @empty || pause_now?
+      return false if @empty
       index_cursor = @index_cursor
       table_cursor = @table_cursor
       return false unless index_cursor && table_cursor
@@ -863,7 +875,7 @@ module Grant::SQLiteEngine::Query
 
     # Whether *entry*, or the first values of one, lies past the bound at which
     # the scan ends.
-    def past_last?(entry : Array(Value)) : Bool
+    protected def past_last?(entry : Array(Value)) : Bool
       return false unless @has_high
       position = @probe.size
       collation = @order.collations[position]? || Collation::Binary

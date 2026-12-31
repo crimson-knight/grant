@@ -21,7 +21,7 @@ module Grant::SQLiteEngine::Query
     # Evaluates the values, those of a constant list once for each run. False
     # when one raises an error: the plain plan then runs alone, which raises it
     # when it reads a row, as it does without a search.
-    def read(frame : Frame) : Bool
+    protected def read(frame : Frame) : Bool
       again = frame.same_run?(@read_for, @read_run)
       @read_for = nil
       @list_of_values.each_with_index do |values, column|
@@ -53,6 +53,9 @@ module Grant::SQLiteEngine::Query
       found.truncate(0, kept)
     end
 
+    # The most keys that the values can give, known before they are read.
+    getter most_keys : UInt32 { @list_of_values.product(1_u32, &.size.to_u32) }
+
     # The number of different keys.
     def size : UInt32
       @columns.product(1_u32, &.size.to_u32)
@@ -61,7 +64,7 @@ module Grant::SQLiteEngine::Query
     # The first key at or after *entry* in the order of the scan, compared by the
     # key's columns; *entry* may hold fewer. Nil when there is none. The array is
     # filled again by the next call.
-    def at_or_after(entry : Array(Value)) : Array(Value)?
+    protected def at_or_after(entry : Array(Value)) : Array(Value)?
       return if @columns.any?(&.empty?)
       column = 0
       while column < @columns.size && column < entry.size
@@ -93,7 +96,7 @@ module Grant::SQLiteEngine::Query
     end
 
     # Yields each key in the order of the scan, in the array of `at_or_after`.
-    def each(& : Array(Value) ->) : Nil
+    protected def each(& : Array(Value) ->) : Nil
       Indexable.each_cartesian(@columns) do |key|
         ValueBuffer.refill(@key, key)
         yield @key

@@ -6,30 +6,86 @@ module Grant::SQLiteEngine::Query
     # The most keys that are searched side by side, one cursor for each.
     FEW_KEYS = 16_u32
 
-    # The plain plan reads this many rows for each step that a search takes, so a
-    # search that turns out useless adds a quarter at most.
-    ROWS_FOR_A_STEP = 4_u32
-
     # The rows between two turns of the search: the fewest and the most.
     FIRST_ROWS_OF_A_TURN =  16_u32
     LAST_ROWS_OF_A_TURN  = 256_u32
-
-    # The rows of the plain plan before a search for *keys* keys takes its first
-    # turn, in which it can end when each key has one row at most.
-    def self.rows_before_first_turn(keys : UInt32) : UInt32
-      (keys + 1) * ROWS_FOR_A_STEP
-    end
 
     # The rows of the plain plan before the next turn, when it has read *rows*.
     def self.rows_before_next_turn(rows : UInt64) : UInt32
       (rows // 2).clamp(FIRST_ROWS_OF_A_TURN.to_u64, LAST_ROWS_OF_A_TURN.to_u64).to_u32
     end
+  end
 
-    # The steps a search may take now, after *steps* steps, when the plain plan
-    # has read *rows* rows.
-    def self.steps_allowed(rows : UInt64, steps : UInt64) : UInt64
-      wanted = rows // ROWS_FOR_A_STEP
-      wanted > steps ? wanted - steps : 0_u64
+  # What the searches of one source have read in a statement, against the rows
+  # that the plain plan reads for the same answer. A subquery or a joined table
+  # is read once for each outer row, so a few reads too many would add up there.
+  #
+  # A read of the search costs `ROWS_FOR_A_READ`. A row that the plain plan reads
+  # pays one back. So while nothing is owed, the statement reads a quarter more
+  # than the plain plan at most.
+  class ReadBalance
+    ROWS_FOR_A_READ = 4_i64
+
+    # What the searches have cost and no row has paid for yet; below zero: what
+    # they may still cost.
+    getter owed = 0_i64
+    @rows_of_this_run = 0_i64
+    @most_rows_of_a_run = 0_i64
+
+    # Starts again for another run of the statement.
+    def restart : Nil
+      @owed = @rows_of_this_run = @most_rows_of_a_run = 0_i64
+    end
+
+    # The source is opened for its next outer row.
+    def next_run : Nil
+      @rows_of_this_run = 0_i64
+    end
+
+    # Whether a search for a few keys may come before the plain plan. The first
+    # one of a statement always may.
+    def goes_first? : Bool
+      @owed <= 0
+    end
+
+    # The rows that the plain plan reads before a search of *reads* reads is paid
+    # for, with all that is owed.
+    def rows_before(reads : UInt32) : UInt32
+      Math.min(Math.max(@owed, 0_i64) + reads * ROWS_FOR_A_READ, UInt32::MAX.to_i64 - 1).to_u32
+    end
+
+    # The search has read *count* entries or rows.
+    def search_reads(count : Int32 = 1) : Nil
+      @owed += count * ROWS_FOR_A_READ
+    end
+
+    # The plain plan has read *count* rows.
+    def plain_reads(count : UInt32) : Nil
+      @owed -= count
+      count_rows(count.to_i64)
+    end
+
+    # The search gives a row with its last read, which the plain plan reads too.
+    def row_given : Nil
+      @owed -= ROWS_FOR_A_READ + 1
+      count_rows(1_i64)
+    end
+
+    # The search is at the end, where the plain plan has read the whole table: at
+    # least the rows that an earlier run has shown.
+    def whole_table_read : Nil
+      @owed -= @most_rows_of_a_run - @rows_of_this_run
+      @rows_of_this_run = @most_rows_of_a_run
+    end
+
+    # Whether the search may read on beside the plain plan.
+    def allows_a_read? : Bool
+      @owed <= -ROWS_FOR_A_READ
+    end
+
+    private def count_rows(count : Int64) : Nil
+      @rows_of_this_run += count
+      @most_rows_of_a_run = Math.max(@most_rows_of_a_run, @rows_of_this_run)
     end
   end
 
@@ -49,8 +105,8 @@ module Grant::SQLiteEngine::Query
     SPARSE_ROWS = 4_u32
     # The matches that one measure spans.
     MEASURED_MATCHES = 16_u32
-    # The matches before the first measure.
-    FIRST_MEASURE = 64_u32
+    # The matches before the first measure: enough to pay for it (`ReadBalance`).
+    FIRST_MEASURE = 256_u32
     # The most matches between two measures.
     LAST_MEASURE = 4_096_u32
     # The rows that the scan reads at a stretch: the first and the longest.
