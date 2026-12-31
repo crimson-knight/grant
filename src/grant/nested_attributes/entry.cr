@@ -16,6 +16,8 @@ module Grant::NestedAttributes
     # True once the transaction that this entry was submitted in rolled back,
     # so the row that it names may have gone with it.
     getter? may_have_lost_row = false
+    # The own fields, as submitted.
+    @attributes : Hash(String, Grant::Columns::Type)
     # The entries before this one, the oldest first, whose child it edits after a
     # rollback. Their fields are written with these (#758).
     @earlier : Array(Entry)?
