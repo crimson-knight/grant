@@ -16,6 +16,24 @@ module ClassNames
     Operation Policy Rules Start TransactionStart
   )
 
+  # Each place of *source* where Grant writes out a model that it found itself
+  # without `::` in front of the name. In Grant's own code the name can then
+  # mean a class of Grant.
+  def self.models_without_colons(source : String) : Array(String)
+    found = %w(@type)
+    source.scan(/(?:\bfor (\w+)(?:, \w+)? in|\b(\w+) =) [^\n]*?\b(?:all_)?(?:subclasses|includers|superclass)\b/) do |match|
+      found << (match[1]? || match[2])
+    end
+    model = found.uniq!.map { |name| Regex.escape(name) }.join('|')
+    # A list of models gives one with `first`, `last` or an index.
+    written = /\{\{(?:[^}"]*[?:(] *)?-? *(?:#{model})(?:\.(?:first|last|class|resolve|name|id)|\[\d+\])*(?: *: *[^}]*)? *-?\}\}/
+    source.lines.compact_map do |line|
+      # Texts and full names are fine, so they go first.
+      code = line.gsub(/"(?:\\.|\{\{.*?\}\}|[^"\\])*"/, "\"\"").gsub(/::\\?\{\{/, "")
+      line.strip if code.matches?(written) && !code.lstrip.starts_with?('#')
+    end
+  end
+
   # What each block of a model found under the names, in the order of the blocks.
   class_getter notes = [] of {String, Array(String)}
 
@@ -410,6 +428,35 @@ describe ClassNames do
     if advice = ClassNames.advice(ClassNames.found_in_the_model, ClassNames::LISTED_IN_THE_MODEL)
       fail advice
     end
+  end
+
+  it "finds each model that Grant writes out by its full name" do
+    root = File.expand_path("../../../src", __DIR__)
+    places = Dir.glob("#{root}/**/*.cr").flat_map do |path|
+      ClassNames.models_without_colons(File.read(path)).map { |line| "#{path.lchop(root)}: #{line}" }
+    end
+    places.should eq([] of String)
+  end
+
+  it "finds a model that is written out by its short name" do
+    heirs = "{% heirs = @type.all_subclasses.reject(&.abstract?) %}\n"
+    {
+      "#{heirs}return {{ @type.abstract? ? heirs.first : \"self\".id }}.allocate",
+      "#{heirs}{{ heirs.first }}.allocate",
+      "{% for klass in Grant::Base.all_subclasses %}\n{{klass}}.table_name",
+      "{{ @type.name.id }}.new",
+      "record.as({{@type}})",
+    }.each { |source| ClassNames.models_without_colons(source).should eq([source.lines.last]) }
+  end
+
+  it "accepts a full name, a text and what is no model" do
+    {
+      "{% for klass in Grant::Base.all_subclasses %}\n::{{klass}}.table_name",
+      "record.as(::\\{{@type}})",
+      "Log.error { \"{{@type}} raised\" }",
+      "{{@type.name.stringify}}",
+      "# {{ @type }}.new",
+    }.each { |source| ClassNames.models_without_colons(source).should be_empty }
   end
 
   describe ".advice" do

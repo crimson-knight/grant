@@ -188,9 +188,9 @@ module Grant::Counters
             # A record checked the caller's amount before changing memory.
             # Its pending edit can make the internal difference wider than Int64.
             decimal.checked(amount) unless from_record
-            expression = decimal.assignment(column_name, placeholder)
+            expression, bound = decimal.assignment(column_name, placeholder, amount)
             set_clause << "#{column_name} = #{expression}"
-            set_values << amount.to_s
+            set_values << bound
             next
           end
         {% end %}

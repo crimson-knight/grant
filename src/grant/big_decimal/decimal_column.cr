@@ -8,8 +8,12 @@ struct Grant::Counters::DecimalColumn
   MYSQL_SCALE    =   30_u16
   POSTGRES_SCALE = 1000_u16
 
+  # Places that MySQL keeps past the scale while it adds, for a row that holds
+  # more than the model. The rest of its 65 digits stands before the point.
+  MYSQL_SPARE_PLACES = 15_u16
+
   # Stores a scale checked against the adapter before narrowing.
-  def initialize(@scale : UInt16, @sqlite : Bool)
+  def initialize(@scale : UInt16, @sqlite : Bool, @postgres : Bool = false)
   end
 
   # The rule for a declared *scale*, or nil without one that the database supports.
@@ -23,7 +27,7 @@ struct Grant::Counters::DecimalColumn
             else
               MYSQL_SCALE
             end
-    new(scale.to_u16, adapter.sqlite?) if 0 <= scale <= limit
+    new(scale.to_u16, adapter.sqlite?, adapter.postgres?) if 0 <= scale <= limit
   end
 
   # Converts a supported amount before the record or the row changes.
@@ -62,13 +66,47 @@ struct Grant::Counters::DecimalColumn
     value.round(@scale.to_i32, mode: :ties_away)
   end
 
-  # Builds an expression for a decimal text bind. SQLite uses decimal
-  # arithmetic inside the atomic UPDATE, including on rows written by raw SQL.
+  # Builds the expression that adds *amount*, and the text to bind to its
+  # placeholder. SQLite uses decimal arithmetic inside the atomic UPDATE,
+  # including on rows written by raw SQL.
   # The servers round here too: the table may hold more places than the model.
-  # collar: none, __apply_counter_update calls it. decimal_counters_spec.cr checks mixed binds with touch.
-  def assignment(quoted : String, placeholder : String) : String
-    stored = "COALESCE(#{quoted}, 0)"
-    @sqlite ? "grant_decimal_add(#{stored}, #{placeholder}, #{@scale})" : "ROUND(#{stored} + #{placeholder}, #{@scale})"
+  # The column of the table can be a floating-point one, which no server rounds
+  # like a decimal, so both numbers become decimals by their text first.
+  # collar: none, __apply_counter_update calls it. decimal_counters_spec.cr checks mixed binds with touch, decimal_table_types_spec.cr each type of the table.
+  def assignment(quoted : String, placeholder : String, amount : BigDecimal) : {String, String}
+    if @sqlite
+      {"grant_decimal_add(COALESCE(#{quoted}, 0), #{placeholder}, #{@scale})", amount.to_s}
+    elsif @postgres
+      # The amount takes the type of the column, as it does in a plain sum.
+      {"ROUND(COALESCE(#{quoted}, 0)::text::numeric + COALESCE(#{placeholder}, #{quoted})::text::numeric, #{@scale})", amount.to_s}
+    else
+      mysql_assignment(quoted, placeholder, amount)
+    end
+  end
+
+  # MySQL has to be told how many places a decimal has, and it has 30 at most.
+  # An amount with more places is added in tenths or hundredths of the last one,
+  # so that the sum is rounded once.
+  private def mysql_assignment(quoted : String, placeholder : String, amount : BigDecimal) : {String, String}
+    # Half of the 30th place is a 31st one. Of all digits past it the sum only needs to know that there are some.
+    if amount.scale > MYSQL_SCALE + 1
+      unit = BigInt.new(10) ** (amount.scale - MYSQL_SCALE - 1)
+      amount = BigDecimal.new(amount.value.tdiv(unit) * 10 + amount.value.remainder(unit).sign, MYSQL_SCALE + 2)
+    end
+    type = "DECIMAL(65, #{{@scale + MYSQL_SPARE_PLACES, amount.scale}.max.clamp(..MYSQL_SCALE)})"
+    stored = "CAST(COALESCE(#{mysql_text(quoted)}, '0') AS #{type})"
+    past = amount.scale > MYSQL_SCALE ? (amount.scale - MYSQL_SCALE).to_i : 0
+    return {"CAST(#{stored} + CAST(#{placeholder} AS #{type}) AS DECIMAL(65, #{@scale}))", amount.to_s} if past == 0
+    unit = 10 ** past
+    {"CAST(ROUND(#{stored} * #{unit} + CAST(#{placeholder} AS #{type}), #{@scale.to_i - past}) / #{unit} AS DECIMAL(65, #{@scale}))", (amount * unit).to_s}
+  end
+
+  # The number in a MySQL column as text with all its digits. MySQL writes six
+  # digits of a FLOAT, which is right for 1.3 and wrong for 1234567. It is
+  # right when it differs from the column by less than a FLOAT can tell apart.
+  private def mysql_text(quoted : String) : String
+    short = "CAST(#{quoted} AS CHAR)"
+    "IF(ABS(#{short} - #{quoted}) <= ABS(#{quoted}) * 5.9e-8, #{short}, CAST(#{quoted} + 0 AS CHAR))"
   end
 
   alias SQLiteValue = (Int64 | Float64 | String | Bytes)?
@@ -94,8 +132,9 @@ end
 # model and no record.
 module Grant::Bulk::DecimalScale
   # Every kind of expression that a scale may hold, with the parts to look at.
-  # Three parts are answers: `record` asks the record, `self` asks it when the
-  # variable is `self`, and `name` when a method of the record has that name.
+  # Four parts are answers: `record` asks the record, `self` asks it when the
+  # variable is `self`, `name` when a method of the record has that name, and
+  # `class` asks the class of the record.
   # A kind without a row stops the build.
   PARTS = {
     "NumberLiteral"       => %w(),
@@ -115,7 +154,7 @@ module Grant::Bulk::DecimalScale
     "Path"                => %w(),
     "Generic"             => %w(),
     "SizeOf"              => %w(),
-    "ClassVar"            => %w(),
+    "ClassVar"            => %w(class),
     "InstanceVar"         => %w(record),
     "ReadInstanceVar"     => %w(obj),
     "Var"                 => %w(self),
@@ -150,31 +189,32 @@ module Grant::Counters::ClassMethods
   # :nodoc:
   # The declared scale of a BigDecimal column, which its setter rounds to on
   # every database, or nil. Raises for a scale that asks the record: there is
-  # none here, and an amount must not be stored unrounded.
+  # none here, and an amount must not be stored unrounded. An abstract model
+  # answers only with a scale that every model below it has. Another model with
+  # models below it answers unless the scale asks the class of the record.
   # collar: none, `__decimal_column` calls it. decimal_column_spec.cr reads it for missing and unsupported scales.
   def __decimal_scale(column : String) : Int32?
     {% for ivar in @type.instance_vars %}
       {% ann = ivar.annotation(Grant::Column) %}
       {% if ann && @type.has_method?("__decimal_scale_of_#{ivar.name}") %}
         if column == {{ ivar.name.stringify }}
-          {% parts_of = Grant::Bulk::DecimalScale::PARTS; asks_the_record = false; asks_the_class = false; nodes = [ann[:scale]]; written = ann[:scale].stringify.gsub(/\s*\n\s*/, "; ") %}
+          {% parts_of = Grant::Bulk::DecimalScale::PARTS; asks_the_record = false; asks_the_class = false; nodes = @type.abstract? ? [] of Nil : [ann[:scale]]; written = ann[:scale].stringify.gsub(/\s*\n\s*/, "; ") %}
           {% for node in nodes %}
             {% parts = parts_of[node.class_name] %}
-            {% ann[:scale].raise "Grant cannot tell whether `scale: #{written.id}` of #{@type.name}##{ivar.name} asks the record: it holds `#{node.stringify.gsub(/\s*\n\s*/, "; ").id}` (#{node.class_name.id}). Give the scale as a number, a constant or a class method" if parts == nil %}
+            {% ann[:scale].raise "Grant cannot tell whether `scale: #{written.id}` of #{@type.name}##{ivar.name} asks the record: it holds #{node.stringify.empty? ? "a part".id : "`#{node.stringify.gsub(/\s*\n\s*/, "; ").id}`".id} (#{node.class_name.id}). Give the scale as a number, a constant or a class method" if parts == nil %}
             {% asks_the_record = true if parts.includes?("record") || (parts.includes?("self") && node.id == "self") %}
             {% caller = parts.includes?("receiver") ? node.receiver : (parts.includes?("name") ? node.obj : nil) %}
             {% if parts.includes?("name") && !caller && !node.global? %}
               {% if @type.has_method?(node.name.stringify) %}
                 {% asks_the_record = true %}
               {% elsif !@top_level.has_method?(node.name.stringify) %}
-                {% ann[:scale].raise "Grant cannot tell whether `scale: #{written.id}` of #{@type.name}##{ivar.name} asks the record: it finds no method `#{node.name}`. Give the scale as a number, a constant or a class method" %}
+                {% ann[:scale].raise "Grant cannot tell whether `scale: #{written.id}` of #{@type.name}##{ivar.name} asks the record: it finds no method `#{node.name}`, or a private one. Give the scale as a number, a constant or a class method" %}
               {% end %}
             {% end %}
-            {% if parts.includes?("receiver") && caller && caller.id == "self" && node.name == "class" %}
-              {% asks_the_class = true %}
-            {% elsif parts.includes?("receiver") && caller %}
-              {% nodes << caller %}
-            {% end %}
+            # `self.class` is a class, so it asks nothing else of the record.
+            {% of_class = parts.includes?("receiver") && caller && caller.id == "self" && node.name == "class" %}
+            {% asks_the_class = true if of_class || parts.includes?("class") %}
+            {% nodes << caller if parts.includes?("receiver") && caller && !of_class %}
             {% nodes << node.block if parts.includes?("block") && node.block %}
             {% nodes << node.block_arg if parts.includes?("block_arg") && node.block_arg %}
             {% nodes << node.obj if parts.includes?("obj") && node.obj %}
@@ -201,18 +241,29 @@ module Grant::Counters::ClassMethods
             {% node.conds.each { |part| nodes << part } if parts.includes?("conds") %}
             {% node.rescues.each { |part| nodes << part } if parts.includes?("rescues") && node.rescues %}
           {% end %}
-          # An abstract model has no record of its own. A model that inherits the
-          # column answers for it, unless each of them can give another scale.
-          {% heirs = @type.all_subclasses.reject(&.abstract?) %}
           {% if asks_the_record %}
             raise ArgumentError.new({{ "The scale of #{ivar.name} asks the record (`scale: #{written.id}`), so #{@type.name} cannot round it for a row alone. Call increment! or decrement! on the record" }})
-          {% elsif @type.abstract? && (asks_the_class || heirs.empty?) %}
-            raise ArgumentError.new({{ "The scale of #{ivar.name} (`scale: #{written.id}`) is not known for the abstract #{@type.name}. Call it on a model that inherits from it" }})
-          {% else %}
+          {% elsif asks_the_class && !@type.all_subclasses.empty? %}
+            raise ArgumentError.new({{ "The scale of #{ivar.name} (`scale: #{written.id}`) is not known for a row of #{@type.name}: a model that inherits from it can give another. Call increment! or decrement! on the record" }})
+          {% elsif !@type.abstract? %}
             # It reads nothing of the record, so an empty one answers like any other.
-            return {{ @type.abstract? ? heirs.first : "self".id }}.allocate.__decimal_scale_of_{{ ivar.name.id }}
+            return self.allocate.__decimal_scale_of_{{ ivar.name.id }}
+          {% elsif @type.class.has_method?("__shared_decimal_scale_of_#{ivar.name}") %}
+            return self.__shared_decimal_scale_of_{{ ivar.name.id }}
+          {% else %}
+            raise ArgumentError.new({{ "The scale of #{ivar.name} (`scale: #{written.id}`) is not known for the abstract #{@type.name}. Call it on a model that inherits from it" }})
           {% end %}
         end
+      {% end %}
+    {% end %}
+    # The table can have a column that only a model below this one declares.
+    {% begin %}
+      {% below = [] of Nil %}
+      {% for model in @type.all_subclasses %}
+        {% model.instance_vars.each { |ivar| below << ivar.name.stringify if model.has_method?("__decimal_scale_of_#{ivar.name}") && !@type.has_method?("__decimal_scale_of_#{ivar.name}") } %}
+      {% end %}
+      {% unless below.empty? %}
+        raise ArgumentError.new("The scale of #{column} is not known for #{name}. Call it on a model that declares the column") if { {{ below.uniq.splat }} }.includes?(column)
       {% end %}
     {% end %}
     nil
