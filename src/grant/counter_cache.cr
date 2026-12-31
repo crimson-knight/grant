@@ -120,6 +120,7 @@ module Grant::CounterCache
     # ```
     # User.reset_counters(1, :posts)
     # ```
+    # collar: none, the model counter API calls it. decimal_key_lookup_spec.cr checks the correlated comparison.
     def reset_counters(id : Grant::Querying::IdValue, *associations : Symbol, touch : Bool | Symbol | Array(Symbol) = false) : Int64
       guard_writes!
       updated = 0_i64
@@ -136,6 +137,7 @@ module Grant::CounterCache
                  raise ArgumentError.new("#{name}##{association} has no counter cache; declare `counter_cache:` on the child's belongs_to")
         child_class = Grant::AssociationRegistry.model_class(reflection.class_name) ||
                       raise Grant::AssociationNotFoundError.new(name, association.to_s)
+        Grant::Query::DecimalReading.check_key_pair(self, reflection.primary_key, child_class, reflection.foreign_key)
         child_table = child_class.table_name
         subquery = "(SELECT COUNT(*) FROM #{quote(child_table)} WHERE #{quote(child_table)}.#{adapter.quote(reflection.foreign_key)} = #{quoted_table_name}.#{quote(reflection.primary_key)})"
         relation = __counter_write_scope.where(primary_name, :eq, id.as(Grant::Columns::Type))
@@ -229,7 +231,10 @@ module Grant::AssociationOptions
             {column => delta})
           if association_loaded?({{association_name.id.stringify}})
             if parent = get_loaded_association({{association_name.id.stringify}}).as?({{model_class.id}})
-              parent.__counter_adjust_in_memory(column, delta) if parent.read_attribute({{model_class.id}}.primary_name) == parent_key
+              key_column = {{ model_class.id }}.primary_name
+              if {{ model_class.id }}.__matches_key?(key_column, parent.read_attribute(key_column), parent_key)
+                parent.__counter_adjust_in_memory(column, delta)
+              end
             end
           end
         end

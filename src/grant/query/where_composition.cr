@@ -95,7 +95,12 @@ class Grant::Query::Builder(Model)
 
     field = resolve_column_alias(field)
     {% if Model.class.has_method?(:coerce_where_value) %}
-      value = Model.coerce_where_value(field, value)
+      bound = Model.coerce_where_value(field, value)
+      if bound.nil? && !value.nil? && value.is_a?(Grant::Columns::Type) && Model.__decimal_lookup?(field)
+        add_field_condition(join, field, :misfit_eq, value)
+        return
+      end
+      value = bound
     {% end %}
     if value.is_a?(Array)
       add_array_condition_per_type(join, field, value)
@@ -180,7 +185,12 @@ class Grant::Query::Builder(Model)
       elsif item.nil?
         has_nil = true
       else
-        scalars << Model.__decimal_operand(field, item)
+        if Model.__decimal_lookup?(field)
+          bound = Model.__stored_key(field, item)
+          scalars << bound unless bound.nil?
+        else
+          scalars << Model.__decimal_operand(field, item)
+        end
       end
     end
 
@@ -273,14 +283,14 @@ class Grant::Query::Builder(Model)
   # `where(author: user)`, `where(author: [a, b])`, `where(author: nil)`: the
   # foreign key (plus the type column of a polymorphic association) of the
   # given records. Only the key of each record is read; nothing is loaded.
+  # collar: none, the named association filters call it. decimal_primary_key_spec.cr checks one owner and a list.
   private def add_association_condition(join : Symbol, name : String, value) : Nil
     reflection = Grant::AssociationRegistry.reflection(Model.name, name) || raise Grant::AssociationNotFoundError.new(Model.name, name)
-    entries = association_key_entries(value)
     foreign_key = reflection.foreign_key
+    entries = association_key_entries(foreign_key, value)
 
     if entries.empty?
-      own_where_fields << {join: join, stmt: "1=0", value: nil.as(Grant::Columns::Type)}
-      return
+      return empty_association_condition(join, foreign_key, value)
     end
 
     unless reflection.polymorphic?
@@ -330,18 +340,33 @@ class Grant::Query::Builder(Model)
     register_raw_where_column(predicate, foreign_key)
   end
 
+  # collar: none, owner filters call it. decimal_condition_spec.cr checks a missing owner and an empty list.
+  private def empty_association_condition(join : Symbol, column : String, value) : Nil
+    if Model.__decimal_lookup?(column)
+      first = value.is_a?(Array) ? value.first? : value
+      key = first.is_a?(Grant::Base) ? Grant::Polymorphic.primary_key_of(first) : first
+      if key.is_a?(Grant::Columns::Type) && !key.nil?
+        return add_field_condition(join, column, value.is_a?(Array) ? :misfit_in : :misfit_eq, key)
+      end
+    end
+    own_where_fields << {join: join, stmt: "1=0", value: nil.as(Grant::Columns::Type)}
+  end
+
   # Foreign key and polymorphic type name for each value passed under an
   # association name: a record contributes its primary key and class name, a
   # scalar or nil is taken as the key itself.
-  private def association_key_entries(value) : Array(Tuple(Grant::Columns::Type, String?))
+  private def association_key_entries(foreign_key : String, value) : Array(Tuple(Grant::Columns::Type, String?))
     entries = [] of Tuple(Grant::Columns::Type, String?)
     if value.is_a?(Array)
-      value.each { |item| entries.concat(association_key_entries(item)) }
+      value.each { |member| entries.concat(association_key_entries(foreign_key, member)) }
     elsif value.is_a?(Grant::Base)
       key_name = value.class.primary_name || raise ArgumentError.new("#{value.class.name} has no primary key to match an association against")
-      entries << {value.read_attribute(key_name).as(Grant::Columns::Type), value.class.polymorphic_name}
+      key = value.read_attribute(key_name)
+      bound = Model.__stored_key(foreign_key, key)
+      entries << {bound, value.class.polymorphic_name} if key.nil? || !bound.nil?
     elsif value.is_a?(Grant::Columns::Type)
-      entries << {value, nil.as(String?)}
+      bound = Model.__stored_key(foreign_key, value)
+      entries << {bound, nil.as(String?)} if value.nil? || !bound.nil?
     else
       raise ArgumentError.new("Cannot compare an association with a #{value.class.name}")
     end
@@ -403,12 +428,32 @@ class Grant::Query::Builder(Model)
     chain_copy.where_not!(matches)
   end
 
+  # Keeps a single rejected predicate editable when a scope is inverted.
+  # collar: none, where.not and invert_where call it. decimal_condition_spec.cr checks rewhere after negation.
+  private def inverted_misfit(fields : Array(WhereField)) : FieldClause?
+    return unless fields.size == 1
+    clause = fields.first
+    return unless clause.is_a?(FieldClause)
+    op = case clause[:operator]
+         when :misfit_eq  then :misfit_not
+         when :misfit_not then :misfit_eq
+         when :misfit_in  then :misfit_nin
+         when :misfit_nin then :misfit_in
+         else                  return
+         end
+    {join: :and, field: clause[:field], operator: op, value: clause[:value]}
+  end
+
   # Folds *source*'s WHERE conditions into one `(...)` or `NOT (...)` clause
   # ANDed onto this relation, keeping the bind values in order.
   private def append_where_group(source : Builder(Model), negated : Bool = false) : self
     return self if source.where_fields.empty?
 
     collapse_or_fields!
+    if negated && (inverse = inverted_misfit(source.where_fields))
+      own_where_fields << inverse
+      return self
+    end
     assembler_for_group = assembler
     sql = assembler_for_group.where_group_sql(source.where_fields)
     own_where_fields << {join: :and, stmt: "#{negated ? "NOT " : ""}(#{sql})", values: assembler_for_group.numbered_parameters}
@@ -437,8 +482,13 @@ class Grant::Query::Builder(Model)
   # # => WHERE NOT (active = true AND role = 'admin')
   # ```
   @[TypeOnce]
+  # collar: none, invert_where calls it. decimal_condition_spec.cr checks double inversion and column removal.
   def invert_where! : self
     return self if @where_fields.empty?
+    if inverse = inverted_misfit(@where_fields)
+      own_where_fields[0] = inverse
+      return self
+    end
 
     group_assembler = assembler
     sql = group_assembler.where_group_sql(@where_fields)
@@ -579,7 +629,7 @@ class Grant::Query::Builder(Model)
       replaced = Set(String).new
       incoming.each do |clause|
         if clause.is_a?(FieldClause)
-          replaced << where_column_key(clause[:field]) if clause[:operator] == :eq || clause[:operator] == :in
+          replaced << where_column_key(clause[:field]) if clause[:operator].in?(:eq, :in, :misfit_eq, :misfit_in)
         elsif (registered = other.raw_where_column(clause[:stmt])) && registered[1]
           replaced << registered[0]
         end
@@ -765,6 +815,7 @@ class Grant::Query::Builder(Model)
   end
 
   @[TypeOnce]
+  # collar: none, excluding and without call it. decimal_primary_key_spec.cr checks both rows of a pair.
   private def exclude_composite_keys(columns : Array(String), records : Array(Model)) : Nil
     alternatives = [] of String
     values = [] of Grant::Columns::Type
@@ -775,7 +826,7 @@ class Grant::Query::Builder(Model)
       next unless columns.all? { |column| !key_values[column]?.nil? }
 
       alternatives << "(#{columns_sql.map { |sql| "#{sql} = ?" }.join(" AND ")})"
-      columns.each { |column| values << key_values[column] }
+      columns.each { |column| values << Model.__stored_key(column, key_values[column]) }
     end
     return if alternatives.empty?
 

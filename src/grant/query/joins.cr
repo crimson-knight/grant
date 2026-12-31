@@ -86,8 +86,10 @@ module Grant::Query::JoinSupport
         on = if Grant::CompositeAssociation.composite?(foreign_key)
                Grant::CompositeAssociation.join_on(meta[:type] == :belongs_to, owner, target_class, ref, owner_ref, foreign_key, primary_key)
              elsif meta[:type] == :belongs_to
+               Grant::Query::DecimalReading.check_key_pair(target_class, primary_key, owner, foreign_key)
                "#{ref}.#{primary_key} = #{owner_ref}.#{foreign_key}"
              else
+               Grant::Query::DecimalReading.check_key_pair(owner, primary_key, target_class, foreign_key)
                "#{ref}.#{foreign_key} = #{owner_ref}.#{primary_key}"
              end
         with_scope(on, reflection, ref, owner)

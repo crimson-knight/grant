@@ -15,6 +15,7 @@ class Grant::AssociationLoader
   # Like the lazy reader, every record gets each target once.
   #
   # :nodoc:
+  # collar: none, the generated nested loader calls it. decimal_key_lookup_spec.cr checks the last target in each chain.
   def self.preload_nested_through(records : Array(Grant::Base), name : String,
                                   through_name : String, source_name : String, collection : Bool,
                                   target_loader : Proc(Array(Grant::Columns::Type), Array(Grant::Base))? = nil, join_target_key : String = "",
@@ -29,7 +30,7 @@ class Grant::AssociationLoader
       target_values = key_values(followed, join_target_key)
       targets = target_values.empty? ? [] of Grant::Base : loader.call(target_values)
       targets.each do |target|
-        (targets_by_key[target.read_attribute(target_key)] ||= [] of Grant::Base) << target
+        (targets_by_key[target.__read_key(target_key)] ||= [] of Grant::Base) << target
       end
     else
       all_rows = join_rows_of.flat_map(&.itself)
@@ -41,7 +42,7 @@ class Grant::AssociationLoader
       seen = Set(Grant::Columns::Type).new
       join_rows_of[position].each do |row|
         found = if target_loader
-                  if follows_type?(row, type_column, type_value) && (key = row.read_attribute(join_target_key))
+                  if follows_type?(row, type_column, type_value) && (key = row.__read_key(join_target_key))
                     targets_by_key[key]? || [] of Grant::Base
                   else
                     [] of Grant::Base

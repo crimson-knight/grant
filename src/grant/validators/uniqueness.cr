@@ -90,7 +90,7 @@ module Grant::Validators
         if record.persisted?
           %primary_name = self.primary_name
           if %primary_name && (%primary_value = record.__read_validated_attribute(%primary_name))
-            query = query.where("#{self.quote(%primary_name)} != ?", %primary_value)
+            query = query.where("#{self.quote(%primary_name)} != ?", self.__stored_key(%primary_name, %primary_value))
           end
         end
 

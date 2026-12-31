@@ -99,6 +99,10 @@ module Grant::Normalization
       # The list and range paths convert each of their own operands. Convert a scalar
       # here so find_by and a named where use exactly the same operand.
       shape = Grant::Query::DecimalReading.declaration(self, field)
+      if shape.kind.fixed? && __decimal_lookup?(field)
+        return value if value.is_a?(Array)
+        return shape.stored_key(value, decimal_sqlite?) if value.is_a?(Grant::Columns::Type)
+      end
       if shape.integer_on_sqlite?
         return value if value.is_a?(Array)
         return shape.comparison(value, decimal_sqlite?) if value.is_a?(Grant::Columns::Type)
@@ -126,7 +130,70 @@ module Grant::Normalization
       shape.comparison(value, decimal_sqlite?)
     end
 
-    private def decimal_sqlite? : Bool
+    # Returns *value* as the key column *field* stores it. Every statement that
+    # names a row by its own key binds the result. Other keys pass unchanged.
+    # :nodoc:
+    # collar: none, create, update, delete and find call it. decimal_primary_key_spec.cr checks each statement.
+    def __stored_key(field : String, value : Grant::Columns::Type) : Grant::Columns::Type
+      shape = field.includes?('.') ? Grant::Query::DecimalReading.declaration(self, field) : __decimal_declaration(field)
+      shape.kind.fixed? ? shape.stored_key(value, decimal_sqlite?) : value
+    end
+
+    # Raises for an exact amount that a condition named and *column* would have to
+    # round. The setters report every other value they refuse on the new record.
+    # :nodoc:
+    # collar: none, build and find_or_create_by call it. decimal_condition_spec.cr checks both kinds of answer.
+    def __check_creation_amount(column : String, value : Grant::Columns::Type) : Nil
+      amount = value.is_a?(Grant::Money) ? value.amount : value
+      return unless amount.is_a?(Grant::Decimal128)
+      shape = __decimal_declaration(column)
+      amount.rescale(shape.scale.to_i32) if shape.kind.fixed?
+    end
+
+    # Matches submitted IDs to loaded rows, including form values.
+    # :nodoc:
+    # collar: none, list and collection finders call it. decimal_key_lookup_spec.cr checks spelling and order.
+    def __key_identity(value : Grant::Columns::Type, column : String? = primary_name) : String
+      return value.to_s unless column && __decimal_declaration(column, decimal_only: true).kind.fixed?
+      stored = __stored_key(column, value)
+      # An unsaved record has no key, and no row holds this amount: two different things.
+      return "no row: #{value}" if stored.nil? && !value.nil?
+      stored.to_s
+    end
+
+    # Keeps the strict comparison contract of ordinary narrow amount columns.
+    # :nodoc:
+    def __decimal_lookup?(field : String, *, nullable_list : Bool = false) : Bool
+      if field.includes?('.')
+        qualifier, _, column = field.rpartition('.')
+        model = qualifier == table_name ? self : Grant::Query::JoinedColumns.model_for(name, qualifier)
+        return false unless model
+      else
+        column = field
+        model = self
+      end
+      shape = model.__decimal_declaration(column, decimal_only: true)
+      return false unless shape.kind.fixed?
+      # A nullable list on a non-key amount retains its original text spellings.
+      return true if (shape.text_on_sqlite? && !nullable_list) || column == model.primary_name
+      return true if Grant::CompositeAssociation.key_columns_named(model.name).try(&.includes?(column))
+      owner = model.responds_to?(:sti_root) ? model.sti_root : model
+      Grant::AssociationRegistry.key_column?(owner.name, column)
+    end
+
+    # Checks equality in a loaded association without equating a miss with NULL.
+    # :nodoc:
+    # collar: none, loaded collection filters call it. decimal_key_lookup_spec.cr checks NULL and equivalent amounts.
+    def __matches_key?(field : String, actual : Grant::Columns::Type, requested : Grant::Columns::Type) : Bool
+      return actual.nil? && requested.nil? if actual.nil? || requested.nil?
+      return actual == requested unless __decimal_declaration(field).kind.fixed?
+      bound = __stored_key(field, requested)
+      !bound.nil? && bound == __stored_key(field, actual)
+    end
+
+    # Identifies SQLite even while a scatter query only has a quoting adapter.
+    # :nodoc:
+    def decimal_sqlite? : Bool
       {% if @type.class.has_method?(:quoting_adapter) %}
         quoting_adapter.sqlite?
       {% else %}
@@ -143,6 +210,13 @@ module Grant::Normalization
     # ```
     def coerce_exact_decimal_value(field : String, value)
       shape = Grant::Query::DecimalReading.declaration(self, field)
+      if value.is_a?(Array) && shape.kind.fixed? && __decimal_lookup?(field, nullable_list: value.any?(Nil))
+        on_sqlite = decimal_sqlite?
+        if shape.integer_on_sqlite? && on_sqlite
+          return value.compact_map { |key| shape.stored_key(key, true).as?(Int64) if key.is_a?(Grant::Columns::Type) }
+        end
+        return value.compact_map { |key| shape.stored_key(key, on_sqlite).as?(String) if key.is_a?(Grant::Columns::Type) }
+      end
       if shape.integer_on_sqlite?
         on_sqlite = decimal_sqlite?
         if value.is_a?(Array)

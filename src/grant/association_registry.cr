@@ -36,6 +36,20 @@ module Grant
       @@registry[model_class]?.try(&.[association_name]?)
     end
 
+    # Identifies a foreign key even when only the parent declares the association.
+    # :nodoc:
+    # collar: none, the structured equality builder calls it. decimal_key_lookup_spec.cr checks foreign keys with and without an inverse.
+    def self.key_column?(model : String, column : String) : Bool
+      @@reflections.any? do |owner, associations|
+        associations.any? do |_, reflection|
+          parent = reflection.belongs_to? ? reflection.class_name : owner
+          child = reflection.belongs_to? ? owner : reflection.class_name
+          (child == model && reflection.foreign_key == column) ||
+            (parent == model && reflection.primary_key == column)
+        end
+      end
+    end
+
     def self.get_for_model(model : Grant::Base, association_name : String) : AssociationMeta?
       get(model.class.name, association_name)
     end

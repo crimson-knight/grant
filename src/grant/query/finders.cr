@@ -95,13 +95,13 @@ module Grant::Query::Finders(Model)
   private def collect_equality_attributes(fields : Array(Grant::Query::WhereField), into attrs : Hash(String, Grant::Columns::Type)) : Nil
     fields.each do |condition|
       next unless condition.is_a?(NamedTuple(join: Symbol, field: String, operator: Symbol, value: Grant::Columns::Type))
-      next unless condition[:join] == :and && condition[:operator] == :eq
+      next unless condition[:join] == :and && condition[:operator].in?(:eq, :misfit_eq)
 
       value = condition[:value]
       next if value.nil?
 
       if column = own_column_name(condition[:field])
-        attrs[column] = Grant::Query::DecimalReading.amount_text(Model, column, value)
+        attrs[column] = condition[:operator] == :misfit_eq ? value : Grant::Query::DecimalReading.amount_text(Model, column, value)
       end
     end
   end
@@ -136,13 +136,11 @@ module Grant::Query::Finders(Model)
     @create_with_defaults = merged
   end
 
-  # Scope attributes overlaid with `create_with` defaults.
-  private def attributes_for_new_record : Hash(String, Grant::Columns::Type)
-    attrs = scope_attributes
-    if defaults = @create_with_defaults
-      attrs.merge!(defaults)
-    end
-    attrs
+  # The attributes *named* by the scope, overlaid with `create_with` defaults.
+  # collar: none, run_build and the inherited scope call it. decimal_condition_spec.cr checks both sources.
+  private def attributes_for_new_record(named : Hash(String, Grant::Columns::Type) = scope_attributes) : Hash(String, Grant::Columns::Type)
+    defaults = @create_with_defaults
+    defaults ? named.merge(defaults) : named
   end
 
   {% for name in %w[build create create! find_or_create_by find_or_create_by! find_or_initialize_by create_or_find_by create_or_find_by! first_or_create first_or_create! first_or_initialize] %}
@@ -189,10 +187,13 @@ module Grant::Query::Finders(Model)
   end
 
   @[TypeOnce]
+  # collar: none, build and create call it. decimal_condition_spec.cr checks creation with rejected amounts.
   private def run_build(attrs : Grant::ModelArgs, block : Proc(Model, Nil)?) : Model
     merged = Grant::ModelArgs.new
-    attributes_for_new_record.each { |key, value| merged[key] = value }
+    named = scope_attributes
+    attributes_for_new_record(named).each { |key, value| merged[key] = value }
     attrs.each { |key, value| merged[key.to_s] = value }
+    named.each { |key, value| Model.__check_creation_amount(key, value) if merged[key]? == value }
 
     # Model.new(hash) assigns the attributes, then yields, then runs
     # after_initialize, so that callback sees the scope attributes too.
@@ -218,18 +219,29 @@ module Grant::Query::Finders(Model)
   end
 
   @[TypeOnce]
+  # collar: none, the find_or_create_by family calls it. decimal_condition_spec.cr checks inexact amounts.
+  private def find_before_creation(attrs : Grant::ModelArgs) : Model?
+    record = find_by(attrs)
+    attrs.each { |key, value| Model.__check_creation_amount(key.to_s, value) } unless record
+    record
+  end
+
+  @[TypeOnce]
+  # collar: none, find_or_create_by calls it. decimal_condition_spec.cr checks amounts the setter refuses.
   private def run_find_or_create_by(attrs : Grant::ModelArgs, block : Proc(Model, Nil)?) : Model
-    find_by(attrs) || run_create(attrs, block)
+    find_before_creation(attrs) || run_create(attrs, block)
   end
 
   @[TypeOnce]
+  # collar: none, find_or_create_by! calls it. decimal_condition_spec.cr checks amounts the setter refuses.
   private def run_find_or_create_by_bang(attrs : Grant::ModelArgs, block : Proc(Model, Nil)?) : Model
-    find_by(attrs) || run_create_bang(attrs, block)
+    find_before_creation(attrs) || run_create_bang(attrs, block)
   end
 
   @[TypeOnce]
+  # collar: none, find_or_initialize_by calls it. decimal_condition_spec.cr checks amounts the setter refuses.
   private def run_find_or_initialize_by(attrs : Grant::ModelArgs, block : Proc(Model, Nil)?) : Model
-    find_by(attrs) || run_build(attrs, block)
+    find_before_creation(attrs) || run_build(attrs, block)
   end
 
   @[TypeOnce]
@@ -365,13 +377,13 @@ module Grant::Query::Finders(Model)
 
     by_key = Hash(String, Model).new
     chain_copy.where!({Model.primary_name => ids}).select.each do |record|
-      by_key[record.primary_key_value.to_s] = record
+      by_key[Model.__key_identity(record.primary_key_value)] = record
     end
 
     ordered = [] of Model
     missing = [] of String
     ids.each do |id|
-      if record = by_key[id.to_s]?
+      if record = by_key[Model.__key_identity(id)]?
         ordered << record
       else
         missing << id.to_s

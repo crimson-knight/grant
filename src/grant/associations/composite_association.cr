@@ -8,7 +8,6 @@ module Grant::CompositeAssociation
   # Loads the target rows whose key columns match a batch of key tuples.
   alias TupleLoader = Proc(Array(Array(Grant::Columns::Type)), Array(Grant::Base))
 
-  # Separates the parts of a key tuple when it is used as a hash key.
   IDENTITY_SEPARATOR = '\u{1f}'
 
   @@key_columns = {} of String => Proc(Array(String))
@@ -35,6 +34,7 @@ module Grant::CompositeAssociation
   # names the association registered; a blank *primary_key* means the parent's
   # own key columns.
   @[TypeOnce]
+  # collar: none, the join collector calls it. associations_spec.cr checks composite joins.
   def self.join_on(belongs_to : Bool, owner : Grant::Base.class, target : Grant::Base.class,
                    reference : String, current_table : String, foreign_key : String, primary_key : String) : String
     foreign_columns = foreign_key.split(',')
@@ -46,6 +46,7 @@ module Grant::CompositeAssociation
                       end
     ensure_same_size(foreign_columns, primary_columns)
     foreign_columns.map_with_index do |column, index|
+      Grant::Query::DecimalReading.check_key_pair(parent, primary_columns[index], belongs_to ? owner : target, column)
       if belongs_to
         "#{reference}.#{primary_columns[index]} = #{current_table}.#{column}"
       else
@@ -67,8 +68,9 @@ module Grant::CompositeAssociation
   # The values of *columns* on *record*, or nil when any part is unset (a
   # key with a NULL part references nothing).
   @[TypeOnce]
+  # collar: none, the association preloaders call it. decimal_key_lookup_spec.cr checks typed foreign keys.
   def self.key_values(record : Grant::Base, columns : Array(String)) : Array(Grant::Columns::Type)?
-    values = columns.map { |column| record.read_attribute(column) }
+    values = Array(Grant::Columns::Type).new(columns.size) { |index| record.__read_key(columns[index]) }
     values.any?(Nil) ? nil : values
   end
 
@@ -78,15 +80,13 @@ module Grant::CompositeAssociation
     key_values(owner, columns)
   end
 
-  # Text identity of a key tuple, so `Int32` and `Int64` spellings of one key
-  # match and the tuple can key a `Hash`.
+  # Matches each part against its destination, retaining text for ordinary keys.
   @[TypeOnce]
-  def self.identity(values : Array(Grant::Columns::Type)) : String
-    values.map(&.to_s).join(IDENTITY_SEPARATOR)
+  private def self.identity(model : Grant::Base.class, columns : Array(String), values : Array(Grant::Columns::Type)) : String
+    values.map_with_index { |value, index| model.__key_identity(value, columns[index]) }.join(IDENTITY_SEPARATOR)
   end
 
-  # Whether *foreign_key* is the comma-joined name list a composite
-  # association registers.
+  # Identifies a list of foreign key columns.
   @[TypeOnce]
   def self.composite?(foreign_key : String) : Bool
     foreign_key.includes?(',')
@@ -121,12 +121,13 @@ module Grant::CompositeAssociation
   # Copies *parent*'s key columns into *record*'s foreign key columns; a nil
   # parent clears them.
   @[TypeOnce]
+  # collar: none, the composite belongs_to writer calls it. associations_spec.cr checks assigning a composite parent.
   def self.assign_belongs_to(record : Grant::Base, parent : Grant::Base?, foreign_keys : Array(String), primary_keys : Array(String)?) : Nil
     if parent
       keys = primary_keys || raise ArgumentError.new("#{record.class.name}: the referenced key columns are unknown")
       ensure_same_size(foreign_keys, keys)
       foreign_keys.each_with_index do |column, index|
-        value = parent.read_attribute(keys[index])
+        value = parent.__read_key(keys[index])
         if value.nil?
           record.clear_nullable_attribute(column)
         else
@@ -140,10 +141,11 @@ module Grant::CompositeAssociation
 
   # Sets *columns* of *record* to *values*.
   @[TypeOnce]
+  # collar: none, the composite collection writer calls it. associations_spec.cr checks assigning each key part.
   def self.assign_key(record : Grant::Base, columns : Array(String), values : Array(Grant::Columns::Type)) : Nil
     ensure_same_size(columns, values)
     columns.each_with_index do |column, index|
-      record.write_attribute(column, values[index]) unless record.read_attribute(column) == values[index]
+      record.write_attribute(column, values[index]) unless record.__read_key(column) == values[index]
     end
   end
 
@@ -159,16 +161,18 @@ module Grant::CompositeAssociation
   def self.preload_belongs_to(records : Array(Grant::Base), name : String, foreign_keys : Array(String),
                               primary_keys : Array(String), loader : TupleLoader) : Nil
     tuples = distinct_tuples(records, foreign_keys)
+    destination : (Grant::Base.class)? = nil
     lookup = {} of String => Grant::Base
     tuples.each_slice(Grant.settings.positive_in_clause_limit) do |chunk|
       loader.call(chunk).each do |target|
-        lookup[identity(primary_keys.map { |column| target.read_attribute(column) })] = target
+        destination = target.class
+        key_values(target, primary_keys).try { |key| lookup[identity(target.class, primary_keys, key)] = target }
       end
     end
 
     inverse = singular_inverse(records, name)
     records.each do |record|
-      target = key_values(record, foreign_keys).try { |values| lookup[identity(values)]? }
+      target = destination.try { |model| key_values(record, foreign_keys).try { |values| lookup[identity(model, primary_keys, values)]? } }
       record.set_loaded_association(name, target)
       record._adopt_strict_loading(target, false)
       target.set_loaded_association(inverse, record) if target && inverse
@@ -181,16 +185,18 @@ module Grant::CompositeAssociation
   def self.preload_has(records : Array(Grant::Base), name : String, foreign_keys : Array(String),
                        primary_keys : Array(String), loader : TupleLoader, collection : Bool) : Nil
     tuples = distinct_tuples(records, primary_keys)
+    destination : (Grant::Base.class)? = nil
     grouped = {} of String => Array(Grant::Base)
     tuples.each_slice(Grant.settings.positive_in_clause_limit) do |chunk|
       loader.call(chunk).each do |target|
-        (grouped[identity(foreign_keys.map { |column| target.read_attribute(column) })] ||= [] of Grant::Base) << target
+        destination = target.class
+        key_values(target, foreign_keys).try { |key| (grouped[identity(target.class, foreign_keys, key)] ||= [] of Grant::Base) << target }
       end
     end
 
     inverse = records.first?.try(&._association_inverse(name))
     records.each do |record|
-      found = key_values(record, primary_keys).try { |values| grouped[identity(values)]? }
+      found = destination.try { |model| key_values(record, primary_keys).try { |values| grouped[identity(model, foreign_keys, values)]? } }
       if collection
         targets = found || [] of Grant::Base
         record.set_loaded_association(name, targets)
@@ -235,7 +241,7 @@ module Grant::CompositeAssociation
     tuples = [] of Array(Grant::Columns::Type)
     records.each do |record|
       values = key_values(record, columns) || next
-      tuples << values if seen.add?(identity(values))
+      tuples << values if seen.add?(identity(record.class, columns, values))
     end
     tuples
   end

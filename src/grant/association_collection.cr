@@ -161,10 +161,11 @@ class Grant::AssociationCollection(Owner, Target)
   end
 
   # :ditto:
+  # collar: none, loaded collection lookups call it. decimal_key_lookup_spec.cr checks loaded criteria against the target key.
   def find_by(args : Grant::ModelArgs) : Target?
     record = if records = memory_records
                records.find do |record|
-                 args.all? { |key, value| record.read_attribute(key.to_s) == value }
+                 args.all? { |key, value| Target.__matches_key?(key.to_s, record.read_attribute(key.to_s), value) }
                end
              else
                adopt(scope.find_by(args))
@@ -354,7 +355,7 @@ class Grant::AssociationCollection(Owner, Target)
   # The primary keys as the target's key type (`Array(Int64)` for an `Int64`
   # key) instead of the `Grant::Columns::Type` union.
   def typed_ids
-    ids.compact_map(&.as?(typeof(Target.new.primary_key_value.not_nil!))) # typeof only, never runs
+    ids.compact_map(&.as?(typeof(Target.new.primary_key_value)))
   end
 
   # Replaces the collection with the records whose primary keys are *new_ids*.
@@ -400,13 +401,14 @@ class Grant::AssociationCollection(Owner, Target)
     self
   end
 
+  # collar: none, ids= and replace call it. decimal_key_lookup_spec.cr checks the exact members removed when IDs are replaced.
   private def apply_difference(wanted : Array(Target)) : Nil
     current = ids
-    current_texts = current.map(&.to_s)
-    wanted_texts = wanted.compact_map { |record| record.persisted? ? record.primary_key_value.to_s : nil }
+    current_keys = current.map { |key| Target.__key_identity(key) }
+    wanted_keys = wanted.compact_map { |record| record.persisted? ? Target.__key_identity(record.primary_key_value) : nil }
 
-    stale_keys = current.reject { |key| wanted_texts.includes?(key.to_s) }
-    added = wanted.reject { |record| record.persisted? && current_texts.includes?(record.primary_key_value.to_s) }
+    stale_keys = current.reject { |key| wanted_keys.includes?(Target.__key_identity(key)) }
+    added = wanted.reject { |record| record.persisted? && current_keys.includes?(Target.__key_identity(record.primary_key_value)) }
     return if stale_keys.empty? && added.empty?
 
     Owner.transaction do
@@ -438,6 +440,7 @@ class Grant::AssociationCollection(Owner, Target)
   end
 
   # Drops blank and duplicate ids, keeping the first spelling of each.
+  # collar: none, ids= and nested assignment calls it. decimal_key_lookup_spec.cr checks equivalent decimal IDs in one list.
   def normalize_ids(list : Array) : Array(Grant::Columns::Type)
     seen = Set(String).new
     result = [] of Grant::Columns::Type
@@ -445,20 +448,21 @@ class Grant::AssociationCollection(Owner, Target)
       next if id.nil?
       next if id.is_a?(String) && id.blank?
       key = id.is_a?(String) ? cast_key(id, nil.as(typeof(Target.new.primary_key_value))) : id.as(Grant::Columns::Type)
-      result << key if seen.add?(key.to_s)
+      result << key if seen.add?(Target.__key_identity(key))
     end
     result
   end
 
   # The records for *keys*, found with one `IN` query. Raises
   # `Grant::RecordNotFound` when any key has no row.
+  # collar: none, ids= and delete call it. decimal_key_lookup_spec.cr checks lookup before association writes.
   def records_for_ids!(keys : Array(Grant::Columns::Type)) : Array(Target)
     return [] of Target if keys.empty?
 
     found = in_keys(Target.current_scope, Target.primary_name, keys).select
     if found.size != keys.size
-      known = found.map(&.primary_key_value.to_s)
-      missing = keys.reject { |key| known.includes?(key.to_s) }
+      known = found.map { |record| Target.__key_identity(record.primary_key_value) }
+      missing = keys.reject { |key| known.includes?(Target.__key_identity(key)) }
       raise Grant::RecordNotFound.new("Couldn't find all #{Target.name} with '#{Target.primary_name}': (#{keys.join(", ")}) (found #{found.size} results, but was looking for #{keys.size}). Couldn't find #{Target.name} with #{Target.primary_name} #{missing.join(", ")}")
     end
     found
@@ -468,12 +472,13 @@ class Grant::AssociationCollection(Owner, Target)
   # raising for a missing one: read from the loaded records when the collection
   # is loaded, otherwise found with one `WHERE pk IN (...)` query scoped to the
   # owner. `accepts_nested_attributes_for` uses it to check submitted ids.
+  # collar: none, nested assignment calls it. decimal_key_lookup_spec.cr checks the loaded and queried member paths.
   def records_for_ids(keys : Array(Grant::Columns::Type)) : Array(Target)
     return [] of Target if keys.empty?
 
     if records = @loaded_records
-      wanted = keys.map(&.to_s)
-      return records.select { |record| wanted.includes?(record.primary_key_value.to_s) }
+      wanted = keys.map { |key| Target.__key_identity(key) }
+      return records.select { |record| wanted.includes?(Target.__key_identity(record.primary_key_value)) }
     end
     ensure_lazy_loading_allowed
     in_keys(association_relation, Target.primary_name, keys).select
@@ -484,29 +489,12 @@ class Grant::AssociationCollection(Owner, Target)
   # collection, whose source association on the join model is *source_name*.
   #
   # :nodoc:
+  # collar: none, through collections call it. through_writers_spec.cr checks join row inserts and removals.
   def through_writer(source_name : String, source_type : String? = nil) : Grant::Associations::ThroughWriter
     if @through
       raise Grant::Associations::ThroughWriteError.new("Cannot write through #{Owner.name}##{@association_name}: a nested has_many :through is read-only")
     end
-    # A polymorphic source (`source_type:`) writes its type next to the key.
-    type_column = nil.as(String?)
-    source = Grant::AssociationRegistry.get(Target.name, source_name)
-    if source
-      unless source[:type] == :belongs_to
-        raise Grant::Associations::ThroughWriteError.new("Cannot write through #{Target.name}##{source_name}: the source must be a belongs_to")
-      end
-      target_column = source[:foreign_key]
-      target_key = source[:primary_key]
-    else
-      polymorphic = Grant::AssociationRegistry.reflection(Target.name, source_name)
-      unless polymorphic && polymorphic.polymorphic? && source_type
-        raise Grant::Associations::ThroughWriteError.new("Cannot resolve source association #{Target.name}##{source_name}")
-      end
-      target_column = polymorphic.foreign_key
-      target_key = polymorphic.primary_key
-      type_column = polymorphic.foreign_type
-    end
-
+    target_column, target_key, type_column = through_columns(source_name, source_type)
     owner_column = @foreign_key.to_s
     insert = ->(owner_key : Grant::Columns::Type, keys : Array(Grant::Columns::Type)) : Nil do
       rows = keys.map do |key|
@@ -532,6 +520,29 @@ class Grant::AssociationCollection(Owner, Target)
       end
     end
     Grant::Associations::ThroughWriter.new(target_key, insert, remove)
+  end
+
+  # collar: none, through_writer calls it. through_writers_spec.cr checks source and owner columns.
+  private def through_columns(source_name : String, source_type : String?) : Tuple(String, String, String?)
+    # A polymorphic source (`source_type:`) writes its type next to the key.
+    type_column = nil.as(String?)
+    source = Grant::AssociationRegistry.get(Target.name, source_name)
+    if source
+      unless source[:type] == :belongs_to
+        raise Grant::Associations::ThroughWriteError.new("Cannot write through #{Target.name}##{source_name}: the source must be a belongs_to")
+      end
+      target_column = source[:foreign_key]
+      target_key = source[:primary_key]
+    else
+      polymorphic = Grant::AssociationRegistry.reflection(Target.name, source_name)
+      unless polymorphic && polymorphic.polymorphic? && source_type
+        raise Grant::Associations::ThroughWriteError.new("Cannot resolve source association #{Target.name}##{source_name}")
+      end
+      target_column = polymorphic.foreign_key
+      target_key = polymorphic.primary_key
+      type_column = polymorphic.foreign_type
+    end
+    {target_column, target_key, type_column}
   end
 
   # Saves the targets that were built or appended while the owner was unsaved
@@ -734,8 +745,9 @@ class Grant::AssociationCollection(Owner, Target)
   end
 
   # Points a single record at the owner and saves it when needed.
+  # collar: none, concat and append call it. collection_build_create_spec.cr checks appending a child.
   private def attach_direct(record : Target) : Nil
-    key_changed = record.read_attribute(@foreign_key.to_s) != owner_key
+    key_changed = record.__read_key(@foreign_key.to_s) != owner_key
     if key_changed && !owner_key.nil?
       record.write_attribute(@foreign_key.to_s, owner_key)
     end
@@ -768,6 +780,7 @@ class Grant::AssociationCollection(Owner, Target)
   end
 
   # Saves unsaved targets and inserts the join rows, in one transaction.
+  # collar: none, concat_through and save_pending call it. through_writers_spec.cr checks transferring target keys.
   private def persist_through(records : Array(Target), bang : Bool) : Nil
     writer = through_writer
     keys = [] of Grant::Columns::Type
@@ -777,7 +790,7 @@ class Grant::AssociationCollection(Owner, Target)
           saved = bang ? record.save! : record.save
           next unless saved
         end
-        keys << record.read_attribute(writer.target_key)
+        keys << record.__read_key(writer.target_key)
         @pending.try(&.delete(record))
       end
       writer.insert(owner_key, keys)
@@ -786,6 +799,7 @@ class Grant::AssociationCollection(Owner, Target)
 
   # Removes the records with primary keys *keys* without loading them, unless a
   # remove hook is declared and needs the records.
+  # collar: none, apply_difference calls it. collection_ids_spec.cr checks removing the right loaded IDs.
   private def remove_by_keys(keys : Array(Grant::Columns::Type)) : Nil
     return if keys.empty?
 
@@ -807,7 +821,7 @@ class Grant::AssociationCollection(Owner, Target)
                 end
       adjust_counter(-removed)
     end
-    @loaded_records.try(&.reject! { |record| keys.any? { |key| key.to_s == record.primary_key_value.to_s } })
+    @loaded_records.try(&.reject! { |record| keys.any? { |key| Target.__key_identity(key) == Target.__key_identity(record.primary_key_value) } })
     sync_loaded_association
   end
 
@@ -941,9 +955,10 @@ class Grant::AssociationCollection(Owner, Target)
     owner.__counter_adjust_in_memory(column, delta)
   end
 
+  # collar: none, delete and destroy call it. decimal_key_lookup_spec.cr checks membership at another scale.
   private def member?(record : Target) : Bool
     return true if @loaded_records.try(&.includes?(record))
-    return false unless record.read_attribute(@foreign_key.to_s) == owner_key
+    return false unless record.__read_key(@foreign_key.to_s) == owner_key
     if (type_column = @type_column) && (type_value = @type_value)
       return false unless record.read_attribute(type_column) == type_value
     end
@@ -1029,7 +1044,7 @@ class Grant::AssociationCollection(Owner, Target)
   end
 
   private def owner_key : Grant::Columns::Type
-    owner.read_attribute(@primary_key || Owner.primary_name)
+    owner.__read_key(@primary_key || Owner.primary_name)
   end
 
   private def association_relation : Grant::Query::Builder(Target)
@@ -1055,7 +1070,7 @@ class Grant::AssociationCollection(Owner, Target)
       join_table = join_model.quoted_table_name
       join_owner_key = join_model.quote(through_metadata[:foreign_key])
       subquery = "SELECT #{source_key} FROM #{join_table} WHERE #{join_owner_key} = ?"
-      relation.where("#{Target.quote(target_key)} IN (#{subquery})", owner_key)
+      relation.where("#{Target.quote(target_key)} IN (#{subquery})", query_owner_key)
     else
       relation = relation.where(@foreign_key.to_s, :eq, owner_key)
       if (type_column = @type_column) && (type_value = @type_value)
@@ -1078,8 +1093,17 @@ class Grant::AssociationCollection(Owner, Target)
   private def query_owner_key : Grant::Columns::Type
     if chain = through_chain
       chain.owner_key(owner)
+    elsif @through
+      through, source = through_associations
+      join_model = through[:target_class]
+      if source[:type] == :belongs_to
+        Grant::Query::DecimalReading.check_key_pair(Target, source[:primary_key], join_model, source[:foreign_key])
+      else
+        Grant::Query::DecimalReading.check_key_pair(join_model, join_model.primary_name, Target, source[:foreign_key])
+      end
+      join_model.__stored_key(through[:foreign_key], owner.read_attribute(through[:primary_key]))
     else
-      owner_key
+      Target.__stored_key(@foreign_key.to_s, owner_key)
     end
   end
 
@@ -1113,6 +1137,10 @@ class Grant::AssociationCollection(Owner, Target)
         operator = SCOPE_OPERATORS[field[:operator].to_s]? || field[:operator].to_s
         column = field[:field]
         column = "#{Target.quote(Target.table_name)}.#{Target.quote(column)}" unless column.includes?(".")
+        if rejected = Grant::Query::DecimalReading.misfit_sql(column, field[:operator])
+          clauses << rejected
+          next
+        end
         clauses << "#{column} #{operator} ?"
         params << field[:value]
       elsif field.is_a?(NamedTuple(join: Symbol, stmt: String, value: Grant::Columns::Type))
@@ -1122,6 +1150,10 @@ class Grant::AssociationCollection(Owner, Target)
     end
 
     where_clause = clauses.empty? ? "" : "AND #{clauses.join(" AND ")}"
+    {where_clause, params, scope_modifiers(builder, adapter)}
+  end
+
+  private def scope_modifiers(builder : Grant::Query::Builder(Target), adapter : Grant::Adapter::Base) : String
     modifiers = [] of String
     unless builder.order_fields.empty?
       order_fields = builder.order_fields.map do |order|
@@ -1140,7 +1172,7 @@ class Grant::AssociationCollection(Owner, Target)
       modifiers << "LIMIT #{Int64::MAX}"
     end
     modifiers << "OFFSET #{builder.offset}" if builder.offset
-    {where_clause, params, modifiers.join(" ")}
+    modifiers.join(" ")
   end
 
   @[TypeOnce]

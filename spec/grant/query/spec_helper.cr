@@ -51,6 +51,15 @@ class Model
   def self.coerce_exact_decimal_value(field : String, value)
     value
   end
+
+  def self.__decimal_lookup?(field : String) : Bool
+    false
+  end
+
+  # The stub has no decimal key either, so every key binds as given.
+  def self.__stored_key(field : String, value : Grant::Columns::Type) : Grant::Columns::Type
+    value
+  end
 end
 
 # The stub-model assembler and builder specs pin the exact SQL of the legacy

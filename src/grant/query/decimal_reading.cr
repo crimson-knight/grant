@@ -1,6 +1,10 @@
 require "../strict_annotations"
 
 module Grant
+  # Raised when SQLite would compare different representations of two amounts.
+  class DecimalKeyMismatch < ErrorBase
+  end
+
   # Raised by `pluck`, `pick`, `ids`, `min`, `max` and the keys of `group` for a
   # decimal in the database that its Crystal type cannot hold: `NaN`, more than
   # 38 digits in a `Grant::Decimal128`, digits past the `scale:` of the column,
@@ -77,6 +81,27 @@ module Grant::Query::DecimalReading
       places ? stored / (10_u64 ** places) : stored
     end
 
+    # A key matches only if the destination can store the amount exactly.
+    # Nil signals a miss. Callers handle explicit SQL NULL separately.
+    # collar: none, model key binding calls it. decimal_key_lookup_spec.cr checks exact limits and inexact misses.
+    def stored_key(value : Grant::Columns::Type, on_sqlite : Bool) : Grant::Columns::Type
+      return value unless kind.fixed?
+      amount = key_amount(value) || return
+      scaled = amount.rescale(scale.to_i32)
+      return if scaled.precision > precision
+      on_sqlite && integer_on_sqlite? ? scaled.coefficient.to_i64 : scaled.to_s
+    rescue Grant::Decimal128::InexactError | Grant::Decimal128::OverflowError
+      nil
+    end
+
+    # collar: none, stored_key calls it. decimal_key_lookup_spec.cr checks each input type.
+    private def key_amount(value : Grant::Columns::Type) : Grant::Decimal128?
+      return value if value.is_a?(Grant::Decimal128)
+      return value.decimal if value.is_a?(Grant::StoredDecimal)
+      return value.amount if value.is_a?(Grant::Money)
+      Grant::Decimal128.parse?(value.to_s) if value.is_a?(String) || value.is_a?(Number)
+    end
+
     # Converts one amount to the units of a comparison, assignment or delta.
     # Floats take the shortest round-tripping spelling before scaling. Server
     # numeric comparisons keep extra digits. An explicit Decimal128 or Money
@@ -99,6 +124,31 @@ module Grant::Query::DecimalReading
         amount.to_s
       end
     end
+  end
+
+  # A rejected amount compares false with a set column and unknown with NULL.
+  # `IS NULL AND NULL` keeps that third truth value under NOT, and unlike
+  # `column <> column` it lets every database answer without reading a row.
+  # collar: none, statement renderers call it. decimal_condition_spec.cr checks both signs and NULL.
+  def self.misfit_sql(field : String, operator : Symbol) : String?
+    case operator
+    when :misfit_eq, :misfit_in   then "(#{field} IS NULL AND NULL)"
+    when :misfit_not, :misfit_nin then "#{field} = #{field}"
+    end
+  end
+
+  # Checks a column pair only when SQL compares the stored values directly.
+  # collar: none, joins and through subqueries call it. decimal_key_lookup_spec.cr checks both declarations in the error.
+  def self.check_key_pair(left : Grant::Base.class, column : String?, right : Grant::Base.class, other : String?) : Nil
+    return unless column && other
+    first = left.__decimal_declaration(column, decimal_only: true)
+    return unless first.kind.fixed?
+    second = right.__decimal_declaration(other, decimal_only: true)
+    return unless second.kind.fixed?
+    return if first.scale == second.scale && (first.scale.zero? || first.integer_on_sqlite? == second.integer_on_sqlite?)
+    return unless left.decimal_sqlite?
+
+    raise Grant::DecimalKeyMismatch.new("SQLite cannot compare #{left.name}.#{column} (precision #{first.precision}, scale #{first.scale}) with #{right.name}.#{other} (precision #{second.precision}, scale #{second.scale}). Give both columns the same declaration.")
   end
 
   # What the model behind *field* declares about it: a column of *model*, or

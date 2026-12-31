@@ -140,7 +140,8 @@ module Grant::Associations
     # The key of *owner* the first link starts from.
     @[TypeOnce]
     def owner_key(owner : Grant::Base) : Grant::Columns::Type
-      owner.read_attribute(@links.first.from_column)
+      first = @links.first
+      first.model.__stored_key(first.to_column, owner.read_attribute(first.from_column))
     end
 
     # Restricts *relation* (of the target) to the rows reachable from *owner*
@@ -167,7 +168,13 @@ module Grant::Associations
     # over every model before the target. Tables are aliased so a model can
     # appear twice in one chain.
     @[TypeOnce]
+    # collar: none, the nested through reader calls it. decimal_key_lookup_spec.cr checks matching each hop.
     private def sub_select : String
+      @links.each_with_index do |link, index|
+        next if index.zero?
+        previous = @links[index - 1]
+        Grant::Query::DecimalReading.check_key_pair(previous.model, link.from_column, link.model, link.to_column)
+      end
       last = @links.size - 1
       first = @links.first
       joins = String.build do |io|

@@ -38,6 +38,7 @@ module Grant::CompositePrimaryKey::Transactions
     self.class.persistence_key_columns.map { |column| "#{column}=#{read_attribute(column)}" }.join(", ")
   end
 
+  # collar: none, save and create! call it. decimal_primary_key_spec.cr checks each part of the inserted pair.
   private def __create(skip_timestamps : Bool = false)
     return super unless self.class.composite_primary_key?
 
@@ -53,7 +54,7 @@ module Grant::CompositePrimaryKey::Transactions
         {% ann = ivar.annotation(Grant::Column) %}
         if key_part = @{{ivar.name.id}}
           fields << {{ivar.name.stringify}}
-          params << key_part
+          params << self.class.__stored_key({{ivar.name.stringify}}, key_part)
         {% if ann[:auto] == true && ivar.type == UUID? %}
         else
           generated_uuid = {% if ann[:uuid_version] == :v7 %}UUID.v7{% else %}UUID.random{% end %}

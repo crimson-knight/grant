@@ -375,6 +375,7 @@ module Grant::Transactions
     {% end %}
   end
 
+  # collar: none, save and create! call it. decimal_primary_key_spec.cr checks the key on insert.
   private def __create(skip_timestamps : Bool = false)
     {% begin %}
       {% primary_key = @type.instance_vars.find { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:primary] } %}
@@ -394,7 +395,7 @@ module Grant::Transactions
 
       if value = @{{primary_key.name.id}}
         fields << {{primary_key.name.stringify}}
-        params << value
+        params << self.class.__stored_key({{primary_key.name.stringify}}, value)
       end
 
       {% if primary_key.type == Int32? && ann[:auto] == true %}
@@ -532,6 +533,10 @@ module Grant::Transactions
   #
   # :nodoc:
   protected def __perform_row_update(fields : Array(String), params : Array(Grant::Columns::Type), primary_key_val : Grant::Columns::Type) : Nil
+    # Full and partial saves put the WHERE key after the SET values. Only the
+    # direct adapter needs storage units here. The tenant override passes the
+    # original key to where, which converts it once in the tenant scope.
+    params[-1] = self.class.__stored_key(self.class.primary_name, primary_key_val)
     self.class.adapter.update(self.class.table_name, self.class.primary_name, fields, params)
   end
 
@@ -540,7 +545,7 @@ module Grant::Transactions
   #
   # :nodoc:
   protected def __perform_row_destroy(primary_key_val : Grant::Columns::Type) : Nil
-    self.class.adapter.delete(self.class.table_name, self.class.primary_name, primary_key_val)
+    self.class.adapter.delete(self.class.table_name, self.class.primary_name, self.class.__stored_key(self.class.primary_name, primary_key_val))
   end
 
   # Performs the row-level SQL DELETE for `#delete` (no callbacks). Overridden
@@ -548,7 +553,7 @@ module Grant::Transactions
   #
   # :nodoc:
   protected def __perform_row_delete_without_callbacks(primary_key_val : Grant::Columns::Type) : Nil
-    self.class.adapter.delete_with_rows_affected(self.class.table_name, self.class.primary_name, primary_key_val)
+    self.class.adapter.delete_with_rows_affected(self.class.table_name, self.class.primary_name, self.class.__stored_key(self.class.primary_name, primary_key_val))
   end
 
   # Gives locking modules one place to replace the normal primary-key update
@@ -967,7 +972,7 @@ module Grant::Transactions
       fields.each_with_index do |column_name, index|
         params[index] = self.class.__decimal_operand(column_name, params[index])
       end
-      params << persisted_primary_key
+      params << self.class.__stored_key(self.class.primary_name, persisted_primary_key)
 
       begin
         self.class.adapter.update(self.class.table_name, self.class.primary_name, fields, params)

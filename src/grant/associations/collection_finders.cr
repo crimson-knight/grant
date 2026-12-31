@@ -116,7 +116,8 @@ class Grant::AssociationCollection(Owner, Target)
   # The record with primary key *value* within the association, or `nil`.
   def find(value) : Target?
     record = if records = memory_records
-               records.find { |item| item.primary_key_value.to_s == value.to_s }
+               key = Target.__key_identity(value)
+               records.find { |record| Target.__key_identity(record.primary_key_value) == key }
              else
                adopt(scope.where(Target.primary_name, :eq, value.as(Grant::Columns::Type)).first)
              end
@@ -128,8 +129,8 @@ class Grant::AssociationCollection(Owner, Target)
   # query. A key with no record in the association is skipped; see `find!`.
   def find(ids : Array) : Array(Target)
     if records = memory_records
-      wanted = ids.map(&.to_s)
-      wanted.compact_map { |key| records.find { |item| item.primary_key_value.to_s == key } }
+      wanted = ids.map { |id| Target.__key_identity(id) }
+      wanted.compact_map { |key| records.find { |record| Target.__key_identity(record.primary_key_value) == key } }
     else
       adopt(scope.find(ids))
     end
@@ -146,11 +147,12 @@ class Grant::AssociationCollection(Owner, Target)
 
   # Like `find(ids)`, raising `Grant::Querying::NotFound` naming every key that
   # has no record in the association.
+  # collar: none, collection list lookup calls it. decimal_key_lookup_spec.cr checks missing IDs in input order.
   def find!(ids : Array) : Array(Target)
     found = find(ids)
     if found.size != ids.size
-      known = found.map(&.primary_key_value.to_s)
-      missing = ids.reject { |key| known.includes?(key.to_s) }
+      known = found.map { |record| Target.__key_identity(record.primary_key_value) }
+      missing = ids.reject { |key| known.includes?(Target.__key_identity(key)) }
       raise Grant::Querying::NotFound.new("Couldn't find all #{Target.name} with '#{Target.primary_name}': (#{ids.join(", ")}) (found #{found.size} results, but was looking for #{ids.size}; missing: #{missing.join(", ")})")
     end
     found

@@ -30,7 +30,7 @@ module Grant::PrimaryKeyLookup
 end
 
 module Grant::Querying
-  alias IdValue = Int32 | Int64 | Float32 | Float64 | String
+  alias IdValue = Int32 | Int64 | Float32 | Float64 | String | Grant::Decimal128
 
   # Raised by `first!`, `take!`, `sole`, the ordinal bang finders and friends
   # when no record matches.
@@ -79,14 +79,17 @@ module Grant::Querying
     #
     # :nodoc:
     @[TypeOnce]
+    # collar: none, find calls it. decimal_primary_key_spec.cr checks repeated integer lookups.
     def __find_with_kept_statement(id : Int32 | Int64 | String) : self?
       adapter = self.adapter
+      bound = __stored_key(primary_name, id)
+      return if bound.nil?
       family = adapter.postgres? ? 0 : (adapter.mysql? ? 1 : 2)
       kind = id.is_a?(Int32) ? 0 : (id.is_a?(Int64) ? 1 : 2)
       sql = Grant::PrimaryKeyLookup.statement(name, family * 3 + kind) do
         current_scope.where(primary_name, :eq, id).__first_statement_sql
       end
-      Grant::Query::Executor::List(self).new(sql, [id.as(Grant::Columns::Type)]).run.first?
+      Grant::Query::Executor::List(self).new(sql, [bound] of Grant::Columns::Type).run.first?
     end
 
     # Builds a single model instance from the current row of a result set.
@@ -360,7 +363,7 @@ module Grant::Querying
     # User.find(999) # => nil
     # ```
     def find(value) : self?
-      first("WHERE #{primary_name} = ?", [value])
+      find(id: value)
     end
 
     # Like `find` but raises `NotFound` when no record has primary key *value*.
@@ -718,12 +721,15 @@ module Grant::Querying
       adapter.exists? quoted_table_name, clause, params
     end
 
+    # collar: none, find_by and find_sole_by call it. decimal_key_lookup_spec.cr checks the original spelling on a miss.
     private def build_find_by_clause(criteria : Grant::ModelArgs)
       keys = criteria.keys
       criteria_hash = Hash(Symbol | String, Grant::Columns::Type).new
 
       criteria.each do |name, value|
-        criteria_hash[name] = coerce_where_value(name.to_s, value).as(Grant::Columns::Type)
+        bound = coerce_where_value(name.to_s, value)
+        return {"1=0", [] of Grant::Columns::Type} if bound.nil? && !value.nil? && __decimal_declaration(name.to_s).kind.fixed?
+        criteria_hash[name] = bound
       end
 
       clauses = keys.map do |name|

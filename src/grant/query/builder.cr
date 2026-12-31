@@ -436,10 +436,35 @@ class Grant::Query::Builder(Model)
   # ```
   @[TypeOnce]
   def and!(field : (Symbol | String), operator : Symbol, value : Grant::Columns::Type) : self
-    value = Model.coerce_exact_decimal_value(field.to_s, value)
-    own_where_fields << {join: :and, field: field.to_s, operator: operator, value: value}
+    add_comparison(:and, field.to_s, operator, value)
 
     self
+  end
+
+  private def add_comparison(join : Symbol, field : String, operator : Symbol, value : Grant::Columns::Type) : Nil
+    if operator.in?(:eq, :neq, :ltgt, :in, :nin) && Model.__decimal_lookup?(field)
+      # The list methods below know `:in` and `:nin` only.
+      negated = operator.in?(:neq, :ltgt, :nin)
+      if value.is_a?(Array)
+        # An empty list keeps its column, so a later rewhere can replace it,
+        # and gets the answer it has on every other column.
+        if value.empty?
+          add_field_condition(join, field, operator, value)
+          return
+        end
+        list_operator = negated ? :nin : :in
+        join == :and ? and_array(field, list_operator, value) : or_array(field, list_operator, value)
+        return
+      end
+      bound = Model.__stored_key(field, value)
+      if bound.nil? && !value.nil?
+        add_field_condition(join, field, negated ? :misfit_not : :misfit_eq, value)
+        return
+      end
+    else
+      bound = Model.coerce_exact_decimal_value(field, value)
+    end
+    add_field_condition(join, field, operator, bound)
   end
 
   # Adds a raw SQL AND condition *stmt*, optionally binding *value* to a `?`. Returns `self`.
@@ -500,6 +525,8 @@ class Grant::Query::Builder(Model)
         null_predicate = "#{structured_field_sql(field)} IS #{operator == :nin ? "NOT " : ""}NULL"
         own_where_fields << {join: :and, stmt: null_predicate, value: nil.as(Grant::Columns::Type)}
         register_raw_where_column(null_predicate, field)
+      elsif (amount = values.first?) && amount.is_a?(Grant::Columns::Type) && Model.__decimal_lookup?(field)
+        add_field_condition(:and, field, operator == :nin ? :misfit_nin : :misfit_in, amount)
       else
         own_where_fields << {join: :and, stmt: operator == :nin ? "1=1" : "1=0", value: nil.as(Grant::Columns::Type)}
       end
@@ -581,8 +608,7 @@ class Grant::Query::Builder(Model)
   # # => WHERE active = true OR id < 10
   # ```
   def or!(field : (Symbol | String), operator : Symbol, value : Grant::Columns::Type) : self
-    value = Model.coerce_exact_decimal_value(field.to_s, value)
-    own_where_fields << {join: :or, field: field.to_s, operator: operator, value: value}
+    add_comparison(:or, field.to_s, operator, value)
 
     self
   end
@@ -634,6 +660,8 @@ class Grant::Query::Builder(Model)
         null_predicate = "#{structured_field_sql(field)} IS #{operator == :nin ? "NOT " : ""}NULL"
         own_where_fields << {join: :or, stmt: null_predicate, value: nil.as(Grant::Columns::Type)}
         register_raw_where_column(null_predicate, field)
+      elsif (amount = values.first?) && amount.is_a?(Grant::Columns::Type) && Model.__decimal_lookup?(field)
+        add_field_condition(:or, field, operator == :nin ? :misfit_nin : :misfit_in, amount)
       else
         own_where_fields << {join: :or, stmt: operator == :nin ? "1=1" : "1=0", value: nil.as(Grant::Columns::Type)}
       end
@@ -947,6 +975,7 @@ class Grant::Query::Builder(Model)
   private def add_polymorphic_as_eager_load_join(reflection : Grant::Reflection, target : Builder(Model), eager : Bool) : Nil
     target_model = reflection.klass
     type_column = reflection.foreign_type || return
+    Grant::Query::DecimalReading.check_key_pair(Model, reflection.primary_key, target_model, reflection.foreign_key)
     type_name = Model.polymorphic_name.gsub("'", "''")
     on = "#{target_model.quote(target_model.table_name)}.#{target_model.quote(reflection.foreign_key)} = #{Model.quote(Model.table_name)}.#{Model.quote(reflection.primary_key)}" \
          " AND #{target_model.quote(target_model.table_name)}.#{target_model.quote(type_column)} = '#{type_name}'"
@@ -2104,17 +2133,7 @@ class Grant::Query::Builder(Model)
     built = yield or_builder
     or_builder = built if built.is_a?(Builder(Model))
 
-    # Add the OR conditions as a group
-    unless or_builder.where_fields.empty?
-      or_clauses = grouped_conditions(or_builder.where_fields, :or)
-
-      own_where_fields << {
-        join:   :or,
-        stmt:   "(#{or_clauses})",
-        values: collect_group_values(or_builder.where_fields),
-      }
-    end
-
+    append_block_conditions(or_builder.where_fields, :or)
     self
   end
 
@@ -2137,32 +2156,56 @@ class Grant::Query::Builder(Model)
     built = yield not_builder
     not_builder = built if built.is_a?(Builder(Model))
 
-    # Add the NOT conditions as a negated group
-    unless not_builder.where_fields.empty?
-      not_clauses = grouped_conditions(not_builder.where_fields, :not)
-
-      own_where_fields << {
-        join:   :and,
-        stmt:   "NOT (#{not_clauses})",
-        values: collect_group_values(not_builder.where_fields),
-      }
-    end
-
+    append_block_conditions(not_builder.where_fields, :not)
     self
   end
 
-  # Collects all parameter values from a sub-builder's where_fields in order.
-  # Both block forms retain the same operators and bind ordering.
-  private def grouped_conditions(fields : Array(WhereField), connector : Symbol) : String
+  # Folds the conditions of a block into one clause.
+  # collar: none, or! and not! call it. decimal_condition_spec.cr checks grouped lists.
+  private def append_block_conditions(fields : Array(WhereField), connector : Symbol) : Nil
+    return if fields.empty?
+    if connector == :not && (inverse = inverted_misfit(fields))
+      own_where_fields << inverse
+      return
+    end
+    values = [] of Grant::Columns::Type
+    statement = grouped_conditions(fields, connector, values)
+    if connector == :not
+      own_where_fields << {join: :and, stmt: "NOT (#{statement})", values: values}
+    else
+      own_where_fields << {join: :or, stmt: "(#{statement})", values: values}
+    end
+  end
+
+  # Both block forms retain the same operators and bind ordering. The bind
+  # values go to *values* in the order of their placeholders.
+  private def grouped_conditions(fields : Array(WhereField), connector : Symbol, values : Array(Grant::Columns::Type)) : String
     fields.map_with_index do |field, index|
-      statement = if field.is_a?(InField)
-                    operator = grouped_operator(field[:operator], connector)
-                    "#{field[:field]} #{operator}"
+      statement = if field.is_a?(InField) && rendered_key_condition?(field)
+                    renderer = statement_renderer(values)
+                    renderer.rendering_where_group = true
+                    renderer.render_where_fields([field] of WhereField)
                   else
-                    field[:stmt]
+                    values.concat(collect_group_values([field] of WhereField))
+                    if field.is_a?(InField)
+                      "#{field[:field]} #{grouped_operator(field[:operator], connector)}"
+                    else
+                      field[:stmt]
+                    end
                   end
       index.zero? ? statement : "#{field[:join].to_s.upcase} #{statement}"
     end.join(" ")
+  end
+
+  # A decimal key needs the top-level rendering for a list, nil, `:ltgt` and an
+  # amount the column cannot hold. One plain amount and every other condition
+  # keep the block's own text, which also takes a free SQL field.
+  # collar: none, grouped_conditions calls it. decimal_condition_spec.cr walks each kind beside a neighbor.
+  private def rendered_key_condition?(field : InField) : Bool
+    value = field[:value]
+    operator = field[:operator]
+    return false unless value.nil? || value.is_a?(Array) || operator == :ltgt || Grant::Query::DecimalReading.misfit_sql("", operator)
+    Model.__decimal_lookup?(field[:field])
   end
 
   private def grouped_operator(operator : Symbol, connector : Symbol) : String

@@ -237,7 +237,7 @@ module Grant::Associations
 
     def {{method_name.id}}=(parent : {{class_name.id}}?)
       if parent
-        parent_key = parent.read_attribute({{primary_key_name}})
+        parent_key = parent.__read_key({{primary_key_name}})
         if parent_key.nil?
           clear_nullable_attribute({{foreign_key_name}})
         else
@@ -480,7 +480,13 @@ module Grant::Associations
               s << "JOIN #{{{through.id.stringify}}} ON #{{{through.id.stringify}}}.#{key} = #{{{class_name.id}}.table_name}.#{{{class_name.id}}.primary_name} "
               s << "WHERE #{{{through.id.stringify}}}.#{{{foreign_key.id.stringify}}} = ?"
             end
-            owner_key = {% if options[:primary_key] %}self.read_attribute({{primary_key_name}}){% else %}self.read_attribute(self.class.primary_name){% end %}
+            column = {% if options[:primary_key] %}{{primary_key_name}}{% else %}self.class.primary_name{% end %}
+            join_model = Grant::Query::JoinedColumns.model_for(self.class.name, {{ through.id.stringify }})
+            owner_key = read_attribute(column)
+            if join_model
+              Grant::Query::DecimalReading.check_key_pair({{ class_name.id }}, {{ class_name.id }}.primary_name, join_model, key)
+              owner_key = join_model.__stored_key({{ foreign_key.id.stringify }}, owner_key)
+            end
             result = {{class_name.id}}.first(sql, [owner_key])
             if result
               Grant::Logs::Association.debug { "Loaded has_one :through association - #{self.class.name}.#{{{method_name.stringify}}} [#{{{class_name.id.stringify}}}] [through: #{{{through.id.stringify}}}]" }
@@ -570,7 +576,7 @@ module Grant::Associations
         get_loaded_association({{method_name.stringify}}).as({{class_name.id}}?)
       else
         assert_association_can_lazy_load!({{method_name.stringify}}, {{options[:strict_loading]}})
-        owner_key = {% if options[:primary_key] %}self.read_attribute({{primary_key_name}}){% else %}self.read_attribute(self.class.primary_name){% end %}
+        owner_key = {% if options[:primary_key] %}self.__read_key({{primary_key_name}}){% else %}self.__read_key(self.class.primary_name){% end %}
         relation = {{class_name.id}}.where({{foreign_key_name}}, :eq, owner_key)
         {% if scope.is_a?(ProcLiteral) %}
           {% if scope.args.empty? %}
@@ -601,7 +607,7 @@ module Grant::Associations
       result = {{method_name}}
       return result if result
       raise Grant::Querying::NotFound.new("No {{class_name.id}} found") if was_loaded
-      owner_value = {% if options[:primary_key] %}self.read_attribute({{primary_key_name}}){% else %}self.read_attribute(self.class.primary_name){% end %}
+      owner_value = {% if options[:primary_key] %}self.__read_key({{primary_key_name}}){% else %}self.__read_key(self.class.primary_name){% end %}
       raise Grant::Querying::NotFound.new("No {{class_name.id}} found where #{{{foreign_key_name}}} = #{owner_value}")
     end
 
@@ -612,7 +618,7 @@ module Grant::Associations
     def {{method_name}}=(child : {{class_name.id}}?)
       if persisted?
         current = {{method_name}}
-        owner_key = {% if options[:primary_key] %}self.read_attribute({{primary_key_name}}){% else %}self.read_attribute(self.class.primary_name){% end %}
+        owner_key = {% if options[:primary_key] %}self.__read_key({{primary_key_name}}){% else %}self.__read_key(self.class.primary_name){% end %}
         Grant::Associations::HasOneWriter.replace(self, {{method_name.stringify}}, current, child, {{foreign_key_name}}, owner_key, {{options[:dependent].is_a?(SymbolLiteral) ? options[:dependent] : nil}})
       end
       _grant_assign_{{method_name.id}}(child)
@@ -623,7 +629,7 @@ module Grant::Associations
     # :nodoc:
     def _grant_assign_{{method_name.id}}(child : {{class_name.id}}?)
       if child
-        if owner_key = {% if options[:primary_key] %}self.read_attribute({{primary_key_name}}){% else %}self.read_attribute(self.class.primary_name){% end %}
+        if owner_key = {% if options[:primary_key] %}self.__read_key({{primary_key_name}}){% else %}self.__read_key(self.class.primary_name){% end %}
           child.set_attributes({ {{foreign_key_name}} => owner_key })
         end
       end
@@ -1046,7 +1052,7 @@ module Grant::Associations
       #
       # :nodoc:
       def _grant_stage_{{method_name.id}}(records : Array({{class_name.id}}))
-        owner_key = self.read_attribute({{primary_key_name}})
+        owner_key = self.__read_key({{primary_key_name}})
         if owner_key
           records.each do |record|
             record.set_attributes({ {{foreign_key_name}} => owner_key })

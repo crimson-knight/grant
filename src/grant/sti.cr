@@ -393,7 +393,7 @@ module Grant::STI
         pk_name = self.class.primary_name
         sql = "UPDATE #{self.class.quoted_table_name} SET #{self.class.quote(col)} = ? WHERE #{self.class.quote(pk_name)} = ?"
         sql = Grant::QueryLogs.append(self.class.adapter.ensure_clause_template(sql))
-        params = [klass.sti_name.as(Grant::Columns::Type), primary_key_value.as(Grant::Columns::Type)]
+        params = [klass.sti_name, self.class.__stored_key(pk_name, primary_key_value)] of Grant::Columns::Type
 
         self.class.mark_write_operation
         adapter = self.class.adapter
