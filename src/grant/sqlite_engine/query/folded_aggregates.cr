@@ -140,16 +140,16 @@ module Grant::SQLiteEngine::Query
       one.compare(other, case_insensitive: true).zero?
     end
 
-    # collar: none, only the methods of this file call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
-    private def written_name_of(source : SQL::TableSource) : String?
+    # collar: none, only this file and JournalCoding call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    protected def written_name_of(source : SQL::TableSource) : String?
       case source
       when SQL::TableReference then (source.alias_name || source.name).value
       when SQL::SubquerySource then source.alias_name.try(&.value)
       end
     end
 
-    # collar: none, only the methods of this file call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
-    private def rowid_table?(source : SQL::TableSource, ctes : CteScope?) : Bool
+    # collar: none, only this file and JournalCoding call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    protected def rowid_table?(source : SQL::TableSource, ctes : CteScope?) : Bool
       return false unless source.is_a?(SQL::TableReference) && subquery_of(source, ctes).first.nil?
       table = @session.table(source.name.value, source.schema.try(&.value))
       !table.nil? && !table.without_rowid?
@@ -159,8 +159,8 @@ module Grant::SQLiteEngine::Query
     LARGEST_NAME_DEPTH = 32_u8
 
     # The columns a FROM entry offers, or nil when they are not known here.
-    # collar: none, only the methods of this file call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
-    private def column_names_of(source : SQL::TableSource, ctes : CteScope?, depth : UInt8 = 0_u8) : Array(String)?
+    # collar: none, only this file and JournalCoding call it; folded_aggregate_differential_spec.cr covers it through SELECT and writes
+    protected def column_names_of(source : SQL::TableSource, ctes : CteScope?, depth : UInt8 = 0_u8) : Array(String)?
       return if depth == LARGEST_NAME_DEPTH
       case source
       when SQL::SubquerySource then result_names_of(source.query, cte_scope(source.query.with_clause, ctes), depth)

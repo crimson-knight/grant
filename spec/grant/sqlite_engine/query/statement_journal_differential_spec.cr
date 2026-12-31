@@ -394,7 +394,7 @@ describe "The statement journal of a write, next to C" do
   # FAIL keeps the rows written before the failure, whether or not the
   # statement has a journal. Each of these has one only in Grant.
   describe "FAIL in a statement with an extra journal" do
-    extra = "SELECT EXISTS (SELECT abs(new.id));"
+    extra = "SELECT count(*) FROM (SELECT abs(new.id) AS x);"
     unique = ["CREATE TABLE u (a UNIQUE)", "INSERT INTO u VALUES ('x')"]
     Scenario.check("keeps the rows of UPDATE OR FAIL",
       Scenario::T_ROWS + ["CREATE UNIQUE INDEX t_v ON t (v)", "CREATE TRIGGER r AFTER UPDATE ON t BEGIN #{extra} END"],
