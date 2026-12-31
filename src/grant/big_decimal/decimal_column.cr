@@ -82,8 +82,8 @@ module Grant::Counters::ClassMethods
   def __decimal_scale(column : String) : Int32?
     {% for ivar in @type.instance_vars %}
       {% ann = ivar.annotation(Grant::Column) %}
-      {% if ann && ann[:scale] && ann[:converter] && ann[:converter].stringify.gsub(/^::/, "") == "Grant::Converters::Decimal" %}
-        return {{ ann[:scale] }}.to_i32 if column == {{ ivar.name.stringify }}
+      {% if ann && ann[:scale] && @type.class.has_method?("__decimal_scale_of_#{ivar.name}") %}
+        return __decimal_scale_of_{{ ivar.name.id }} if column == {{ ivar.name.stringify }}
       {% end %}
     {% end %}
     nil

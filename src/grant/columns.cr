@@ -134,7 +134,8 @@ module Grant::Columns
         {% for column in @type.instance_vars.select(&.annotation(Grant::Column)) %}
           {% ann = column.annotation(Grant::Column) %}
           {% converter = ann[:converter] %}
-          {% family = converter.is_a?(Generic) ? converter.name.stringify : converter.stringify %}
+          # The converter may be written as `::Grant::...` or through an alias.
+          {% family = converter ? converter.resolve.name(generic_args: false).stringify : "" %}
           {% if ["Grant::Converters::Decimal128Column", "Grant::Converters::MoneyColumn"].includes?(family) %}
             when {{column.name.stringify}}
               Grant::Query::DecimalReading::Declaration.new(:fixed, {{ann[:precision]}}_u8, {{ann[:scale]}}_u8)
@@ -499,6 +500,20 @@ module Grant::Columns
     def {{decl.var.id}}_will_change! : Nil
       attribute_will_change!({{decl.var.stringify}})
     end
+
+    {% if options[:scale] && converter && parse_type(converter.stringify).resolve.name(generic_args: false).stringify == "Grant::Converters::Decimal" %}
+      # :nodoc:
+      # The scale of this column, for its counters. It is written out here
+      # because its names mean what they mean in this model. A scale that asks
+      # the record has no single value for the column and gives nil.
+      # collar: none, __decimal_scale calls it. decimal_scale_forms_spec.cr walks every form of a scale.
+      def self.__decimal_scale_of_{{decl.var.id}} : Int32?
+        {% names = options[:scale].stringify.gsub(/\bself\.class\b/, "Self").gsub(/\b(if|else|end|nil|true|false)\b/, "0") %}
+        {% unless names =~ /@|(^|[^.:\w])[a-z_]/ %}
+          ({{options[:scale].stringify.gsub(/\bself\.class\b/, "self").id}}).to_i32
+        {% end %}
+      end
+    {% end %}
 
     # Assignment hook applied by the setter (see `normalizes`).
     private def __assign_hook_{{decl.var.id}}(value)

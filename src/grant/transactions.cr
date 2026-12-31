@@ -1036,7 +1036,7 @@ module Grant::Transactions
   # that the sum has this type too. Every other column counts from an `Int32`.
   private def __zero_of(column : String) : Int8 | Int16 | Int32 | Int64 | Float32 | Float64
     {% for number in [Int8, Int16, Int64, Float32, Float64] %}
-      {% columns = @type.instance_vars.select { |ivar| (ann = ivar.annotation(Grant::Column)) && ann[:setter_type].resolve == number.resolve } %}
+      {% columns = @type.instance_vars.select { |ivar| ivar.annotation(Grant::Column) && ivar.type.union_types.includes?(number.resolve) } %}
       {% unless columns.empty? %}
         return {{number}}.zero if { {{columns.map(&.name.stringify).splat}} }.includes?(column)
       {% end %}
