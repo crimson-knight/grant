@@ -459,7 +459,7 @@ module Grant::SQLiteEngine::Query
     # Where the plain source stood when the search was complete.
     @last_place : Array(Value)? = nil
 
-    private def restart_search : Nil
+    private def restart_search(fewest_rows : UInt32 = 0_u32) : Nil
       @list_of_rowids.clear
       @started = @complete = false
       @rows = 0_u64
@@ -467,7 +467,7 @@ module Grant::SQLiteEngine::Query
       # One entry of each key and the look past the last, and the row of each when
       # its place is there.
       reads = (@keys.most_keys + 1) * (@at_once && !@row_order.columns.empty? ? 2 : 1)
-      rows = @at_once && @balance.goes_first? ? 0_u32 : @balance.rows_before(reads)
+      rows = @at_once && @balance.goes_first? ? fewest_rows : @balance.rows_before(reads)
       pause_plain_after(rows)
       @rows = rows.to_u64
     end
@@ -482,7 +482,9 @@ module Grant::SQLiteEngine::Query
         @last_place = place
         @plain = true
       end
-      restart_search
+      # The plain source reads one row at least after a write (see its method of
+      # this name), and `@rows` has to know of it.
+      restart_search(fewest_rows: 1_u32)
     end
 
     def advance(frame : Frame) : Bool

@@ -205,6 +205,8 @@ module IndexListKinds
     {"gathered: IS NULL on a unique index with many such rows", "SELECT id, a FROM twins WHERE d = 7 AND c IS NULL AND b IN (0)", 12},
     {"gathered: whole keys in the order of another index", "SELECT id FROM orders WHERE code IN ('c13', 'c9', 'c1009') ORDER BY name LIMIT 2", 12},
     {"gathered: GROUP BY by another index", "SELECT shop, group_concat(id) FROM orders WHERE code IN ('c13', 'c9', 'c1009', 'c4') GROUP BY shop", 17},
+    # 1,080 matches among 4,500 entries: too many to be worth the reads for their places.
+    {"gathered: many matches beside a range that its index answers alone", "SELECT id FROM orders WHERE shop > 0 AND name IN (#{list("name", 180)})", 5_100},
     {"gathered: ORDER BY with ties by another index", "SELECT id FROM orders WHERE code IN ('c13', 'c9', 'c1009', 'c4') ORDER BY shop DESC LIMIT 2", 17},
     {"gathered: common values in the order of another index", "SELECT id FROM orders WHERE status IN ('open', 'closed') ORDER BY name LIMIT 1", 7},
     {"gathered: a join of a long list with a short table", "SELECT o.id, t.id FROM orders o JOIN tiny t ON t.code IN (#{list("v", 4_096)}) WHERE o.id <= 20", 160},
@@ -358,8 +360,12 @@ describe "each kind of statement with a list, on Grant's SQLite engine" do
                "SELECT id, note FROM orders WHERE owner IN ('owner3', 'owner7') AND id < 3000",
                "SELECT id, note FROM orders WHERE owner IN ('owner3', 'owner7')",
                "SELECT id, note FROM orders WHERE code IN ('c3', 'c803', 'c7', 'c807', 'c603', 'c607')",
-               "SELECT id, note FROM orders WHERE code IN ('c3', 'c803', 'c7', 'c807', 'c603', 'c607') ORDER BY name"}
-    writes = {"DELETE FROM orders WHERE id > 100 AND id < 700 AND id % 4 = 3", "DELETE FROM orders WHERE id IN (3, 7, 200, 807)",
+               "SELECT id, note FROM orders WHERE code IN ('c3', 'c803', 'c7', 'c807', 'c603', 'c607') ORDER BY name",
+               # The search comes after 72 rows. Here the 72nd is a match, so the write comes right before it.
+               "SELECT id, note FROM orders WHERE code IN (#{IndexListKinds.list("none", 14)}, 'c72', 'c100', 'c200')",
+               "SELECT id, note FROM orders WHERE code IN (#{IndexListKinds.list("none", 14)}, 'c108', 'c5108', 'c200') ORDER BY name"}
+    writes = {"DELETE FROM orders WHERE id IN (72, 108, 5108)", "DELETE FROM orders WHERE id <= 72 OR name <= 'name108'",
+              "DELETE FROM orders WHERE id > 100 AND id < 700 AND id % 4 = 3", "DELETE FROM orders WHERE id IN (3, 7, 200, 807)",
               "UPDATE orders SET note = 'new', name = 'name5' WHERE id > 500 AND id < 700", "UPDATE orders SET status = 'gone', owner = 'owner3' WHERE id IN (50, 650, 660)",
               "INSERT INTO orders (id, status, shop, name, code, owner) SELECT id + 10000, 'open', shop, name, 'd' || id, owner FROM orders WHERE id < 50",
               "INSERT INTO orders (id, status, shop, name, code, owner) VALUES (-5, 'void', 3, 'name7', 'e', 'owner7')", "ROLLBACK", "DROP INDEX orders_number"}
@@ -387,13 +393,45 @@ describe "each kind of statement with a list, on Grant's SQLite engine" do
     end
     list_of_differences = [] of {String, String, UInt32}
     selects.to_a.cartesian_product(writes.to_a).each do |(sql, write)|
-      {0_u32, 1_u32, 3_u32, 6_u32, 200_u32}.each do |before|
+      {0_u32, 1_u32, 2_u32, 3_u32, 6_u32, 200_u32}.each do |before|
         searched = read_around.call(sql, write, before)
         plain = read_around.call(IndexListKinds.without_search(sql), write, before)
         list_of_differences << {sql, write, before} unless searched == plain
       end
     end
     list_of_differences.should be_empty
+  end
+
+  # The rows of the plan pay for a search, so after a few writes one is allowed at
+  # once. The second list has keys without a row, which cost less than was paid.
+  {"UPDATE orders SET note = 'new' WHERE id = 6000", "DELETE FROM orders WHERE id = "}.each do |write|
+    it "goes on after a write after each row as the plan without a search does, #{write}" do
+      {"SELECT id FROM orders WHERE code IN ('c3', 'c1003', 'c7', 'c1007', 'c2007', 'c3007') ORDER BY name",
+       "SELECT id FROM orders WHERE code IN ('c3', 'c7', 'c1007', 'c2007', #{IndexListKinds.list("none", 5)}) ORDER BY name",
+       "SELECT id FROM orders WHERE code IN ('c3', 'c7', 'c1007', 'c2007', #{IndexListKinds.list("none", 5)}) ORDER BY name DESC",
+       "SELECT id FROM orders WHERE owner > 'owner' AND code IN ('c3', 'c203', 'c7', 'c207', 'c407', 'c607')",
+       "SELECT id FROM orders WHERE code IN ('c3', 'c4', 'c400', 'c401', 'c402', 'c900', 'none') ORDER BY id DESC",
+       "SELECT id FROM orders WHERE status IN ('open', 'closed')"}.each do |sql|
+        list_of_answers = {sql, IndexListKinds.without_search(sql)}.map do |statement|
+          SQLiteQueryOracle.engine_query(session, "BEGIN").error.should be_nil
+          query = session.prepare(statement)
+          session.begin_statement_read
+          session.add_open_read(query)
+          list_of_ids = [] of Grant::SQLiteEngine::Value
+          while list_of_ids.size < 700 && query.step
+            list_of_ids << query.row[0]
+            of_the_row = query.row[0] if write.ends_with?("= ")
+            SQLiteQueryOracle.engine_query(session, "#{write}#{of_the_row}").error.should be_nil
+          end
+          session.forget_open_read(query)
+          session.end_statement_read
+          SQLiteQueryOracle.engine_query(session, "ROLLBACK").error.should be_nil
+          list_of_ids
+        end
+        list_of_answers[0].should eq(list_of_answers[1])
+        list_of_answers[0].size.should be >= 4
+      end
+    end
   end
 
   it "computes a value that changes from call to call for each row" do
@@ -416,6 +454,23 @@ describe "each kind of statement with a list, on Grant's SQLite engine" do
       list_of_ids
     end
     list_of_answers.should eq({[3_i64, 7_i64], [5_i64, 9_i64], [9_i64]})
+  end
+
+  it "reads as little when a prepared statement runs again" do
+    {"SELECT id FROM orders WHERE code IN ('c3', 'c7')", "SELECT id FROM orders WHERE code IN ('c3', 'c7') ORDER BY name"}.each do |sql|
+      query = session.prepare(sql)
+      list_of_reads = Array.new(3) do
+        query.reset
+        read = 0_u32
+        session.progress_handler(1) { (read += 1) < 0 }
+        while query.step
+        end
+        session.clear_progress_handler
+        read
+      end
+      list_of_reads.should eq(Array.new(3, list_of_reads[0]))
+      list_of_reads[0].should be <= 12
+    end
   end
 
   it "ends once, also when it is asked for another row" do
