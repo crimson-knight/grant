@@ -112,7 +112,7 @@ module Grant::SQLiteEngine::Query
     end
 
     @[AlwaysInline]
-    # collar: none, only the subclasses' #advance calls it; "keeps the limit that a list of 17 waits for 72 rows" in index_list_spec.cr covers it
+    # collar: none, only the subclasses' #advance calls it; "keeps the limit that 17 keys are gathered" in index_list_spec.cr covers it
     protected def pause_now? : Bool
       return false if @rows_until_pause == UInt32::MAX
       return @paused = true if @rows_until_pause == 0
