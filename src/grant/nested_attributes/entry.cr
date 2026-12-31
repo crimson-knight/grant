@@ -30,6 +30,7 @@ module Grant::NestedAttributes
     def self.submission(fields : Array(Hash(String, Grant::Columns::Type))) : Array(Entry)
       list = fields.map_with_index { |attributes, position| new(attributes, position.to_u32) }
       list.each(&.form = list.first)
+      list
     end
 
     # The owner releases the entire form when every association is done.

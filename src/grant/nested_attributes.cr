@@ -65,19 +65,51 @@ module Grant::NestedAttributes
         state = @_grant_submitted_state ||= Grant::NestedAttributes::SubmittedState.new
         state.edits << fields
       else
-        @_grant_submitted_state.try(&.edits.clear)
+        @_grant_submitted_state.try(&.forget_edits)
       end
     end
 
-    # The number of edits submitted in the open transaction so far.
-    private def _grant_submitted_edits : UInt32
-      @_grant_submitted_state.try(&.edits.size.to_u32) || 0_u32
+    # The number of edits submitted in the open transaction before this save.
+    private def _grant_note_saved_edits : UInt32
+      return 0_u32 unless state = @_grant_submitted_state
+      state.saved_edits = state.edits.size.to_u32
     end
 
     # Sets the edits again that were submitted after the first *known* ones.
     private def _grant_submit_again(known : UInt32) : Nil
-      return unless edits = @_grant_submitted_state.try(&.edits)
-      (known...edits.size.to_u32).each { |position| set_attributes(edits[position]) }
+      return unless state = @_grant_submitted_state
+      state.saved_edits = known
+      (known...state.edits.size.to_u32).each { |position| set_attributes(state.edits[position]) }
+    end
+
+    # Forgets the edits since the last save: a reset dropped them.
+    #
+    # :nodoc:
+    # collar: none, the generated parent methods alone call this helper. submission_owner_walk_spec.cr covers it.
+    def _grant_drop_unsaved_edits : Nil
+      @_grant_submitted_state.try { |state| state.edits.truncate(0, state.saved_edits.to_i) }
+    end
+
+    # Takes the edits that were submitted to *other*, which stands for the row
+    # that a rollback took from this record.
+    #
+    # :nodoc:
+    # collar: none, the generated parent methods alone call this helper. submission_owner_walk_spec.cr covers it.
+    def _grant_take_edits(other : Grant::Base) : Nil
+      other._grant_edits.each { |fields| _grant_submit_later(fields) }
+      mark_for_destruction if other.marked_for_destruction?
+    end
+
+    # :nodoc:
+    # collar: none, the method above and the generated parent methods alone read it. submission_owner_walk_spec.cr covers it.
+    def _grant_edits : Array(Hash(String, Grant::Columns::Type))
+      @_grant_submitted_state.try(&.edits) || [] of Hash(String, Grant::Columns::Type)
+    end
+
+    # Sets *fields* and keeps them for a rollback of a transaction around this one.
+    private def _grant_submit_later(fields : Hash(String, Grant::Columns::Type)) : Nil
+      set_attributes(fields)
+      (@_grant_submitted_state ||= Grant::NestedAttributes::SubmittedState.new).edits << fields
     end
 
     # Runs before a transaction takes its snapshot of this record. Each
@@ -372,6 +404,7 @@ module Grant::NestedAttributes
         # The error of a missing parent stays until the caller gives one.
         @_nested_attributes_data.try(&.delete({{ assoc_name.stringify }})) unless @_{{assoc_name.id}}_nested_parent_error
         _give_back_nested_{{assoc_name.id}}_link(self)
+        @_{{assoc_name.id}}_nested_parent.try(&._grant_drop_unsaved_edits)
         @_{{assoc_name.id}}_nested_parent = nil
         @_{{assoc_name.id}}_nested_link = Grant::NestedAttributes::SubmittedLink.new(:dropped)
       end
@@ -453,9 +486,16 @@ module Grant::NestedAttributes
         now = @_{{assoc_name.id}}_nested_link.try(&.link) || Grant::NestedAttributes::Ownership::Link::Caller
         loaded = association_loaded?({{ assoc_name.stringify }})
         held = _autosave_record_{{assoc_name.id}}
-        holds_submitted = !parent.nil? && parent.same?(held)
+        # A parent that was read again and edited stands for the submitted one.
+        read_again = held && parent && !parent.same?(held) && !held._grant_edits.empty? && held.primary_key_value == before.key_stored
+        holds_submitted = !parent.nil? && (read_again || parent.same?(held))
         case Grant::NestedAttributes::Ownership.after_rollback(now, holds_submitted, loaded)
         in .submission?
+          if read_again && parent && held
+            parent._grant_take_edits(held)
+            self.{{assoc_name.id}} = parent
+            @_{{assoc_name.id}}_nested_parent = parent
+          end
           @_{{assoc_name.id}}_nested_link = before
         in .before?
           loaded_associations.delete({{ assoc_name.stringify }})
@@ -480,6 +520,7 @@ module Grant::NestedAttributes
         if @_{{assoc_name.id}}_nested_link || @_{{assoc_name.id}}_nested_parent
           @_{{assoc_name.id}}_nested_link = Grant::NestedAttributes::SubmittedLink.new(:dropped)
         end
+        @_{{assoc_name.id}}_nested_parent.try(&._grant_drop_unsaved_edits)
         @_{{assoc_name.id}}_nested_parent = nil
         @_{{assoc_name.id}}_nested_parent_error = nil
       end
@@ -490,7 +531,11 @@ module Grant::NestedAttributes
         _forget_nested_{{assoc_name.id}}_error_if_replaced
         link = @_{{assoc_name.id}}_nested_link
         previous_def
-        @_{{assoc_name.id}}_nested_link = link.with(Grant::NestedAttributes::Ownership.after_save(link.link)) if link
+        if link
+          # A rollback finds an edit of the row by this key, also after a reset.
+          link.key_stored = read_attribute({{ foreign_key }}) if link.link.waiting?
+          @_{{assoc_name.id}}_nested_link = link.with(Grant::NestedAttributes::Ownership.after_save(link.link))
+        end
         @_{{assoc_name.id}}_nested_parent_saved_key = read_attribute({{ relationship[:foreign_key].id.stringify }})
       end
 

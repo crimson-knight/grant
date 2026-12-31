@@ -748,7 +748,7 @@ abstract class Grant::Base
         was_new_record = new_record?
         was_destroyed = destroyed?
         was_readonly = readonly?
-        submitted_edits = _grant_submitted_edits
+        saved_edits = _grant_note_saved_edits
 
         Proc(Nil).new do
           restore_column_values_for_transaction(column_values)
@@ -763,7 +763,7 @@ abstract class Grant::Base
           if pending_commit_callbacks
             _pending_commit_callbacks.concat(pending_commit_callbacks)
           end
-          _grant_submit_again(submitted_edits)
+          _grant_submit_again(saved_edits)
         end
       end
     end

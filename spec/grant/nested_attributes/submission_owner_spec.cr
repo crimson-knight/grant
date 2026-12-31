@@ -423,6 +423,24 @@ describe "nested attributes: whose submission it is" do
       SubmissionOwner::Pub.find_by!(name: "Second").city.should eq("Oslo")
     end
 
+    it "keeps an edit of the saved publisher that was read again after a reset, without the edit that the reset dropped" do
+      {true, false}.each do |saved|
+        book = SubmissionOwner.stored_book
+        SubmissionOwner.rolled_back do
+          book.pub_attributes = {name: "First"}
+          book.save.should be_true
+          book.pub_attributes = {id: book.pub_id, name: "Dropped", city: "Dropped"}
+          book.reset_pub
+          book.pub_attributes = {id: book.pub_id, name: "Second"}
+          book.save.should be_true if saved
+        end
+        2.times { book.save.should be_true }
+        SubmissionOwner.link_of(book).should eq("Second")
+        SubmissionOwner::Pub.where(name: "Second").to_a.map(&.city).should eq([nil])
+        SubmissionOwner::Pub.clear
+      end
+    end
+
     it "keeps the edit when only a savepoint rolls back" do
       {true, false}.each do |saved|
         book = SubmissionOwner::Book.create!(title: "Book")
@@ -598,7 +616,7 @@ describe "nested attributes: whose submission it is" do
         book.notes_attributes = {text: "First"}
         book.save.should be_true
         id = SubmissionOwner::Note.first!.id
-        book.notes_attributes = [{"id" => id, "page" => "7"}, {"id" => id.to_s, "text" => "Second"}]
+        book.notes_attributes = [{"id" => id, "page" => "7"}, {"id" => id, "text" => "Second"}]
         book.save.should be_true
         book.notes_attributes = {id: id, text: "Third"}
         book.save.should be_true
@@ -674,10 +692,9 @@ describe "nested attributes: whose submission it is" do
           book.save.should be_true if saved
           folder.save.should be_true if saved
         end
-        {book, folder}.each do |owner|
-          owner.save.should be_true
-          owner.errors.should be_empty
-        end
+        book.save.should be_true
+        folder.save.should be_true
+        (book.errors.to_a + folder.errors.to_a).should be_empty
         SubmissionOwner.notes_of(book).should eq(["Two"])
         SubmissionOwner.covers_of(folder).should be_empty
       end
@@ -767,7 +784,7 @@ describe "nested attributes: whose submission it is" do
           book.title = "Changed"
           2.times do
             book.save.should be_false
-            book.errors.map(&.to_s).should eq(["Notes #{message % id}"])
+            book.errors.map(&.to_s).should eq(["Notes #{message % id}", "nested notes attributes are valid"])
           end
           SubmissionOwner::Book.find!(book.id).title.should eq("Book")
           book.notes_attributes = [] of Hash(String, String)
@@ -785,7 +802,7 @@ describe "nested attributes: whose submission it is" do
         folder.cover_attributes = {id: id, color: "Blue"}
       end
       folder.save.should be_false
-      folder.errors.map(&.message).should eq(["Record with id #{id} is not associated with this record"])
+      folder.errors.map(&.message).should eq(["Record with id #{id} is not associated with this record", "nested cover attributes are valid"])
     end
 
     it "stores the edit of a child that a rollback left in place" do

@@ -582,11 +582,11 @@ end
 
 describe Grant::NestedAttributes do
   describe "who a submitted record belongs to, in every order of the moves" do
-    { {"a parent", SubmissionOwnerWalk::PARENT_MOVES, [] of SubmissionOwnerWalk::Move, 1_u32, 1_u32, 1_u32},
-     {"children", SubmissionOwnerWalk::CHILD_MOVES, [] of SubmissionOwnerWalk::Move, 2_u32, 1_u32, 1_u32},
-     {"a parent that a transaction has saved", SubmissionOwnerWalk::PARENT_MOVES, [SubmissionOwnerWalk::Move::Begin, SubmissionOwnerWalk::Move::NewPub, SubmissionOwnerWalk::Move::Save], 2_u32, 1_u32, 1_u32},
-     {"notes that a transaction has saved", SubmissionOwnerWalk::CHILD_MOVES, [SubmissionOwnerWalk::Move::Begin, SubmissionOwnerWalk::Move::Notes, SubmissionOwnerWalk::Move::Save], 2_u32, 1_u32, 1_u32},
-     {"a cover that a transaction has saved", SubmissionOwnerWalk::CHILD_MOVES, [SubmissionOwnerWalk::Move::Begin, SubmissionOwnerWalk::Move::Cover, SubmissionOwnerWalk::Move::Save], 2_u32, 1_u32, 1_u32},
+    { {"a parent", SubmissionOwnerWalk::PARENT_MOVES, [] of SubmissionOwnerWalk::Move, 1_u32, 55_336_u32, 1_u32},
+     {"children", SubmissionOwnerWalk::CHILD_MOVES, [] of SubmissionOwnerWalk::Move, 2_u32, 39_876_u32, 1_u32},
+     {"a parent that a transaction has saved", SubmissionOwnerWalk::PARENT_MOVES, [SubmissionOwnerWalk::Move::Begin, SubmissionOwnerWalk::Move::NewPub, SubmissionOwnerWalk::Move::Save], 2_u32, 7_062_u32, 1_u32},
+     {"notes that a transaction has saved", SubmissionOwnerWalk::CHILD_MOVES, [SubmissionOwnerWalk::Move::Begin, SubmissionOwnerWalk::Move::Notes, SubmissionOwnerWalk::Move::Save], 2_u32, 12_113_u32, 1_u32},
+     {"a cover that a transaction has saved", SubmissionOwnerWalk::CHILD_MOVES, [SubmissionOwnerWalk::Move::Begin, SubmissionOwnerWalk::Move::Cover, SubmissionOwnerWalk::Move::Save], 2_u32, 7_190_u32, 1_u32},
     }.each do |name, moves, beginning, issue_orders, cases, cases_on_a_server|
       it "keeps the four decisions for #{name}", tags: "walk757" do
         SubmissionOwnerWalk.with_tables do

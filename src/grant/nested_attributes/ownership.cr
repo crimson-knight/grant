@@ -128,6 +128,8 @@ module Grant::NestedAttributes
   class SubmittedLink
     getter link : Ownership::Link
     getter key_before : Grant::Columns::Type
+    # The key that the record's own save gave the submitted parent.
+    property key_stored : Grant::Columns::Type = nil
 
     def initialize(@link : Ownership::Link, @key_before : Grant::Columns::Type = nil)
     end
@@ -150,10 +152,14 @@ module Grant::NestedAttributes
     # rollback puts the columns back to an earlier moment; the edits submitted
     # since that moment are then set again, in their order (#758).
     getter edits = [] of Hash(String, Grant::Columns::Type)
+    # How many of them came before the last save of this record.
+    property saved_edits = 0_u32
 
     # The lists of children, by association, that the rollback under way brought
     # back so far, the oldest one first. Each child has all its edits.
     getter returned = {} of String => Array(Array(Array(Entry)))
+    # The form of the first of those lists.
+    @forms = {} of String => Entry?
     @rollback : {Grant::Transaction::TransactionState?, UInt32}? = nil
 
     # Adds a stored entry in front of the lists that this rollback brought back,
@@ -168,15 +174,30 @@ module Grant::NestedAttributes
       rollback = {state, state ? state.list_of_record_rollback_actions.size.to_u32 : 0_u32}
       returned.clear unless rollback == @rollback
       @rollback = rollback
-      lists = returned[name] ||= now ? [now.map(&.edits)] : [] of Array(Array(Entry))
-      return lists.unshift([] of Array(Entry)) unless stored
+      unless lists = returned[name]?
+        lists = returned[name] = now ? [now.map(&.edits)] : [] of Array(Array(Entry))
+        @forms[name] = now.try(&.first?).try(&.form)
+      end
+      unless stored
+        @forms[name] = nil
+        return lists.unshift([] of Array(Entry))
+      end
       return lists if lists.any?(&.any?(&.last.same?(stored)))
-      if lists.first?.try(&.first?).try(&.last.form.same?(stored.form))
+      if @forms[name]?.try(&.same?(stored.form))
         lists.first.unshift(stored.edits)
       else
         lists.unshift([stored.edits])
+        @forms[name] = stored.form
       end
       lists
+    end
+
+    # Outside a transaction there is nothing to set again.
+    #
+    # collar: none, the submission alone calls this helper. submission_owner_walk_spec.cr covers it.
+    def forget_edits : Nil
+      edits.clear
+      @saved_edits = 0_u32
     end
 
     # The next rollback starts anew.
