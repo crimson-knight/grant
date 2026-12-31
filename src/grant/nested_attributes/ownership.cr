@@ -11,7 +11,7 @@ module Grant::NestedAttributes
   # * #758: after a rollback, the next save stores the newest submitted edit,
   #   once. It holds for an edit that was only submitted, for one that was saved
   #   before the rollback, and for a savepoint. A list that edits a child which a
-  #   submission created since the transaction began continues all the lists from
+  #   submission created in the rolled back part continues all the lists from
   #   that one on. Any other list takes the place of those before it.
   # * #759: `update_only` looks at the owner at the moment of the save. A new
   #   owner gets the child; a stored owner without a child still gets the

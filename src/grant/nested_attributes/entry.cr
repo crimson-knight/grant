@@ -64,6 +64,8 @@ module Grant::NestedAttributes
     end
 
     # The fields to write: the own ones, over those of the entries before it.
+    #
+    # collar: none, the generated save and the readers call it. entry_spec.cr checks the joined fields.
     def attributes : Hash(String, Grant::Columns::Type)
       return @attributes unless earlier = @earlier
       fields = earlier.reduce({} of String => Grant::Columns::Type) { |all, entry| all.merge!(entry.@attributes) }.merge!(@attributes)
@@ -72,16 +74,22 @@ module Grant::NestedAttributes
     end
 
     # The entries of this child, the oldest first and this one last.
+    #
+    # collar: none, a rollback alone calls this helper. submission_owner_walk_spec.cr covers it.
     def edits : Array(Entry)
       (@earlier || [] of Entry) + [self]
     end
 
     # True while this entry edits a child whose row a rollback took back.
+    #
+    # collar: none, an internal answer for the generated save. entry_spec.cr checks both.
     def continues? : Bool
       @earlier.try(&.any?(&.created?)) || false
     end
 
     # True once a save of the owner began while the owner was new.
+    #
+    # collar: none, an internal answer for the generated save. submission_owner_walk_spec.cr covers it.
     def for_new_owner? : Bool
       @for_new_owner || @earlier.try(&.any?(&.for_new_owner?)) || false
     end
@@ -113,6 +121,8 @@ module Grant::NestedAttributes
     end
 
     # Puts the entries of the same child before this one.
+    #
+    # collar: none, `joined` alone calls it. entry_spec.cr covers it.
     protected def after(earlier : Array(Entry)) : self
       @earlier = earlier.empty? ? nil : earlier
       self
@@ -129,6 +139,8 @@ module Grant::NestedAttributes
     end
 
     # The place of the child that this entry stands for, unless it was removed.
+    #
+    # collar: none, `joined` alone calls it. entry_spec.cr covers it.
     protected def place_in(children : Array(Array(Entry))) : UInt32?
       if key = row || submitted_key
         return children.rindex { |edits| edits.last.row_or_key == key && !edits.last.removed? }.try(&.to_u32)
@@ -140,6 +152,9 @@ module Grant::NestedAttributes
       end
     end
 
+    # The key of the child that this entry stands for, if one is known.
+    #
+    # collar: none, `place_in` alone calls it. entry_spec.cr covers it.
     protected def row_or_key : String?
       row || submitted_key
     end

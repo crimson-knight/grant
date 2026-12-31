@@ -68,15 +68,26 @@ describe Grant::NestedAttributes::Entry do
     none = nil.as(Grant::Columns::Type)
     first, second = 1_i64.as(Grant::Columns::Type), 2_i64.as(Grant::Columns::Type)
 
-    it "keeps only the newest list when it edits no child that the others created" do
-      created = form.call("a", [none], [1_i64])
-      {[] of Grant::Columns::Type, [second], [none], ["".as(Grant::Columns::Type)]}.each do |ids|
-        Grant::NestedAttributes::Entry.joined([created, form.call("b", ids, nil)]).map(&.pending_copy).should eq(ids.map { |id| {"id" => id, "b" => "yes"} })
+    context "just past the boundary: a list that edits no created child" do
+      it "keeps only the newest list" do
+        created = form.call("a", [none], [1_i64])
+        {[] of Grant::Columns::Type, [second], [none], ["".as(Grant::Columns::Type)]}.each do |ids|
+          Grant::NestedAttributes::Entry.joined([created, form.call("b", ids, nil)]).map(&.pending_copy).should eq(ids.map { |id| {"id" => id, "b" => "yes"} })
+        end
+        # A row of before the transaction: its newest edit stands alone.
+        list = Grant::NestedAttributes::Entry.joined([form.call("a", [first], [1_i64]), form.call("b", [first], nil)])
+        list.map(&.pending_copy).should eq([{"id" => 1_i64, "b" => "yes"}])
+        list.first.continues?.should be_false
       end
-      # A row of before the transaction: its newest edit stands alone.
-      list = Grant::NestedAttributes::Entry.joined([form.call("a", [first], [1_i64]), form.call("b", [first], nil)])
-      list.map(&.pending_copy).should eq([{"id" => 1_i64, "b" => "yes"}])
-      list.first.continues?.should be_false
+    end
+
+    context "at the boundary: one list" do
+      it "keeps its entries, their positions and their fields" do
+        list = form.call("a", [none, first], nil)
+        joined = Grant::NestedAttributes::Entry.joined([list])
+        joined.map(&.position).should eq([0_u32, 1_u32])
+        joined.map(&.pending_copy).should eq([{"id" => nil, "a" => "yes"}, {"id" => 1_i64, "a" => "yes"}])
+      end
     end
 
     it "puts every edit in the place of its child, and numbers them anew" do
