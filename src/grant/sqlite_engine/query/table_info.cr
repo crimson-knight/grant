@@ -49,9 +49,11 @@ module Grant::SQLiteEngine::Query
       @definition.without_rowid?
     end
 
-    # How a WITHOUT ROWID table's b-tree orders its rows.
+    # How a WITHOUT ROWID table's b-tree orders its rows. Reading needs no
+    # other tree, so a file that lacks one stays readable.
+    # collar: none, the row source of a scan uses it in automatic_index_differential_spec.cr
     getter(primary_key_order : IndexOrder) do
-      list_of_key_columns = @database.write_layout(name).comparator.try(&.list_of_key_columns) || [] of KeyColumn
+      list_of_key_columns = IndexLayout.primary_key_columns(@definition).map(&.[1])
       IndexOrder.new(list_of_key_columns.map(&.collation), list_of_key_columns.map(&.descending))
     end
 
@@ -60,7 +62,7 @@ module Grant::SQLiteEngine::Query
     end
 
     def column_index(column_name : String) : Int32?
-      @list_of_column_names.index { |candidate| candidate.compare(column_name, case_insensitive: true) == 0 }
+      @definition.column_index(column_name)
     end
 
     # Raises when rows of the table cannot be read yet.

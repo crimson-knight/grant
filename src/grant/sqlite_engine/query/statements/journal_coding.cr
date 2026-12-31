@@ -109,7 +109,7 @@ module Grant::SQLiteEngine::Query
       end
       gives_rowid = list_of_positions.includes?(-1) ||
                     table.rowid_alias.try { |position| list_of_positions.includes?(position) } || false
-      upsert = UpsertPlan.compile(table, statement.upserts, statement.table.alias_name.try(&.value) || table.name)
+      upsert = UpsertPlan.compile(@session, table, statement.upserts, statement.table.alias_name.try(&.value) || table.name)
       triggers(table, SQL::TriggerEvent::Insert, nil, override, before: true)
       constraint_checks(table, override, nil, gives_rowid, upsert)
       new_parent_checks(table, nil)

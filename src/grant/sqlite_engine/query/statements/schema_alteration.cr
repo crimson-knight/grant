@@ -429,10 +429,10 @@ module Grant::SQLiteEngine::Query
       @dropped_position = position
       actual = info.list_of_column_names[position]
       definition = info.definition
-      if definition.list_of_primary_key_columns.any? { |key| key.compare(actual, case_insensitive: true) == 0 }
+      if definition.list_of_primary_key_columns.any? { |key| SQL::Name.same?(key, actual) }
         raise SQLError.new(%(cannot drop PRIMARY KEY column: "#{actual}"))
       end
-      if definition.list_of_unique_constraints.any? { |columns| columns.any? { |key| key.compare(actual, case_insensitive: true) == 0 } }
+      if definition.list_of_columns[position].unique?
         raise SQLError.new(%(cannot drop UNIQUE column: "#{actual}"))
       end
       if info.list_of_column_names.size == 1

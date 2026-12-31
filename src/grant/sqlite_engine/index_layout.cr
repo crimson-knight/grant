@@ -92,13 +92,14 @@ module Grant::SQLiteEngine
       end
     end
 
+    # collar: none, IndexLayout.build uses it in automatic_index_differential_spec.cr
     private def self.primary_key_terms(table : TableDefinition) : Array(IndexDefinition::KeyTerm)?
-      wanted = table.list_of_primary_key_columns.map(&.downcase)
-      position = table.list_of_unique_constraints.index { |columns| columns.map(&.downcase) == wanted }
-      position ? table.list_of_unique_constraint_terms[position]? : nil
+      number = table.primary_index_number
+      table.list_of_unique_constraint_terms[number - 1] if number
     end
 
     # The layout of the index *entry* of *table*.
+    # collar: none, Session and Database use it in automatic_index_differential_spec.cr
     def self.build(entry : SchemaEntry, table : TableDefinition, encoding : TextEncoding) : IndexLayout
       terms, unique, partial = key_terms(entry, table)
       positions = [] of Int32
@@ -136,12 +137,8 @@ module Grant::SQLiteEngine
           columns << (entry.sql.nil? ? KeyColumn.new(key_column.collation, false) : key_column)
         end
       end
-      primary = entry.sql.nil? && same_columns?(terms, table.list_of_primary_key_columns)
+      primary = entry.sql.nil? && entry.object_name.rpartition('_').last.to_u32? == table.primary_index_number
       new(entry, positions, tail, KeyComparator.new(columns, encoding), unique, primary, partial, mentioned)
-    end
-
-    private def self.same_columns?(terms : Array(IndexDefinition::KeyTerm), names : Array(String)) : Bool
-      terms.size == names.size && terms.zip(names).all? { |term, name| term.column_name.try(&.downcase) == name.downcase }
     end
 
     private def self.key_terms(entry : SchemaEntry, table : TableDefinition) : {Array(IndexDefinition::KeyTerm), Bool, Bool}
@@ -149,8 +146,7 @@ module Grant::SQLiteEngine
         definition = IndexDefinition.parse(sql)
         return {definition.list_of_key_terms, definition.unique?, definition.partial?}
       end
-      number = entry.object_name.rpartition('_').last.to_i?
-      terms = number && number > 0 ? table.list_of_unique_constraint_terms[number - 1]? : nil
+      terms = table.automatic_index_terms(entry.object_name)
       raise CorruptDatabase.new("automatic index #{entry.object_name} matches no constraint of #{table.table_name}", 1_u32) unless terms
       {terms, true, false}
     end

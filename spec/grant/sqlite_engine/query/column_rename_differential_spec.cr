@@ -69,15 +69,13 @@ module ColumnRenameForms
     "temp-table-same-name"               => "unsupported SQL: RENAME COLUMN email, while temp.t has the table's name, in view v",
     "temp-table-same-name-trigger-reads" => "unsupported SQL: RENAME COLUMN email, while temp.t has the table's name, in trigger x",
     # Grant's engine cannot run the statement.
-    "view-agg-order"       => "unsupported SQL: ORDER BY inside aggregate group_concat() in view v",
-    "view-window"          => "unsupported SQL: window function sum() in view v",
-    "view-window-named"    => "unsupported SQL: WINDOW clause in view v",
-    "view-window-unused"   => "unsupported SQL: WINDOW clause in view v",
-    "view-nested-join"     => "unsupported SQL: parenthesized join in FROM in view v",
-    "view-right-join"      => "unsupported SQL: RIGHT JOIN in view v",
-    "update-row-select"    => "unsupported SQL: row-value subquery in a SET clause in trigger x",
-    "up-target-expr-index" => "error in trigger x: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint",
-    "rowid-upsert"         => "error in trigger x: ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint",
+    "view-agg-order"     => "unsupported SQL: ORDER BY inside aggregate group_concat() in view v",
+    "view-window"        => "unsupported SQL: window function sum() in view v",
+    "view-window-named"  => "unsupported SQL: WINDOW clause in view v",
+    "view-window-unused" => "unsupported SQL: WINDOW clause in view v",
+    "view-nested-join"   => "unsupported SQL: parenthesized join in FROM in view v",
+    "view-right-join"    => "unsupported SQL: RIGHT JOIN in view v",
+    "update-row-select"  => "unsupported SQL: row-value subquery in a SET clause in trigger x",
   }
 
   # Forms Grant renames where C refuses or keeps the old name, with the one

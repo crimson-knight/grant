@@ -88,7 +88,7 @@ module Grant::SQLiteEngine::Query
         # written, so its values can be evaluated into one reused array.
         compiled.producer.lend_rows unless StatementJournal.several_rows?(@statement)
       end
-      @upsert = UpsertPlan.compile(@table, @statement.upserts, @target_name)
+      @upsert = UpsertPlan.compile(@session, @table, @statement.upserts, @target_name)
       if (upsert = @upsert) && (scope = @session.trigger_scope)
         upsert.list_of_clauses.each(&.trigger_scope=(scope))
       end
