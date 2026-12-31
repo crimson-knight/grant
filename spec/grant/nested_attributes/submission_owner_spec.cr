@@ -325,6 +325,23 @@ describe "nested attributes: whose submission it is" do
       SubmissionOwner.pubs.should eq(["Original"])
     end
 
+    it "drops a saved submission at a reload, and a rollback leaves it dropped" do
+      {true, false}.each do |read_again|
+        book = SubmissionOwner.stored_book
+        SubmissionOwner.rolled_back do
+          book.pub_attributes = {name: "New"}
+          book.save.should be_true
+          book.reload
+          book.pub.try(&.name).should eq("New") if read_again
+        end
+        book.nested_attributes_data.should be_empty
+        book.pub.try(&.name).should eq("Original")
+        book.save.should be_true
+        SubmissionOwner.link_of(book).should eq("Original")
+        SubmissionOwner::Pub.where(name: "New").count.should eq(0)
+      end
+    end
+
     it "stores or drops the second publisher when the save of the first is rolled back" do
       {true, false}.each do |dropped|
         book = SubmissionOwner.stored_book
