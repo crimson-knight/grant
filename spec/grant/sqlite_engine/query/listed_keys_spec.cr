@@ -156,6 +156,19 @@ describe Grant::SQLiteEngine::Query::ListedKeys do
       keys.key_after([2_i64, 9_i64] of ListedKeysWalk::Value).should eq([2, 7])
     end
 
+    it "starts the later columns at their first value for the next value of a column" do
+      keys = ListedKeysWalk.two_columns
+      keys.first_key([1_i64, 5_i64] of ListedKeysWalk::Value).should eq([1, 5])
+      keys.key_after([1_i64, 4_i64] of ListedKeysWalk::Value).should eq([2, 7])
+    end
+
+    it "compares each column with its own collation" do
+      order = ListedKeysWalk::Query::IndexOrder.new([ListedKeysWalk::Core::Collation::NoCase, ListedKeysWalk::Core::Collation::Binary], [false, false])
+      keys = ListedKeysWalk::Keys.of([["a"] of ListedKeysWalk::Value, [1_i64, 2_i64] of ListedKeysWalk::Value], order, false)
+      keys.first_key([] of ListedKeysWalk::Value).should eq(["a", 1])
+      keys.key_after(["A", 2_i64] of ListedKeysWalk::Value).should eq(["a", 2])
+    end
+
     context "at the boundary: an entry with the values of the last key" do
       it "gives the same key" do
         keys = ListedKeysWalk.two_columns
@@ -178,7 +191,35 @@ describe Grant::SQLiteEngine::Query::ListedKeys do
     end
   end
 
+  describe "#size" do
+    it "counts each combination of two values for each of two columns" do
+      ListedKeysWalk.two_columns.size.should eq(4)
+    end
+
+    order = ListedKeysWalk::Query::IndexOrder.new([ListedKeysWalk::Core::Collation::Binary, ListedKeysWalk::Core::Collation::Binary], [false, false])
+
+    context "at the boundary: a column with one value, given twice" do
+      it "counts that value once" do
+        ListedKeysWalk::Keys.of([[1_i64, 1_i64] of ListedKeysWalk::Value, [5_i64, 7_i64] of ListedKeysWalk::Value], order, false).size.should eq(2)
+      end
+    end
+
+    context "just past the boundary: a column without a value" do
+      it "counts no key" do
+        keys = ListedKeysWalk::Keys.of([[1_i64] of ListedKeysWalk::Value, [nil] of ListedKeysWalk::Value], order, false)
+        keys.size.should eq(0)
+        keys.first_key([] of ListedKeysWalk::Value).should be_nil
+      end
+    end
+  end
+
   describe "#first_key" do
+    it "gives no key where a column has no value" do
+      order = ListedKeysWalk::Query::IndexOrder.new([ListedKeysWalk::Core::Collation::Binary, ListedKeysWalk::Core::Collation::Binary], [false, false])
+      keys = ListedKeysWalk::Keys.of([[1_i64] of ListedKeysWalk::Value, [nil] of ListedKeysWalk::Value], order, false)
+      keys.first_key([] of ListedKeysWalk::Value).should be_nil
+    end
+
     it "starts afresh with each call, as after a write" do
       keys = ListedKeysWalk.two_columns
       keys.first_key([2_i64] of ListedKeysWalk::Value).should eq([2, 7])

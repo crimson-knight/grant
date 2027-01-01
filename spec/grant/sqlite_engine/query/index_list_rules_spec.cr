@@ -80,6 +80,33 @@ module IndexListRules
     session.clear_progress_handler
   end
 
+  # The rows of each of *runs* runs of one prepared statement, with *write* after
+  # each row.
+  def self.rows_of_runs(session : Query::Session, sql : String, runs : UInt32, write : String?) : Array(Array(Array(Value)))
+    query = session.prepare(sql)
+    Array.new(runs) { rows_of_run(session, query, 100_u32, write) }
+  end
+
+  # The first *most* rows of the next run of *query*, with *write* after each row.
+  def self.rows_of_run(session : Query::Session, query : Query::PreparedQuery, most : UInt32, write : String? = nil) : Array(Array(Value))
+    query.reset
+    session.begin_statement_read
+    session.add_open_read(query)
+    rows = [] of Array(Value)
+    while rows.size < most && query.step
+      rows << query.row.dup
+      if write && (error = SQLiteQueryOracle.engine_query(session, write).error)
+        raise error
+      end
+    end
+    rows
+  ensure
+    if query
+      session.forget_open_read(query)
+      session.end_statement_read
+    end
+  end
+
   # *sql* with `OR 0` after its lists, which no search takes.
   def self.without_search(sql : String) : String
     String.build do |text|
@@ -132,6 +159,10 @@ describe "the rules of a list search on Grant's SQLite engine" do
       {"takes the index that the statement reads anyway", "SELECT id, v FROM facts WHERE late IN (7, 9) ORDER BY late, v LIMIT 1", 3},
       {"takes the index without further columns before a newer, longer one", "SELECT id, v FROM facts WHERE late IN (7, 9) LIMIT 1", 3},
       {"reads the columns from the index that holds them", "SELECT id, rare FROM facts WHERE rare IN (7, 9)", 64},
+      {"stops before the entries that are equal to a strict bound", "SELECT id FROM facts WHERE rare IN (1, 2, 5) AND rare < 5", 61},
+      {"searches beside an index that is not unique, each column of it named", "SELECT id, v FROM facts WHERE a = 1 AND b = 1 AND code IN ('c1', 'c41')", 10},
+      {"searches for the value of a function that always gives the same", "SELECT id FROM facts WHERE rare IN (abs(-7), 9)", 62},
+      {"finds the index that INDEXED BY names in other letters", "SELECT id FROM facts INDEXED BY FACTS_AB WHERE a = 1 AND b IN (1, 6)", 152},
     }.each do |(rule, sql, most)|
       it rule do
         plain, plain_read = IndexListRules.run(session, IndexListRules.without_search(sql))
@@ -140,6 +171,44 @@ describe "the rules of a list search on Grant's SQLite engine" do
         plain_read.should be > most
         read.should be <= most
       end
+    end
+
+    # Neither list tells how many rows its values have. The planner takes the index
+    # made last, so the same file always gives the same plan.
+    it "takes the newest of two indexes that fit alike" do
+      sql = "SELECT id, v FROM two WHERE a IN (1, 2) AND b IN (1, 2)"
+      table = "CREATE TABLE two (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, v INTEGER); WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 20000) INSERT INTO two SELECT i, i % 1000, i % 3, i FROM c"
+      rare = "CREATE INDEX two_a ON two (a)"
+      common = "CREATE INDEX two_b ON two (b)"
+      reads = {"rare" => "#{common}; #{rare}", "common" => "#{rare}; #{common}"}.map do |newest, indexes|
+        found = nil
+        IndexListRules.with_file(directory, "two_#{newest}", "#{table}; #{indexes}") do |two|
+          plain, plain_read = IndexListRules.run(two, IndexListRules.without_search(sql))
+          answer, read = IndexListRules.run(two, sql)
+          answer.should eq(plain)
+          plain_read.should eq(20_000)
+          found = read
+        end
+        found
+      end
+      # 20 rows for each value of `a`, about 6,667 for each of `b`.
+      reads.should eq([82, 20_175])
+    end
+
+    it "reads the same with either of two indexes on the same columns" do
+      sql = "SELECT id, v FROM two WHERE a IN (1, 2)"
+      table = "CREATE TABLE two (id INTEGER PRIMARY KEY, a INTEGER, v INTEGER, w INTEGER); WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 20000) INSERT INTO two SELECT i, i % 1000, i, i FROM c"
+      reads = ["CREATE INDEX two_v ON two (a, v); CREATE INDEX two_w ON two (a, w)", "CREATE INDEX two_w ON two (a, w); CREATE INDEX two_v ON two (a, v)"].map do |indexes|
+        found = nil
+        IndexListRules.with_file(directory, "alike", "#{table}; #{indexes}") do |two|
+          plain, _ = IndexListRules.run(two, IndexListRules.without_search(sql))
+          answer, read = IndexListRules.run(two, sql)
+          answer.should eq(plain)
+          found = read
+        end
+        found
+      end
+      reads[0].should eq(reads[1])
     end
 
     # Each of them reads what the plan without a search reads, no entry more.
@@ -235,9 +304,90 @@ describe "the rules of a list search on Grant's SQLite engine" do
       end
     end
 
+    it "is found as a text in a column of texts" do
+      setup = "CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT); INSERT INTO t (code) VALUES ('5'), ('6'), ('6.5'), (5), ('x'); CREATE INDEX t_code ON t (code)"
+      IndexListRules.with_file(directory, "texts", setup) do |texts|
+        IndexListRules.run(texts, "SELECT id FROM t WHERE code IN (5, 6.5)")[0].should eq([[1], [3], [4]])
+      end
+    end
+
     it "is not read when the statement ends before the search" do
       sql = "SELECT id FROM facts WHERE id > 9000 AND rare IN (#{(1..17).join(", ")}, (SELECT max(n) FROM other))"
       IndexListRules.run(session, sql).should eq({[] of Array(IndexListRules::Value), 0})
+    end
+  end
+
+  # The filter rejects each row, so nothing else asks for an interrupt. Along an
+  # index and merged, a row is read with its entry.
+  {
+    "the whole table"   => {"facts WHERE v = 'none'", 1},
+    "without rowids"    => {"keyless WHERE v = -1", 1},
+    "along"             => {"facts INDEXED BY facts_ab WHERE a = 1 AND b IN (1, 6) AND v = 'none'", 2},
+    "merged"            => {"facts WHERE rare IN (1, 2) AND v = 'none'", 2},
+    "a gathered search" => {"facts WHERE code IN (#{(1..16).join(", ") { |value| "'c#{value}'" }}) AND v = 'none' ORDER BY a", 1},
+  }.each do |place, (source, reads_for_a_step)|
+    it "asks for an interrupt at each entry and row that is read, #{place}" do
+      steps = 0_u32
+      session.progress_handler(1) { (steps += 1) > IndexListRules::MOST_STEPS }
+      read = SQLiteReadCounter.reads do
+        SQLiteQueryOracle.engine_query(session, "SELECT id FROM #{source}").list_of_rows.should be_empty
+      end
+      session.clear_progress_handler
+      (steps * reads_for_a_step).should be >= read
+    end
+  end
+
+  # 600 rows have a = 1, 75 of them each of b = 1 and b = 6. One entry more shows the end.
+  it "ends the range of an index that no list searches at its bound" do
+    {"b <= 6" => {150, 151}, "b < 6" => {75, 76}}.each do |range, (rows, reads)|
+      answer, read = IndexListRules.run(session, "SELECT count(*) FROM facts INDEXED BY facts_ab WHERE a = 1 AND #{range}")
+      {answer, read}.should eq({[[rows]], reads})
+    end
+  end
+
+  # The write moves the entries of the page where the gathered search stood. Once,
+  # after one of the first rows.
+  it "starts a gathered search at the root of its index again after a write" do
+    setup = "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v TEXT); WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 3000) INSERT INTO t SELECT i, i % 40, 'v' || i FROM c; CREATE INDEX tk ON t (k); CREATE TABLE two (n INTEGER PRIMARY KEY); INSERT INTO two VALUES (1), (2)"
+    sql = "SELECT n, t.id, v FROM two CROSS JOIN t WHERE t.k IN (#{(1..16).join(", ")}, n + 20)"
+    ["INSERT INTO t VALUES (9001, 3, 'new')", "DELETE FROM t WHERE k = 1 AND id > 2000", "UPDATE t SET k = 99 WHERE k < 9 AND id > 1000"].each do |write|
+      [1, 60, 300].each do |row|
+        answers = {sql, IndexListRules.without_search(sql)}.map do |statement|
+          rows = [] of Array(IndexListRules::Value)
+          IndexListRules.with_file(directory, "moved", setup) do |moved|
+            query = moved.prepare(statement)
+            moved.begin_statement_read
+            moved.add_open_read(query)
+            while query.step
+              rows << query.row.dup
+              SQLiteQueryOracle.engine_query(moved, write).error.should be_nil if rows.size == row
+            end
+            moved.forget_open_read(query)
+            moved.end_statement_read
+          end
+          rows
+        end
+        answers[0].should eq(answers[1])
+      end
+    end
+  end
+
+  it "reads the columns of a row that a write has deleted as NULL" do
+    setup = <<-SQL
+      CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER UNIQUE, v TEXT);
+      INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c');
+      CREATE INDEX tv ON t (v);
+      CREATE TABLE two (n INTEGER PRIMARY KEY);
+      INSERT INTO two VALUES (1), (2);
+      SQL
+    ["", " ORDER BY t.v"].each do |ending|
+      IndexListRules.with_file(directory, "deleted", setup) do |small|
+        # The row behind the first one is there, behind the last one is none.
+        {1 => "a", 3 => "c"}.each do |row, text|
+          query = small.prepare("SELECT t.id, t.v, n FROM t CROSS JOIN two WHERE t.k IN (#{row}, 9)#{ending}")
+          IndexListRules.rows_of_run(small, query, 2, "DELETE FROM t WHERE id = #{row}").should eq([[row, text, 1], [nil, nil, 2]])
+        end
+      end
     end
   end
 
@@ -289,6 +439,150 @@ describe "the rules of a list search on Grant's SQLite engine" do
 
     # The first two outer rows have a range of 3,000 rows, the other ones one row
     # each. Each search reads an entry for each of 16 values.
+    # The first outer row leaves 176 rows to pay. The second search reads 17 entries
+    # and the row of each, 34 reads, so it waits for 136 rows more: 312 entries with
+    # their rows, 624 reads. Then it reads 49 itself.
+    it "waits for the rows that pay for each entry and each row of whole keys" do
+      codes = (1..16).join(", ") { |value| "'c#{value}'" }
+      reads = {1, 2}.map do |outer_rows|
+        IndexListRules.run(session, "SELECT count(*) FROM other o CROSS JOIN facts f WHERE o.id <= #{outer_rows} AND f.a = 1 AND f.code IN (#{codes})")[1]
+      end
+      (reads[1] - reads[0]).should eq(624 + 49)
+    end
+
+    it "gives the last row of a range after a write at the row before it" do
+      query = session.prepare("SELECT id FROM facts WHERE rare IN (1, 2) AND id <= 102")
+      IndexListRules.rows_of_run(session, query, 10, "UPDATE other SET n = n WHERE id = 1").should eq([[1], [2], [101], [102]])
+    end
+
+    # The searches of the outer rows 1 to 11 use up what may be owed, so those of 10
+    # and 11 come after rows with a = 4. The list of 12 has no value, so its rows
+    # pay, and the search of 13 goes first, at a place before the one of 11.
+    it "forgets where the outer row before ended, in the order of an index" do
+      list = {1, 2, 3, 4, 6, 7}.join(", ") { |id| "'c#{id}' || CASE WHEN o.id <> 12 THEN '' END" }
+      sql = "SELECT o.id, f.id FROM other o CROSS JOIN facts f WHERE o.id < 15 AND f.a = CASE WHEN o.id BETWEEN 10 AND 12 THEN 4 ELSE 1 END AND f.code IN (#{list})"
+      answer = IndexListRules.run(session, sql)[0]
+      expected = (1..14).flat_map do |id|
+        case id
+        when 10, 11 then [[id, 4]]
+        when 12     then [] of Array(Int32)
+        else             [[id, 1], [id, 6]]
+        end
+      end
+      answer.should eq(expected)
+      answer.should eq(IndexListRules.run(session, IndexListRules.without_search(sql))[0])
+    end
+
+    # A term of an outer join is tested after the row is read, so the scan reads
+    # its rows without a term, and pauses for the search all the same.
+    it "searches the inner table of an outer join" do
+      sql = "SELECT o.id, f.id, f.v FROM other o LEFT JOIN facts f ON f.rare IN (1, 2) WHERE o.id < 4"
+      answer, reads = IndexListRules.run(session, sql)
+      plain, plain_reads = IndexListRules.run(session, IndexListRules.without_search(sql))
+      answer.should eq(plain)
+      answer.size.should eq(180)
+      plain_reads.should be >= 9_000
+      reads.should be < 1_000
+    end
+
+    # 351 matches in a row, then one in 200. The limit allows 37,500 reads. This is
+    # the exact count: a scan that read two rows after a write on its last row
+    # before a pause, where one is enough, would read 1,468.
+    it "reads one more row after a write on the last row before a pause" do
+      query = session.prepare("SELECT id FROM patches WHERE k IN (1) AND id >= 16500")
+      session.begin_statement_read
+      session.add_open_read(query)
+      rows = 0
+      reads = SQLiteReadCounter.reads do
+        while query.step
+          rows += 1
+          SQLiteQueryOracle.engine_query(session, "UPDATE other SET n = n WHERE id = 1").error.should be_nil
+        end
+      end
+      session.forget_open_read(query)
+      session.end_statement_read
+      rows.should eq(467)
+      reads.should be <= 1_467
+    end
+
+    # The first term rejects a row before the list is evaluated. The list of outer
+    # row 3 cannot be searched, so the scan goes on alone to the end of its rows.
+    it "goes on alone beside a list that raises an error, and raises it at a row that comes to the list" do
+      list = "CASE o.id WHEN 3 THEN abs(-9223372036854775807 - 1) ELSE 1 END, 2"
+      sql = "SELECT o.id, f.id, f.v FROM other o CROSS JOIN facts f WHERE f.v = 'TEXT' AND f.rare IN (#{list}) AND o.id < 10"
+      none, reads = IndexListRules.run(session, sql)
+      none.should eq([] of Array(IndexListRules::Value))
+      IndexListRules.run(session, IndexListRules.without_search(sql))[0].should eq(none)
+      reads.should be >= 3_000
+      [sql, IndexListRules.without_search(sql)].each do |statement|
+        IndexListRules.run(session, statement.sub("TEXT", "v2900"))[0].should eq("integer overflow")
+      end
+    end
+
+    it "goes on alone after a write beside a gathered list that raises an error" do
+      list = "#{(0..19).join(", ")}, CASE o.id WHEN 3 THEN abs(-9223372036854775807 - 1) END"
+      sql = "SELECT o.id, f.id, f.v FROM other o LEFT JOIN facts f ON f.v = 'none' AND f.rare IN (#{list}) WHERE o.id < 10"
+      rows = IndexListRules.rows_of_runs(session, sql, 2_u32, "UPDATE other SET n = n WHERE id = 1")
+      rows.should eq(Array.new(2) { (1..9).map { |id| [id, nil, nil] } })
+    end
+
+    # A comparison with NULL is never true, so the range is empty.
+    it "reads no row of a range whose bound is NULL" do
+      sql = "SELECT o.id, f.id FROM other o CROSS JOIN facts f WHERE f.rare IN (1, 2) AND f.id > 3 AND f.id < NULL AND o.id < 3"
+      answer, reads = IndexListRules.run(session, sql)
+      answer.should eq([] of Array(IndexListRules::Value))
+      # The two outer rows, and an entry for each of the two values in the first.
+      reads.should be <= 4
+    end
+
+    # A seek for each of the two keys would read an entry behind the range.
+    it "looks for no entry after a write at the last row of a range" do
+      query = session.prepare("SELECT id FROM facts WHERE rare IN (1, 2) AND id <= 102")
+      session.begin_statement_read
+      session.add_open_read(query)
+      4.times do
+        query.step.should be_true
+        SQLiteQueryOracle.engine_query(session, "UPDATE other SET n = n WHERE id = 1").error.should be_nil
+      end
+      SQLiteReadCounter.reads { query.step.should be_false }.should be <= 1
+      session.forget_open_read(query)
+      session.end_statement_read
+    end
+
+    # The first outer row reads 3,000 rows, which pay for the searches after each
+    # write. Each of the ten matches then takes five reads; a turn of the scan before
+    # each search would add twelve.
+    it "goes on with the search after a write when nothing is owed" do
+      setup = "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER); WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 3000) INSERT INTO t SELECT i, 1 + (i % 300 = 0) FROM c; CREATE INDEX tk ON t (k); CREATE TABLE two (n INTEGER PRIMARY KEY); INSERT INTO two VALUES (1), (2)"
+      IndexListRules.with_file(directory, "paid", setup) do |paid|
+        query = paid.prepare("SELECT n, t.id FROM two CROSS JOIN t WHERE t.k IN (n, -1, -2)")
+        paid.begin_statement_read
+        paid.add_open_read(query)
+        2_990.times { query.step.should be_true }
+        reads = 0_u64
+        (1..10).each do |match|
+          reads += SQLiteReadCounter.reads { query.step.should be_true }
+          query.row.should eq([2, match * 300])
+          SQLiteQueryOracle.engine_query(paid, "UPDATE two SET n = n WHERE n = 1").error.should be_nil
+        end
+        paid.forget_open_read(query)
+        paid.end_statement_read
+        reads.should be <= 10 * 5
+      end
+    end
+
+    # Every row matches for an odd outer row, none for an even one. The first outer
+    # row reads 3,000 rows, a later one 101, which pay for 25 entries. Only a search
+    # without a match ends before its rows do.
+    it "takes no credit for a whole table where a gathered search reads a range of rowids" do
+      list = (0..16).join(", ") { |value| "#{value} + o.id % 2 * 100 - 100" }
+      sql = "SELECT count(*) FROM other o CROSS JOIN facts f WHERE f.a IN (#{list}) AND f.id BETWEEN o.id AND CASE o.id WHEN 1 THEN 3000 ELSE o.id + 100 END"
+      plain, plain_read = IndexListRules.run(session, IndexListRules.without_search(sql))
+      answer, read = IndexListRules.run(session, sql)
+      answer.should eq(plain)
+      (read * 4).should be <= plain_read * 5 + 192
+    end
+
     it "takes no credit for a whole table where it reads a range of rowids" do
       list = (0..15).join(", ") { |value| "#{value}.5" }
       sql = "SELECT count(*) FROM facts o CROSS JOIN facts f WHERE f.rare IN (#{list}) AND f.id BETWEEN o.id AND CASE WHEN o.id <= 2 THEN 3000 ELSE o.id END"
@@ -296,6 +590,18 @@ describe "the rules of a list search on Grant's SQLite engine" do
       answer, read = IndexListRules.run(session, sql)
       answer.should eq(plain)
       plain_read.should be > 9_000
+      (read * 4).should be <= plain_read * 5 + 192
+    end
+
+    # The plan reads one or two entries for each outer row, the search one for each
+    # of 16 values. So it has to wait until rows have paid for it.
+    it "keeps a search for whole keys cheap where the plan reads one row" do
+      list = (1..16).join(", ") { |value| "'t#{value}x'" }
+      sql = "SELECT count(*) FROM facts o CROSS JOIN facts f WHERE f.code >= 'c999' AND f.tag IN (#{list})"
+      plain, plain_read = IndexListRules.run(session, IndexListRules.without_search(sql))
+      answer, read = IndexListRules.run(session, sql)
+      answer.should eq(plain)
+      plain_read.should be < 10_000
       (read * 4).should be <= plain_read * 5 + 192
     end
 
@@ -344,6 +650,88 @@ describe "the rules of a list search on Grant's SQLite engine" do
     end
   end
 
+  describe "a prepared statement that runs again" do
+    # Seven matches for each outer row, one of them at each end of the rowids. The
+    # other 3,000 rows keep the scan going while the list is searched.
+    lists = {"few values" => "1, 2", "many values" => "1, 2, #{(100..130).join(", ")}"}
+    setup = <<-SQL
+      CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER);
+      CREATE INDEX t_k ON t (k);
+      WITH RECURSIVE c(i) AS (SELECT 10 UNION ALL SELECT i + 1 FROM c WHERE i < 3000) INSERT INTO t SELECT i, 0 FROM c;
+      INSERT INTO t VALUES (#{Int64::MIN}, 1), (-5, 1), (1, 1), (2, 2), (7, 1), (5000, 1), (#{Int64::MAX}, 2);
+      CREATE TABLE w (id INTEGER PRIMARY KEY);
+      INSERT INTO w VALUES (1), (2), (3);
+      CREATE TABLE other (n INTEGER);
+      INSERT INTO other VALUES (1);
+      SQL
+    {"after a write on the last rowid there is" => "UPDATE other SET n = n + 1", "after a plain end" => nil}.each do |ending, write|
+      lists.each do |size, list|
+        it "starts at the first row again #{ending}, #{size}" do
+          IndexListRules.with_file(directory, "again", setup) do |again|
+            {"", "DESC"}.each do |direction|
+              sql = "SELECT w.id, t.id FROM w CROSS JOIN t WHERE t.k IN (#{list}) ORDER BY w.id, t.id #{direction}"
+              plain = IndexListRules.rows_of_runs(again, IndexListRules.without_search(sql), 2_u32, write)
+              plain.map(&.size).should eq([21, 21])
+              IndexListRules.rows_of_runs(again, sql, 2_u32, write).should eq(plain)
+            end
+          end
+        end
+      end
+    end
+
+    # The scan stands on the last rowid there is when the search takes its place.
+    # An outer join leaves each row to the scan, whether it matches or not.
+    it "ends at the last rowid there is, also where a write comes after each row" do
+      IndexListRules.with_file(directory, "last", setup + "ALTER TABLE t ADD COLUMN v TEXT;") do |last|
+        {"SELECT id, v FROM t WHERE k IN (1, 2)", "SELECT w.id, t.id, t.v FROM w LEFT JOIN t ON t.k IN (1, 2)"}.each do |sql|
+          {nil, "UPDATE other SET n = n + 1"}.each do |write|
+            plain = IndexListRules.rows_of_runs(last, IndexListRules.without_search(sql), 1_u32, write)
+            plain[0].last[-2].should eq(Int64::MAX)
+            IndexListRules.rows_of_runs(last, sql, 1_u32, write).should eq(plain)
+          end
+        end
+      end
+    end
+
+    # Each search beside each source that it takes the place of, in both
+    # directions. `patches` has 16,850 matches in a row, then few.
+    {
+      "merged, whole table"             => "id, k FROM patches WHERE k IN (1)",
+      "merged, rare values"             => "id, v FROM facts WHERE rare IN (1, 2)",
+      "merged, a range of rowids"       => "id, v FROM facts WHERE rare IN (1, 2) AND id BETWEEN 90 AND 2500",
+      "merged, beside an equality"      => "id, v FROM facts WHERE a = 1 AND b IN (1, 6, 11)",
+      "along"                           => "id, v FROM facts INDEXED BY facts_ab WHERE a = 1 AND b IN (1, 6)",
+      "along, within a bound"           => "id, v FROM facts WHERE rare IN (1, 2, 5) AND rare > 1",
+      "gathered, whole table"           => "id, v FROM facts WHERE rare IN (#{(1..17).join(", ")})",
+      "gathered, a range of rowids"     => "id, v FROM facts WHERE rare IN (#{(1..17).join(", ")}) AND id BETWEEN 90 AND 2500",
+      "gathered, beside an equality"    => "id, v FROM facts WHERE a = 1 AND rare IN (#{(1..17).join(", ")})",
+      "gathered at once"                => "id, v FROM facts WHERE code IN ('c3', 'c4', 'c2000')",
+      "gathered in the order of a list" => "id, v FROM facts WHERE a IN (1, 2) AND rare IN (1, 2, 3)",
+      "merged, in a joined table"       => "id, n, v FROM (SELECT f.id, o.n, f.v FROM other o CROSS JOIN facts f WHERE f.rare IN (1, 2))",
+      "gathered, in a joined table"     => "id, n, v FROM (SELECT f.id, o.n, f.v FROM other o CROSS JOIN facts f WHERE f.late IN (#{(1..17).join(", ")}))",
+      "gathered at once, in a join"     => "id, n, v FROM (SELECT f.id, o.n, f.v FROM other o CROSS JOIN facts f WHERE f.code >= 'c999' AND f.tag IN ('t3', 't999', 'x'))",
+    }.each do |way, condition|
+      it "gives the rows of a new statement with as many reads, #{way}" do
+        ["", " ORDER BY id DESC"].each do |order|
+          sql = "SELECT #{condition}#{order}"
+          fresh = nil
+          reads = SQLiteReadCounter.reads { fresh = IndexListRules.rows_of_run(session, session.prepare(sql), 50_000_u32) }
+          fresh.should eq(IndexListRules.run(session, IndexListRules.without_search(sql))[0])
+          {nil, "UPDATE other SET n = n WHERE id = 1"}.each do |write|
+            {1_u32, 2_u32, 25_u32, 300_u32, 700_u32, 50_000_u32}.each do |most|
+              next if write && most > 700
+              query = session.prepare(sql)
+              IndexListRules.rows_of_run(session, query, most, write)
+              again = nil
+              read = SQLiteReadCounter.reads { again = IndexListRules.rows_of_run(session, query, 50_000_u32) }
+              {again == fresh, read}.should eq({true, reads})
+            end
+          end
+        end
+      end
+    end
+  end
+
   it "runs again after a run that a rollback ended" do
     ["rare IN (1, 2)", "a = 1 AND b IN (1, 2)", "rare IN (#{(1..17).join(", ")})"].each do |condition|
       query = session.prepare("SELECT id FROM facts WHERE #{condition}")
@@ -368,7 +756,7 @@ describe "the rules of a list search on Grant's SQLite engine" do
         end
       end
       two_rows.call("UPDATE other SET n = n WHERE id = 1").should be_nil
-      # The second one leaves the plan as it was, so the next run uses it again.
+      # Both have the statement prepared again, so the next run starts with new sources.
       ["CREATE TABLE added (x); ROLLBACK", "SAVEPOINT s; CREATE TABLE added (x); ROLLBACK TO s"].each do |rollback|
         two_rows.call(rollback).should eq("abort due to ROLLBACK")
         two_rows.call("UPDATE other SET n = n WHERE id = 1").should be_nil
@@ -420,6 +808,39 @@ describe "the rules of a list search on Grant's SQLite engine" do
               .should eq("database disk image is malformed: an index entry lies before the rowid that a search asked for")
           end
         end
+      end
+    end
+
+    it "passes over an entry without a row, also where the rows are sorted" do
+      file = directory / "gone.db"
+      table = SQLiteQueryOracle::Connection.new(file.to_s)
+      table.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v TEXT); INSERT INTO t VALUES (10, 5, 'c'), (11, 6, 'b'), (12, 7, 'a'), (100, 8, 'd'); CREATE UNIQUE INDEX tk ON t (k); CREATE INDEX tv ON t (v)").should be_nil
+      table.close
+      bytes = File.open(file, &.getb_to_end)
+      # An entry is a header of three bytes, the key and the rowid. 11 becomes 99.
+      entry = Bytes[3, 1, 1, 6, 11]
+      place = (0..bytes.size - 5).find! { |at| bytes[at, 5] == entry }
+      bytes[place + 4] = 99
+      File.write(file, bytes)
+      {"" => [[10, "c"], [12, "a"]], " ORDER BY v" => [[12, "a"], [10, "c"]]}.each do |ending, rows|
+        IndexListRules.run(IndexListRules.session(file.to_s), "SELECT id, v FROM t WHERE k IN (5, 6, 7)#{ending}")[0].should eq(rows)
+      end
+    end
+
+    it "raises when two entries of a key name the same row" do
+      file = directory / "twice.db"
+      table = SQLiteQueryOracle::Connection.new(file.to_s)
+      table.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER); INSERT INTO t VALUES (10, 5), (11, 5), (12, 5); CREATE INDEX tk ON t (k)").should be_nil
+      table.close
+      bytes = File.open(file, &.getb_to_end)
+      # An entry is a header of three bytes, the key and the rowid.
+      entry = Bytes[3, 1, 1, 5, 11]
+      place = (0..bytes.size - 5).find! { |at| bytes[at, 5] == entry }
+      bytes[place + 4] = 10
+      File.write(file, bytes)
+      ["", " ORDER BY id DESC"].each do |ending|
+        IndexListRules.run(IndexListRules.session(file.to_s), "SELECT id FROM t WHERE k IN (5, 6)#{ending}")[0]
+          .should eq("database disk image is malformed: an index entry lies before the rowid that a search asked for")
       end
     end
 

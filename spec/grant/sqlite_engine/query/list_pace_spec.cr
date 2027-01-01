@@ -314,6 +314,52 @@ describe Grant::SQLiteEngine::Query::DensityPace do
       pace.stretches(1, 33).should be_empty
     end
 
+    # 256 matches, then a stretch of 64 rows that lie on 64 rowids. So the matches
+    # lie close up to 1,024 rowids. The 32 matches behind the stretch and the
+    # distance to the first of them make 33: close up to 132 rowids.
+    it "counts each distance between two matches once, in a new pace and in one that starts again" do
+      { {1_024, 132, 128}, {1_024, 133, 64}, {1_025, 132, nil} }.each do |first_distance, second_distance, rows|
+        pace = ListPaceWalk::WalkedPace.new
+        2.times do
+          256.times { |rowid| pace.rows_for_the_scan(rowid.to_i64, true, 0).should eq(0) }
+          pace.rows_for_the_scan(first_distance.to_i64, true, 0).should eq(64)
+          last = first_distance.to_i64 + 63
+          pace.stretch_read(last, 64)
+          32.times { |index| pace.rows_for_the_scan(last + 1 + index, true, 0).should eq(0) }
+          pace.rows_for_the_scan(last + second_distance, true, 0).should eq(rows || 0)
+          pace.restart
+        end
+      end
+    end
+
+    it "keeps its length where the next match is not paid for and no match came between" do
+      pace = ListPaceWalk::WalkedPace.new
+      pace.stretches(1, 257).should eq([{257, 64}])
+      pace.rows_for_the_scan(100_000, false, 0).should eq(128)
+    end
+
+    # A row lies at each tenth rowid, then at each one. So the matches, 30 rowids
+    # apart, lie close at the look and far apart by the rows that the scan has read.
+    it "starts with the shortest stretch again where its rows show that the matches lie far apart" do
+      pace = ListPaceWalk::WalkedPace.new
+      256.times { |index| pace.rows_for_the_scan(index.to_i64 * 30, true, 0).should eq(0) }
+      pace.rows_for_the_scan(7_680, true, 0).should eq(64)
+      pace.stretch_read(7_680_i64 + 639, 64)
+      32.times { |index| pace.rows_for_the_scan(8_349_i64 + index * 30, true, 0).should eq(0) }
+      pace.rows_for_the_scan(9_309, true, 0).should eq(128)
+      pace.rowid = 9_309_i64 + 127
+      pace.stretch_read(pace.rowid, 128)
+      pace.stretches(1, 513).should eq([{513, 64}])
+    end
+
+    it "looks after 512 matches again once close matches came between far ones" do
+      pace = ListPaceWalk::WalkedPace.new
+      pace.stretches(40, 257).should eq([{257, 64}])
+      pace.stretches(1, 513).should eq([{513, 64}])
+      pace.stretches(40, 33).should eq([{33, 64}])
+      pace.stretches(40, 513).should eq([{513, 64}])
+    end
+
     context "at the boundary: one match in four rows, the longest look and stretch, the outermost rowids" do
       it "takes the matches as close" do
         ListPaceWalk::WalkedPace.new.stretches(4, 290).should eq([{257, 64}, {290, 128}])
@@ -466,6 +512,42 @@ describe Grant::SQLiteEngine::Query::ReadBalance do
         search.faults
       end > 0
     end.should eq({false, true})
+  end
+
+  # The rows before the write can be gone, so they pay for nothing later.
+  it "credits a later outer row with the rows since a write alone" do
+    balance = Grant::SQLiteEngine::Query::ReadBalance.new
+    balance.plain_reads(3_000)
+    balance.table_changed
+    balance.plain_reads(10)
+    balance.next_run
+    balance.whole_table_read
+    balance.owed.should eq(-3_020)
+  end
+
+  it "credits the rows that a search has given to a later outer row" do
+    balance = Grant::SQLiteEngine::Query::ReadBalance.new
+    balance.row_given
+    balance.next_run
+    balance.whole_table_read
+    balance.owed.should eq(-6)
+    # Once, also when the source is asked again after its last row.
+    balance.whole_table_read
+    balance.owed.should eq(-6)
+  end
+
+  it "credits nothing for a whole table of which no row is known, new, started again and after a write" do
+    balance = Grant::SQLiteEngine::Query::ReadBalance.new
+    balance.whole_table_read
+    balance.owed.should eq(0)
+    balance.plain_reads(10)
+    balance.restart
+    balance.whole_table_read
+    balance.owed.should eq(0)
+    balance.plain_reads(10)
+    balance.table_changed
+    balance.whole_table_read
+    balance.owed.should eq(-10)
   end
 
   describe "#allows_a_match?" do
