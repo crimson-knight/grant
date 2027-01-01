@@ -65,6 +65,14 @@ module ListedKeysWalk
     {Ending::Damaged, given || [] of Int32}
   end
 
+  # The keys of `IN (1, 2)` and `IN (5, 7)`, the second column descending:
+  # (1, 7), (1, 5), (2, 7), (2, 5).
+  def self.two_columns : Keys
+    binary = Core::Collation::Binary
+    lists = [[1_i64, 2_i64], [5_i64, 7_i64]].map(&.map(&.as(Value)))
+    Keys.of(lists, Query::IndexOrder.new([binary, binary], [false, true]), false)
+  end
+
   LETTERS = ["a", "B", "c"] of Value
   LISTS   = [["a"], ["B"], ["a", "B"], ["a", "c"], ["c", "B"], ["B", "a", "c", "b"]].map(&.map(&.as(Value)))
 
@@ -142,25 +150,57 @@ describe Grant::SQLiteEngine::Query::ListedKeys do
     end
 
     it "compares each column of the key, the first ones first" do
-      binary = Grant::SQLiteEngine::Collation::Binary
-      order = Grant::SQLiteEngine::Query::IndexOrder.new([binary, binary], [false, true])
-      keys = ListedKeysWalk::Keys.of([[1_i64, 2_i64] of ListedKeysWalk::Value, [5_i64, 7_i64] of ListedKeysWalk::Value], order, false)
+      keys = ListedKeysWalk.two_columns
       keys.first_key([1_i64] of ListedKeysWalk::Value).should eq([1, 7])
       keys.key_after([1_i64, 6_i64] of ListedKeysWalk::Value).should eq([1, 5])
-      keys.key_after([1_i64, 5_i64] of ListedKeysWalk::Value).should eq([1, 5])
       keys.key_after([2_i64, 9_i64] of ListedKeysWalk::Value).should eq([2, 7])
-      # The second column lies descending, so 8 comes before 7.
-      expect_raises(Grant::SQLiteEngine::CorruptDatabase, "database disk image is malformed: an index entry lies before the key that a search asked for") do
-        keys.key_after([2_i64, 8_i64] of ListedKeysWalk::Value)
+    end
+
+    context "at the boundary: an entry with the values of the last key" do
+      it "gives the same key" do
+        keys = ListedKeysWalk.two_columns
+        keys.first_key([1_i64] of ListedKeysWalk::Value).should eq([1, 7])
+        keys.key_after([1_i64, 7_i64] of ListedKeysWalk::Value).should eq([1, 7])
       end
     end
 
-    it "starts afresh with each first key, as after a write" do
-      keys = ListedKeysWalk::Keys.of([["a", "c"] of ListedKeysWalk::Value], Grant::SQLiteEngine::Query::IndexOrder.new([Grant::SQLiteEngine::Collation::Binary], [false]), false)
-      keys.first_key(["b"] of ListedKeysWalk::Value).should eq(["c"])
-      keys.first_key([] of ListedKeysWalk::Value).should eq(["a"])
-      keys.key_after(["a"] of ListedKeysWalk::Value).should eq(["a"])
-      keys.first_key(["a"] of ListedKeysWalk::Value, strict: true).should eq(["c"])
+    context "just past the boundary: an entry before the last key" do
+      it "raises, also where only the second column differs" do
+        # The second column lies descending, so 8 comes before 7.
+        { {1_i64, 8_i64}, {0_i64, 7_i64} }.each do |entry|
+          keys = ListedKeysWalk.two_columns
+          keys.first_key([1_i64] of ListedKeysWalk::Value).should eq([1, 7])
+          expect_raises(Grant::SQLiteEngine::CorruptDatabase, "database disk image is malformed: an index entry lies before the key that a search asked for") do
+            keys.key_after([entry[0], entry[1]] of ListedKeysWalk::Value)
+          end
+        end
+      end
+    end
+  end
+
+  describe "#first_key" do
+    it "starts afresh with each call, as after a write" do
+      keys = ListedKeysWalk.two_columns
+      keys.first_key([2_i64] of ListedKeysWalk::Value).should eq([2, 7])
+      keys.first_key([] of ListedKeysWalk::Value).should eq([1, 7])
+      keys.key_after([1_i64, 7_i64] of ListedKeysWalk::Value).should eq([1, 7])
+    end
+
+    context "at the boundary: the place of the last key" do
+      it "gives that key, or none when it is passed over" do
+        keys = ListedKeysWalk.two_columns
+        keys.first_key([2_i64, 5_i64] of ListedKeysWalk::Value).should eq([2, 5])
+        keys.first_key([2_i64, 5_i64] of ListedKeysWalk::Value, strict: true).should be_nil
+      end
+    end
+
+    context "just past the boundary: a place behind the last key" do
+      it "gives no key" do
+        keys = ListedKeysWalk.two_columns
+        keys.first_key([2_i64, 4_i64] of ListedKeysWalk::Value).should be_nil
+        keys.first_key([3_i64] of ListedKeysWalk::Value).should be_nil
+        keys.first_key([2_i64, 5_i64] of ListedKeysWalk::Value).should_not be_nil
+      end
     end
   end
 end

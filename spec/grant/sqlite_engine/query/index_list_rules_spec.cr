@@ -39,10 +39,10 @@ module IndexListRules
     CREATE INDEX edges_k ON edges (k);
     CREATE TABLE patches (id INTEGER PRIMARY KEY, k INTEGER);
     WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 40000)
-    INSERT INTO patches SELECT i, i <= 20000 OR i % 200 = 0 FROM c;
+    INSERT INTO patches SELECT i, i <= 16850 OR (i - 16851) % 200 = 0 FROM c;
     CREATE INDEX patches_k ON patches (k);
     CREATE TABLE halves (id INTEGER PRIMARY KEY, low INTEGER, high INTEGER);
-    INSERT INTO halves VALUES (1, 1, 20000), (2, 20001, 40000);
+    INSERT INTO halves VALUES (1, 1, 16850), (2, 16851, 40000);
     SQL
 
   # An error for each row that the plan without a search reads.
@@ -227,13 +227,26 @@ describe "the rules of a list search on Grant's SQLite engine" do
       end
     end
 
-    # The first outer row meets 20,000 matches in a row, the second one in 200.
+    # The first outer row meets 16,850 matches in a row and ends in a stretch of
+    # 16,384 rows. The second one meets one match in 200, the first of them close by.
     it "learns how close the matches lie anew for each outer row" do
       sql = "SELECT h.id, (SELECT count(*) FROM patches p WHERE p.k IN (1) AND p.id BETWEEN h.low AND h.high) FROM halves h"
       answer, read = IndexListRules.run(session, sql)
-      answer.should eq([[1, 20_000], [2, 100]])
+      answer.should eq([[1, 16_850], [2, 116]])
       _, first_read = IndexListRules.run(session, "#{sql} WHERE h.id = 1")
       (read - first_read).should be <= 300
+    end
+
+    # The first two outer rows have a range of 3,000 rows, the other ones one row
+    # each. Each search reads an entry for each of 16 values.
+    it "takes no credit for a whole table where it reads a range of rowids" do
+      list = (0..15).join(", ") { |value| "#{value}.5" }
+      sql = "SELECT count(*) FROM facts o CROSS JOIN facts f WHERE f.rare IN (#{list}) AND f.id BETWEEN o.id AND CASE WHEN o.id <= 2 THEN 3000 ELSE o.id END"
+      plain, plain_read = IndexListRules.run(session, IndexListRules.without_search(sql))
+      answer, read = IndexListRules.run(session, sql)
+      answer.should eq(plain)
+      plain_read.should be > 9_000
+      (read * 4).should be <= plain_read * 5 + 192
     end
 
     it "keeps rare matches in a joined table cheap" do
@@ -336,20 +349,23 @@ describe "the rules of a list search on Grant's SQLite engine" do
       end
     end
 
-    # The entries of one key lie by falling rowids.
+    # The entries of one key lie by falling rowids. Thirty rows are found without a
+    # stretch of the scan, so only the entry before shows it.
     it "raises when the rowids of a key are out of order" do
-      setup = <<-SQL
-        CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, z INTEGER);
-        WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 900) INSERT INTO t SELECT i, i % 3, 1000 - i FROM c;
-        CREATE INDEX tk ON t (k, z);
-        PRAGMA writable_schema = ON;
-        UPDATE sqlite_schema SET sql = 'CREATE INDEX tk ON t (k)' WHERE name = 'tk';
-        PRAGMA writable_schema = OFF;
-        SQL
-      IndexListRules.with_file(directory, "falling", setup) do |damaged|
-        ["", " ORDER BY id DESC", " AND id > 200", " AND id < 200 ORDER BY id DESC"].each do |ending|
-          IndexListRules.run(damaged, "SELECT id FROM t WHERE k IN (1, 2)#{ending}")[0]
-            .should eq("database disk image is malformed: an index entry lies before the rowid that a search asked for")
+      {30 => ["", " ORDER BY id DESC"], 900 => ["", " ORDER BY id DESC", " AND id > 200", " AND id < 200 ORDER BY id DESC"]}.each do |rows, list_of_endings|
+        setup = <<-SQL
+          CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, z INTEGER);
+          WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < #{rows}) INSERT INTO t SELECT i, i % 3, 1000 - i FROM c;
+          CREATE INDEX tk ON t (k, z);
+          PRAGMA writable_schema = ON;
+          UPDATE sqlite_schema SET sql = 'CREATE INDEX tk ON t (k)' WHERE name = 'tk';
+          PRAGMA writable_schema = OFF;
+          SQL
+        IndexListRules.with_file(directory, "falling", setup) do |damaged|
+          list_of_endings.each do |ending|
+            IndexListRules.run(damaged, "SELECT id FROM t WHERE k IN (1, 2)#{ending}")[0]
+              .should eq("database disk image is malformed: an index entry lies before the rowid that a search asked for")
+          end
         end
       end
     end

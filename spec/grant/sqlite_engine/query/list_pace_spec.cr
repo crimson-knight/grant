@@ -257,10 +257,6 @@ describe Grant::SQLiteEngine::Query::DensityPace do
   end
 
   describe "#rows_for_the_scan" do
-    it "gives each match that is paid for, up to 256" do
-      ListPaceWalk::WalkedPace.new.stretches(40, 256).should be_empty
-    end
-
     it "gives the scan the rows that pay for the search when they are more than a stretch" do
       pace = ListPaceWalk::WalkedPace.new
       pace.rows_for_the_scan(1, true, 0).should eq(0)
@@ -269,9 +265,17 @@ describe Grant::SQLiteEngine::Query::DensityPace do
       pace.rows_for_the_scan(2, false, 3).should eq(64)
     end
 
+    context "at the boundary: match 256" do
+      it "gives the match" do
+        ListPaceWalk::WalkedPace.new.stretches(40, 256).should be_empty
+      end
+    end
+
     context "just past the boundary: match 257" do
       it "looks how close the matches lie" do
-        ListPaceWalk::WalkedPace.new.stretches(40, 257).should eq([{257, 64}])
+        pace = ListPaceWalk::WalkedPace.new
+        pace.stretches(40, 257).should eq([{257, 64}])
+        pace.stretches(40, 256).should_not be_empty
       end
     end
   end
@@ -466,6 +470,12 @@ describe Grant::SQLiteEngine::Query::ReadBalance do
   end
 
   describe "#allows_a_match?" do
+    it "gives the first match of a search" do
+      {true, false}.each do |reads_the_row|
+        Grant::SQLiteEngine::Query::ReadBalance.new.allows_a_match?(reads_the_row).should be_true
+      end
+    end
+
     context "at the boundary: 189 owed, or 193 when no row is read" do
       it "gives the match" do
         {true => 189, false => 193}.each do |reads_the_row, owed|
