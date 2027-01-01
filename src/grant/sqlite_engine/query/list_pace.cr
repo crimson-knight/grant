@@ -19,12 +19,17 @@ module Grant::SQLiteEngine::Query
   # What the searches of one source have read in a statement, against the rows
   # that the plain plan reads for the same answer. A subquery or a joined table
   # is read once for each outer row, so a few reads too many would add up there.
+  # A read is one entry of an index or one row of a table.
   #
   # A read of the search costs `ROWS_FOR_A_READ`. A row that the plain plan reads
   # pays one back. So while nothing is owed, the statement reads a quarter more
-  # than the plain plan at most.
+  # than the plain plan at most, and never more than `MOST_READS_AHEAD` over that.
   class ReadBalance
     ROWS_FOR_A_READ = 4_i64
+    # The reads that no row has paid for yet, at most: 16 whole keys, each with
+    # its entry, the entry behind it and its row.
+    MOST_READS_AHEAD = 48_u32
+    MOST_OWED        = ROWS_FOR_A_READ * MOST_READS_AHEAD
 
     # What the searches have cost and no row has paid for yet; below zero: what
     # they may still cost.
@@ -54,6 +59,14 @@ module Grant::SQLiteEngine::Query
       Math.min(Math.max(@owed, 0_i64) + ROWS_FOR_A_READ * reads, UInt32::MAX.to_i64 - 1).to_u32
     end
 
+    # Whether a search in rowid order may give its match and read the entry behind
+    # it. With *reads_the_row* it reads the row too, where the plain plan has that
+    # one read alone.
+    def allows_a_match?(reads_the_row : Bool) : Bool
+      cost = reads_the_row ? 2 * ROWS_FOR_A_READ : ROWS_FOR_A_READ
+      @owed + cost - (ROWS_FOR_A_READ + 1) <= MOST_OWED
+    end
+
     # The search has read one entry or row.
     def search_reads : Nil
       @owed += ROWS_FOR_A_READ
@@ -78,6 +91,12 @@ module Grant::SQLiteEngine::Query
       @rows_of_this_run = @most_rows_of_a_run
     end
 
+    # Another statement has written. It can have deleted rows, so an earlier run no
+    # longer shows how many the plain plan reads.
+    def table_changed : Nil
+      @rows_of_this_run = @most_rows_of_a_run = 0_i64
+    end
+
     # Whether the search may read on beside the plain plan.
     def allows_a_read? : Bool
       @owed <= -ROWS_FOR_A_READ
@@ -89,73 +108,101 @@ module Grant::SQLiteEngine::Query
     end
   end
 
-  # When a search in rowid order leaves a stretch of the table to the scan. An
-  # index is quicker while most rows do not match. Where at least one row in
-  # `SPARSE_ROWS` does, reading each row costs less than finding each match.
+  # When a search in rowid order leaves a stretch of the table to the scan: once
+  # its reads are not paid for (`ReadBalance`), and now and then to see how close
+  # the matches lie. An index is quicker while most rows do not match. Where at
+  # least one row in `SPARSE_ROWS` does, reading each row costs less than finding
+  # each match, so the scan gets longer and longer stretches there. The length is
+  # a matter of time only: the balance keeps the limit on the reads.
   class DensityPace
     SPARSE_ROWS = 4_u32
-    # The matches that one measure spans.
-    MEASURED_MATCHES = 16_u32
-    # The matches before the first measure: enough to pay for it (`ReadBalance`).
-    FIRST_MEASURE = 256_u32
-    # The matches between a stretch and the next measure. The search finds each
-    # of them, at the price of many rows of a scan, so they are few.
-    AFTER_STRETCH = 32_u32
-    # The most matches between two measures.
-    LAST_MEASURE = 4_096_u32
+    # The matches before the first stretch when each one is paid for.
+    FIRST_LOOK = 256_u32
+    # The matches after a stretch where they lie close. The search finds each of
+    # them, at the price of many rows of a scan, so they are few.
+    AFTER_CLOSE_MATCHES = 32_u32
+    # The most matches between two stretches when each one is paid for.
+    LAST_LOOK = 4_096_u32
     # The rows that the scan reads at a stretch: the first and the longest.
-    FIRST_STRETCH =    256_u32
+    FIRST_STRETCH =     64_u32
     LAST_STRETCH  = 16_384_u32
 
-    # The most rows from the mark to the match that is measured, when the
-    # matches are dense.
-    DENSE_ROWS = MEASURED_MATCHES * SPARSE_ROWS
-
+    # The distances between matches since the last stretch, that from its last row
+    # to the first match among them.
+    @distances = 0_u32
+    # The rowids where the distances begin and where the next stretch starts.
+    @first = 0_i64
+    @start = 0_i64
+    # The matches that the search has given since the last stretch.
     @matches = 0_u32
-    # The place of the match at which the measure starts.
-    @mark = 0_i64
-    @measure_at = FIRST_MEASURE
-    @interval = FIRST_MEASURE
+    # The last stretch: its rows, and the rowids that they lie on. 0: none yet.
+    @rows = 0_u32
+    @rowids = 0_u128
+    @next_look = FIRST_LOOK
+    @interval = FIRST_LOOK
     @stretch = FIRST_STRETCH
 
     def restart : Nil
-      @matches = 0_u32
-      @measure_at = FIRST_MEASURE
-      @interval = FIRST_MEASURE
+      @matches = @distances = @rows = 0_u32
+      @next_look = FIRST_LOOK
+      @interval = FIRST_LOOK
       @stretch = FIRST_STRETCH
     end
 
-    # The step of the search for one match at *place*: the rows that the scan
-    # reads from there on, 0 when the search goes on. The block gives the rows
-    # from the place of an earlier match to this one; it is asked when a measure
-    # is due, and more than `DENSE_ROWS` rows need not be told apart.
-    def rows_for_the_scan(place : Int64, & : Int64 -> UInt32) : UInt32
-      @matches += 1
-      @mark = place if @matches + MEASURED_MATCHES == @measure_at
-      return 0_u32 unless @matches == @measure_at
-      (yield @mark) <= DENSE_ROWS ? dense : sparse
+    # The step of the search for its match at *rowid*: the rows that the scan reads
+    # from there on, 0 when the search gives it. *is_paid*: the search may go on;
+    # otherwise the scan reads *rows_to_pay* at least.
+    def rows_for_the_scan(rowid : Int64, is_paid : Bool, rows_to_pay : UInt32) : UInt32
+      @first = rowid if @matches == 0 && @rows == 0
+      if is_paid && @matches < @next_look
+        @matches += 1
+        @distances += 1
+        return 0_u32
+      end
+      @start = rowid
+      # A long stretch goes on only where the matches still lie close.
+      @stretch = FIRST_STRETCH if @rows > 0 && @matches > 0 && !matches_lie_close?
+      is_paid ? @stretch : Math.max(@stretch, rows_to_pay)
     end
 
-    # The matches lie far apart: the search goes on, and measures half as often.
-    # collar: none, only #rows_for_the_scan calls it; its examples in list_pace_spec.cr cover it
-    private def sparse : UInt32
+    # The scan has read a stretch of *rows* rows, the last one at *rowid*. It shows
+    # how many rows lie on a stretch of rowids, and so between two matches of the
+    # search before it, without a read.
+    def stretch_read(rowid : Int64, rows : UInt32) : Nil
+      if @matches > 0
+        @rows = rows
+        @rowids = distance(@start, rowid) + 1
+        matches_lie_close? ? after_close_matches : after_far_matches
+        # The next distance is the one from this stretch to the match behind it.
+        @distances = 1_u32
+        @first = rowid
+      end
       @matches = 0_u32
-      @interval = Math.min(@interval * 2, LAST_MEASURE)
-      @measure_at = @interval
+    end
+
+    # Whether at least one row in `SPARSE_ROWS` was a match since the last stretch.
+    # collar: none, only the two methods above ask it; "one match in four rows" and "one match in five rows" in list_pace_spec.cr cover it
+    private def matches_lie_close? : Bool
+      distance(@first, @start) * @rows <= @rowids * @distances * SPARSE_ROWS
+    end
+
+    # collar: none, only #stretch_read and its question ask it; "measures from the lowest rowid to the highest, in both directions" in list_pace_spec.cr covers it
+    private def distance(left : Int64, right : Int64) : UInt128
+      (left.to_i128 - right).abs.to_u128
+    end
+
+    # collar: none, only #stretch_read calls it; its examples in list_pace_spec.cr cover it
+    private def after_close_matches : Nil
+      @interval = FIRST_LOOK
+      @next_look = AFTER_CLOSE_MATCHES
+      @stretch = Math.min(@stretch * 2, LAST_STRETCH)
+    end
+
+    # collar: none, only #stretch_read calls it; its examples in list_pace_spec.cr cover it
+    private def after_far_matches : Nil
+      @interval = Math.min(@interval * 2, LAST_LOOK)
+      @next_look = @interval
       @stretch = FIRST_STRETCH
-      0_u32
-    end
-
-    # The matches lie close: the rows that the scan reads now, twice as many as
-    # the last time.
-    # collar: none, only #rows_for_the_scan calls it; its examples in list_pace_spec.cr cover it
-    private def dense : UInt32
-      rows = @stretch
-      @matches = 0_u32
-      @interval = FIRST_MEASURE
-      @measure_at = AFTER_STRETCH
-      @stretch = Math.min(rows * 2, LAST_STRETCH)
-      rows
     end
   end
 end

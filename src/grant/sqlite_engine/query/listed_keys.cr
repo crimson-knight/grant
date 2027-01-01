@@ -20,7 +20,8 @@ module Grant::SQLiteEngine::Query
 
     # Evaluates the values, those of a constant list once for each run. False
     # when one raises an error: the plain plan then runs alone, which raises it
-    # when it reads a row, as it does without a search.
+    # when it reads a row, as it does without a search. An interrupt ends the
+    # statement, also while a subquery in the list is read.
     # collar: none, only IndexListSource#keys? calls it; "searches for the values bound now" in index_list_spec.cr covers it
     protected def read(frame : Frame) : Bool
       again = frame.same_run?(@read_for, @read_run)
@@ -31,7 +32,8 @@ module Grant::SQLiteEngine::Query
       @read_for = frame
       @read_run = frame.run_number
       true
-    rescue SQLError
+    rescue error : SQLError
+      raise error if error.result_code == SQLError::INTERRUPT
       false
     end
 
@@ -63,12 +65,38 @@ module Grant::SQLiteEngine::Query
       @columns.product(1_u32, &.size.to_u32)
     end
 
-    # The first key at or after *entry* in the order of the scan, compared by the
-    # key's columns; *entry* may hold fewer. With *strict* a key that holds the
-    # values of *entry* is passed over too. Nil when there is none. The array is
-    # filled again by the next call.
-    # collar: none, only AlongIndexSource and GatheredListSource call it; the kinds "along" and "gathered" in index_list_spec.cr cover it
-    protected def at_or_after(entry : Array(Value), strict : Bool = false) : Array(Value)?
+    # The key that a search asks for first: at or after *place*, which may hold
+    # fewer columns, or none. With *strict* a key that holds the values of *place*
+    # is passed over too. Nil when there is none. The array is filled again by the
+    # next call.
+    def first_key(place : Array(Value), strict : Bool = false) : Array(Value)?
+      at_or_after(place, strict)
+    end
+
+    # The key to ask for once the index has shown *entry*, the one it holds or the
+    # next. Nil when there is none.
+    #
+    # A search ends because its key only ever grows: *entry* lies at or after the
+    # last key given, the new key at or after *entry*, and the cursor leaps only
+    # to a larger key, of which the list has a finite number. An index out of order
+    # can show an entry before the last key and send the search in a circle, so
+    # that raises `CorruptDatabase`.
+    def key_after(entry : Array(Value)) : Array(Value)?
+      raise CorruptDatabase.new("an index entry lies before the key that a search asked for") if before_last_key?(entry)
+      at_or_after(entry)
+    end
+
+    # collar: none, only #key_after asks it; listed_keys_spec.cr covers it there
+    private def before_last_key?(entry : Array(Value)) : Bool
+      @key.each_with_index(0_u32) do |value, column|
+        comparison = compare(entry[column]?, value, column)
+        return comparison < 0 unless comparison == 0
+      end
+      false
+    end
+
+    # collar: none, only #first_key and #key_after call it; listed_keys_spec.cr covers it there
+    private def at_or_after(entry : Array(Value), strict : Bool = false) : Array(Value)?
       return if @columns.any?(&.empty?)
       column = 0_u32
       while column < @columns.size && column < entry.size
@@ -100,7 +128,7 @@ module Grant::SQLiteEngine::Query
       @key
     end
 
-    # Yields each key in the order of the scan, in the array of `at_or_after`.
+    # Yields each key in the order of the scan, in the array of `first_key`.
     protected def each(& : Array(Value) ->) : Nil
       Indexable.each_cartesian(@columns) do |key|
         ValueBuffer.refill(@key, key)

@@ -89,6 +89,7 @@ module Grant::SQLiteEngine::Query
 
     def save_position : Nil
       @saved = true
+      @balance.table_changed
     end
 
     def forget_position : Nil
@@ -140,6 +141,13 @@ module Grant::SQLiteEngine::Query
       covers = @covers
       return covers unless covers.nil?
       @covers = entry_holds_all?(@target.table, @target.use, positions)
+    end
+
+    # Whether an entry of the index holds all that the statement reads.
+    # collar: none, only the subclasses ask it; "merged: a list whose columns the index holds" in index_list_spec.cr covers it
+    private def entry_is_enough? : Bool
+      covering = @target.covering
+      !covering.nil? && covers?(covering)
     end
 
     # Puts the row at *rowid* in its slot, from the index *entry* when that holds
@@ -218,19 +226,20 @@ module Grant::SQLiteEngine::Query
       rowid.is_a?(Int64) && put_row?(frame, rowid, @entry)
     end
 
-    # Moves to the next entry that holds a key; false when there is none.
+    # Moves to the next entry that holds a key; false when there is none. Why it
+    # ends also in a damaged index: see `ListedKeys#key_after`.
     private def move_to_key(frame : Frame, cursor : IndexCursor) : Bool
       if @started
         moved = cursor.advance
       else
         @started = true
-        first = @keys.at_or_after(@lookup.first_place, strict: @lookup.skips_first_place?)
+        first = @keys.first_key(@lookup.first_place, strict: @lookup.skips_first_place?)
         moved = first ? cursor.seek(first) : false
       end
       while moved
         frame.session.tick
         entry = cursor.record(@entry)
-        key = @keys.at_or_after(entry)
+        key = @keys.key_after(entry)
         break if key.nil? || @lookup.past_last?(key)
         return true if @target.order.compare(entry, key) == 0
         moved = cursor.seek(key)
@@ -263,7 +272,6 @@ module Grant::SQLiteEngine::Query
     @used : Run? = nil
     @bounds : {Int64, Int64} = {Int64::MIN, Int64::MAX}
     @pace = DensityPace.new
-    @measuring_cursor : TableCursor? = nil
 
     # *measured*: the plain source reads the whole table or a range of rowids, not
     # the entries of an equality.
@@ -326,6 +334,7 @@ module Grant::SQLiteEngine::Query
           last = @source.last_place.last?
           @source.forget_position
           return false unless last.is_a?(Int64)
+          @pace.stretch_read(last, @rows_to_pause)
           start_after(last)
           @plain = @placed = false
         end
@@ -334,9 +343,11 @@ module Grant::SQLiteEngine::Query
           @balance.whole_table_read if @source.reads_whole_table?
           return false
         end
-        next if @measured && left_to_scan?(frame, rowid)
+        next if @measured && left_to_scan?(rowid)
         @used = run
         @balance.row_given
+        # Beside an equality the plain plan reads an entry and the row as well.
+        @balance.search_reads if @measured && !entry_is_enough?
         return true if put_row?(frame, rowid, run.entry)
       end
     end
@@ -345,7 +356,7 @@ module Grant::SQLiteEngine::Query
     private def next_run(frame : Frame) : Run?
       if used = @used
         @used = nil
-        settle(frame, used, used.cursor.advance)
+        settle(frame, used, used.cursor.advance, previous: used.rowid)
       elsif !@placed
         @placed = true
         give_keys_to_runs if @run_count == 0
@@ -376,19 +387,41 @@ module Grant::SQLiteEngine::Query
       end
     end
 
-    private def settle(frame : Frame, run : Run, moved : Bool) : Nil
+    # Notes the rowid of the entry that *run* has moved to, if it holds the key and
+    # lies within the bounds. The entries of one key are in rowid order, so each lies
+    # after the *previous* one. That is why the search ends; an index where it does
+    # not hold raises `CorruptDatabase`.
+    # collar: none, only #next_run and #place_runs call it; "raises when the rowids of a key are out of order" in index_list_rules_spec.cr covers it
+    private def settle(frame : Frame, run : Run, moved : Bool, previous : Int64? = nil) : Nil
       run.rowid = nil
       return unless moved
       frame.session.tick
       @balance.search_reads
       entry = run.cursor.record(run.entry)
       rowid = entry.last?
-      return unless rowid.is_a?(Int64) && @bounds[0] <= rowid <= @bounds[1]
-      run.rowid = rowid if @target.order.compare(entry, run.key) == 0
+      return unless rowid.is_a?(Int64) && @target.order.compare(entry, run.key) == 0
+      if lies_before_bounds?(rowid) || (previous && !comes_after?(rowid, previous))
+        raise CorruptDatabase.new("an index entry lies before the rowid that a search asked for")
+      end
+      run.rowid = rowid if @bounds[0] <= rowid <= @bounds[1]
     end
 
-    # Narrows the bounds to the rowids after *rowid*.
+    # Whether *rowid* comes after *other* in the order of the scan.
+    # collar: none, only #settle asks it; "raises when the rowids of a key are out of order" in index_list_rules_spec.cr covers it
+    private def comes_after?(rowid : Int64, other : Int64) : Bool
+      @source.is_reverse_scan? ? rowid < other : rowid > other
+    end
+
+    # collar: none, only #settle and #start_after ask it; "raises when the rowids of a key are out of order" in index_list_rules_spec.cr covers it
+    private def lies_before_bounds?(rowid : Int64) : Bool
+      @source.is_reverse_scan? ? rowid > @bounds[1] : rowid < @bounds[0]
+    end
+
+    # Narrows the bounds to the rowids after *rowid*, where the search or the scan
+    # stands. They never widen, so the two come to an end in turns; a table whose
+    # rows are out of order raises `CorruptDatabase`.
     private def start_after(rowid : Int64) : Nil
+      raise CorruptDatabase.new("a row lies before the rowid that a scan has reached") if lies_before_bounds?(rowid)
       following = @source.rowid_beside(rowid)
       low, high = @bounds
       @bounds = if following.nil?
@@ -400,31 +433,15 @@ module Grant::SQLiteEngine::Query
 
     # Whether the scan reads the next stretch of the table, from *rowid* on.
     # collar: none, only #advance asks it; "merged: a list with most rows, counted" in index_list_spec.cr covers it
-    private def left_to_scan?(frame : Frame, rowid : Int64) : Bool
-      rows = @pace.rows_for_the_scan(rowid) { |mark| rows_between(frame, mark, rowid) }
+    private def left_to_scan?(rowid : Int64) : Bool
+      is_paid = @balance.allows_a_match?(reads_the_row: !entry_is_enough?)
+      rows = @pace.rows_for_the_scan(rowid, is_paid, @balance.rows_before(@keys.most_keys))
       return false if rows == 0
+      low, high = @bounds
+      @bounds = @source.is_reverse_scan? ? {low, rowid} : {rowid, high}
       @source.resume_at(rowid)
       pause_plain_after(rows)
       @plain = true
-    end
-
-    # The rows of the table from the one at *mark* to the one at *rowid*, in either
-    # direction; one more than `DensityPace::DENSE_ROWS` when they are more.
-    # collar: none, only #left_to_scan? asks it; "one match in four rows" in index_list_spec.cr covers its limit
-    private def rows_between(frame : Frame, mark : Int64, rowid : Int64) : UInt32
-      cursor = @measuring_cursor ||= TableCursor.new(@target.database, @target.table.root_page)
-      cursor.forget_position
-      first, last = {mark, rowid}.minmax
-      rows = 0_u32
-      moved = cursor.seek(first)
-      while moved && cursor.rowid < last
-        rows += 1
-        break if rows > DensityPace::DENSE_ROWS
-        frame.session.tick
-        @balance.search_reads
-        moved = cursor.advance
-      end
-      rows
     end
   end
 
@@ -440,6 +457,8 @@ module Grant::SQLiteEngine::Query
     # The matches after the plain source's last row, each by its place in the order.
     @list_of_places = [] of Array(Value)
     @position = 0_u32
+    # The key to leap to with the next read; nil: the next entry is read.
+    @wanted : Array(Value)? = nil
     @started = false
     @complete = false
     @rows = 0_u64
@@ -529,13 +548,12 @@ module Grant::SQLiteEngine::Query
     # Reads as many more entries as it may.
     private def gather(frame : Frame) : Nil
       cursor = @index_cursor ||= new_index_cursor
-      wanted = nil
       unless @started
         cursor.forget_position
-        wanted = @keys.at_or_after([] of Value)
+        @wanted = @keys.first_key([] of Value)
       end
       while @at_once || @balance.allows_a_read?
-        moved = if wanted
+        moved = if wanted = @wanted
                   cursor.seek(wanted)
                 else
                   @started && cursor.advance
@@ -545,10 +563,10 @@ module Grant::SQLiteEngine::Query
         frame.session.tick
         @balance.search_reads
         entry = cursor.record(@entry)
-        wanted = @keys.at_or_after(entry)
+        @wanted = wanted = @keys.key_after(entry)
         return @complete = true unless wanted
         next unless @target.order.compare(entry, wanted) == 0
-        wanted = nil
+        @wanted = nil
         rowid = entry.last?
         @list_of_rowids << rowid if rowid.is_a?(Int64)
         # The read of the row for its place, which comes when the search is complete.
