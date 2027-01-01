@@ -487,7 +487,7 @@ describe "each kind of statement with a list, on Grant's SQLite engine" do
 
   it "ends once, also when it is asked for another row" do
     list = IndexListKinds.list("none", 17)
-    # The first turn of the search comes after 72 rows: 60 to 90 are around it.
+    # The first turn of the search comes after 76 rows: 60 to 90 are around it.
     (60..90).each do |rows|
       query = session.prepare("SELECT id FROM orders WHERE id <= #{rows} AND (note, 1) IS NOT (1, 1) AND code IN (#{list}, 'c2')")
       list_of_ids = [] of Grant::SQLiteEngine::Value
@@ -495,11 +495,14 @@ describe "each kind of statement with a list, on Grant's SQLite engine" do
         list_of_ids << query.row[0]
       end
       list_of_ids.should eq([2_i64])
+      query.step.should be_false
     end
-    # A sorter asks again after the last row.
-    (60..90).each do |rows|
-      sql = "SELECT id FROM orders WHERE id <= #{rows} AND status IN (#{list}, 'open') ORDER BY note, id LIMIT 200"
-      counted.call(sql)[0].list_of_rows.should eq(counted.call(IndexListKinds.without_search(sql))[0].list_of_rows)
+    # A sorter reads to the end before it gives a row, with many matches and with one.
+    {"status IN (#{list}, 'open')", "code IN (#{list}, 'c2')"}.each do |condition|
+      (60..90).each do |rows|
+        sql = "SELECT id FROM orders WHERE id <= #{rows} AND (note, 1) IS NOT (1, 1) AND #{condition} ORDER BY note, id LIMIT 200"
+        counted.call(sql)[0].list_of_rows.should eq(counted.call(IndexListKinds.without_search(sql))[0].list_of_rows)
+      end
     end
   end
 
@@ -605,11 +608,11 @@ module IndexListAxes
     SQL
 
   # Each search with its condition for one row `r` of `ranges`. The first range
-  # of *merged* ends inside a stretch that the scan reads, the second while the
-  # search gives the rows, and the third
-  # goes from the search to the scan and back. *gathered in turns* ends its first
-  # two ranges in the search, after rows of the plain plan; *gathered at once*
-  # reads its few whole keys before the plain plan. *along* has no scan to change to.
+  # of *merged* ends inside a stretch that the scan reads where the entries are
+  # enough, the second while the search gives the rows, and the third goes from
+  # the search to the scan and back. *gathered in turns* ends its first two ranges
+  # in the search, after rows of the plain plan; *gathered at once* reads its few
+  # whole keys before the plain plan. *along* has no scan to change to.
   SEARCHES = {
     "merged"            => "o.status IN ('open', 'closed') AND o.id BETWEEN r.low AND r.high",
     "along"             => "o.shop = r.id AND o.kind IN (4, 9, 14, 17)",
@@ -618,12 +621,15 @@ module IndexListAxes
   }
 
   # Where the searched table stands. Behind a third table the read stands on one
-  # row for two steps. The subquery stops at its first row, at a later one (for
-  # *merged* inside a stretch) or finds none, and runs again for the next row.
+  # row for two steps; with entries alone the second range of *merged* starts with
+  # the search, while the scan still rests in the first one. The subquery stops at
+  # its first row, at a later one (for *merged* inside a stretch) or finds none,
+  # and runs again for the next row.
   PLACES = {
     "a single table"                            => "SELECT o.id, 3, o.name, o.code FROM items o WHERE THIRD_RANGE",
     "an inner table"                            => "SELECT o.id, r.id, o.name, o.code FROM ranges r CROSS JOIN items o WHERE CONDITION",
     "an inner table with a third one behind it" => "SELECT o.id, r.id, o.name, o.code, p.id FROM ranges r CROSS JOIN items o CROSS JOIN pair p WHERE CONDITION",
+    "an inner table read from entries alone"    => "SELECT o.id, r.id, o.status, p.id FROM ranges r CROSS JOIN items o CROSS JOIN pair p WHERE CONDITION",
     "a subquery that stops at its first row"    => "SELECT (SELECT o.id FROM items o WHERE CONDITION LIMIT 1), r.id, p.id FROM ranges r CROSS JOIN pair p",
     "a subquery that stops at a later row"      => "SELECT (SELECT o.id FROM items o WHERE CONDITION LIMIT 1 OFFSET 258), r.id, p.id FROM ranges r CROSS JOIN pair p",
     "a subquery that reads to the end"          => "SELECT (SELECT max(o.id) FROM items o WHERE CONDITION), r.id, p.id FROM ranges r CROSS JOIN pair p",

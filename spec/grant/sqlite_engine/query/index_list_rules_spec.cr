@@ -41,6 +41,9 @@ module IndexListRules
     WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 40000)
     INSERT INTO patches SELECT i, i <= 16850 OR (i - 16851) % 200 = 0 FROM c;
     CREATE INDEX patches_k ON patches (k);
+    CREATE TABLE pairs (id INTEGER PRIMARY KEY, p INTEGER, q INTEGER);
+    INSERT INTO pairs SELECT id, id % 2, id FROM facts;
+    CREATE UNIQUE INDEX pairs_pq ON pairs (p, q);
     CREATE TABLE halves (id INTEGER PRIMARY KEY, low INTEGER, high INTEGER);
     INSERT INTO halves VALUES (1, 1, 16850), (2, 16851, 40000);
     SQL
@@ -48,12 +51,13 @@ module IndexListRules
   # An error for each row that the plan without a search reads.
   OVERFLOW = "abs(-9223372036854775807 - 1)"
 
-  # Each way of a search with a list that ends with LAST.
+  # Each way of a search with a list that ends with LAST. *along* needs the plan
+  # that reads the index of both columns; no row with a = 1 has b = 2.
   WAYS = {
-    "merged"            => "rare IN (1, LAST)",
-    "along"             => "a = 1 AND b IN (1, LAST)",
-    "gathered in turns" => "rare IN (#{(1..17).join(", ")}, LAST)",
-    "gathered at once"  => "code IN ('c3', 'c4', LAST) AND a >= 0",
+    "merged"            => "facts WHERE rare IN (1, LAST)",
+    "along"             => "facts INDEXED BY facts_ab WHERE a = 1 AND b IN (2, LAST)",
+    "gathered in turns" => "facts WHERE rare IN (#{(1..17).join(", ")}, LAST)",
+    "gathered at once"  => "facts WHERE code IN ('c3', 'c4', LAST) AND a >= 0",
   }
 
   def self.session(path : String) : Query::Session
@@ -155,6 +159,42 @@ describe "the rules of a list search on Grant's SQLite engine" do
       end
     end
 
+    # Every row with `a` 1 is a match, more than the 256 before the first look.
+    it "leaves no stretch to the index of an equality, which has no start by rowid" do
+      sql = "SELECT id FROM facts WHERE a = 1 AND b IN (1, 6, 11, 16, 21, 26, 31, 36)"
+      plain, plain_read = IndexListRules.run(session, IndexListRules.without_search(sql))
+      answer, read = IndexListRules.run(session, sql)
+      answer.should eq(plain)
+      answer.size.should eq(600)
+      (read * 4).should be <= plain_read * 5 + 192
+    end
+
+    # Each value of `p` has 1,500 rows, so a statement that stops early does not
+    # wait for all of them.
+    it "takes turns with the plan where the list names a part of a unique key" do
+      sql = "SELECT id FROM pairs WHERE p IN (0) LIMIT 1"
+      plain, plain_read = IndexListRules.run(session, IndexListRules.without_search(sql))
+      answer, read = IndexListRules.run(session, sql)
+      answer.should eq(plain)
+      (read * 4).should be <= plain_read * 5 + 192
+    end
+
+    # Such a function can give another value to each row.
+    {"beside an equality"                     => "SELECT id FROM facts WHERE a = next_a() AND b IN (1, 6, 12)",
+     "in a subquery that reads the outer row" => "SELECT f.id FROM other o CROSS JOIN facts f WHERE o.id <= 2 AND f.rare IN ((SELECT o.id + next_a()), 99)",
+    }.each do |place, sql|
+      it "calls a function #{place} as often as the plan does" do
+        calls = 0
+        session.register_function("next_a", 0) { |_| ((calls += 1).to_i64 % 5).as(IndexListRules::Value) }
+        found = [IndexListRules.without_search(sql), sql].map do |statement|
+          calls = 0
+          {IndexListRules.run(session, statement), calls}
+        end
+        found[1].should eq(found[0])
+        calls.should be > 0
+      end
+    end
+
     it "calls a function of the app for each row" do
       calls = 0
       session.register_function("turn", 0) { |_| (calls += 1).to_i64 % 2 == 0 ? 1_i64.as(IndexListRules::Value) : 200_i64.as(IndexListRules::Value) }
@@ -169,7 +209,7 @@ describe "the rules of a list search on Grant's SQLite engine" do
     IndexListRules::WAYS.each do |way, condition|
       it "raises its error as the plan without a search does, #{way}" do
         ["", " ORDER BY id DESC", " AND id > 100"].each do |ending|
-          sql = "SELECT id FROM facts WHERE #{condition.sub("LAST", IndexListRules::OVERFLOW)}#{ending}"
+          sql = "SELECT id FROM #{condition.sub("LAST", IndexListRules::OVERFLOW)}#{ending}"
           IndexListRules.run(session, IndexListRules.without_search(sql))[0].should eq("integer overflow")
           IndexListRules.run(session, sql)[0].should eq("integer overflow")
         end
@@ -177,11 +217,11 @@ describe "the rules of a list search on Grant's SQLite engine" do
 
       it "raises no error when no row is read, #{way}" do
         none = condition.includes?("a ") ? condition.sub("a = 1", "a = 77").sub("a >= 0", "a >= 77") : "#{condition} AND id > 9000"
-        IndexListRules.run(session, "SELECT id FROM facts WHERE #{none.sub("LAST", IndexListRules::OVERFLOW)}").should eq({[] of Array(IndexListRules::Value), 0})
+        IndexListRules.run(session, "SELECT id FROM #{none.sub("LAST", IndexListRules::OVERFLOW)}").should eq({[] of Array(IndexListRules::Value), 0})
       end
 
       it "ends the statement when its subquery is interrupted, #{way}" do
-        sql = "SELECT id FROM facts WHERE #{condition.sub("LAST", "(SELECT max(n) FROM other)")}"
+        sql = "SELECT id FROM #{condition.sub("LAST", "(SELECT max(n) FROM other)")}"
         # One interrupt at each step until the statement ends without one.
         endings = (1..400).map do |step|
           steps = 0
@@ -235,6 +275,16 @@ describe "the rules of a list search on Grant's SQLite engine" do
       answer.should eq([[1, 16_850], [2, 116]])
       _, first_read = IndexListRules.run(session, "#{sql} WHERE h.id = 1")
       (read - first_read).should be <= 300
+    end
+
+    # 170 matches in 3,000 rows. A run that reads fewer rows than the one before is
+    # credited with the rest of the table, so the next search waits for fewer.
+    it "keeps a gathered search in a joined table cheap" do
+      sql = "SELECT count(*) FROM other o CROSS JOIN facts f WHERE f.late IN (#{(1..17).join(", ")})"
+      plain, plain_read = IndexListRules.run(session, IndexListRules.without_search(sql))
+      answer, read = IndexListRules.run(session, sql)
+      answer.should eq(plain)
+      (read * 5).should be < plain_read
     end
 
     # The first two outer rows have a range of 3,000 rows, the other ones one row
@@ -301,13 +351,12 @@ describe "the rules of a list search on Grant's SQLite engine" do
       two_rows = ->(write : String) do
         query.reset
         SQLiteQueryOracle.engine_query(session, "BEGIN").error.should be_nil
-        SQLiteQueryOracle.engine_query(session, "CREATE TABLE added (x)").error.should be_nil
         session.begin_statement_read
         session.add_open_read(query)
         begin
           2.times do
             query.step.should be_true
-            SQLiteQueryOracle.engine_query(session, write).error.should be_nil
+            write.split("; ").each { |sql| SQLiteQueryOracle.engine_query(session, sql).error.should be_nil }
           end
           nil
         rescue error : Grant::SQLiteEngine::SQLError
@@ -319,17 +368,21 @@ describe "the rules of a list search on Grant's SQLite engine" do
         end
       end
       two_rows.call("UPDATE other SET n = n WHERE id = 1").should be_nil
-      two_rows.call("ROLLBACK").should eq("abort due to ROLLBACK")
-      two_rows.call("UPDATE other SET n = n WHERE id = 1").should be_nil
+      # The second one leaves the plan as it was, so the next run uses it again.
+      ["CREATE TABLE added (x); ROLLBACK", "SAVEPOINT s; CREATE TABLE added (x); ROLLBACK TO s"].each do |rollback|
+        two_rows.call(rollback).should eq("abort due to ROLLBACK")
+        two_rows.call("UPDATE other SET n = n WHERE id = 1").should be_nil
+      end
     end
   end
 
   describe "an index that does not fit its table" do
-    # The rows 2 and 5 are taken away while the schema does not show the index.
+    # The rows 2 and 5 are taken away while the schema does not show the index. Row
+    # 3 behind the first gap matches too.
     it "passes over an entry whose row is gone" do
       setup = <<-SQL
         CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v TEXT);
-        INSERT INTO t VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'c'), (4, 1, 'd'), (5, 1, 'e');
+        INSERT INTO t VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 1, 'c'), (4, 2, 'd'), (5, 1, 'e');
         CREATE INDEX tk ON t (k);
         CREATE TABLE kept AS SELECT * FROM sqlite_schema WHERE name = 'tk';
         PRAGMA writable_schema = ON;

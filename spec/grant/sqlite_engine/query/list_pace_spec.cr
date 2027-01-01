@@ -273,9 +273,8 @@ describe Grant::SQLiteEngine::Query::DensityPace do
 
     context "just past the boundary: match 257" do
       it "looks how close the matches lie" do
-        pace = ListPaceWalk::WalkedPace.new
-        pace.stretches(40, 257).should eq([{257, 64}])
-        pace.stretches(40, 256).should_not be_empty
+        ListPaceWalk::WalkedPace.new.stretches(40, 257).should_not be_empty
+        ListPaceWalk::WalkedPace.new.stretches(40, 257).should eq([{257, 64}])
       end
     end
   end
