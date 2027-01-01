@@ -281,7 +281,7 @@ links = spec.fetch("link-checks")
   check = links["steps"].find { |s| s["run"] == "ruby scripts/check_#{name}_linkage.rb" }
   assert(check && !check["if"] && !links["if"], "always check #{name}")
 end
-%w[formatting lint windows-type-check windows-engine below-minimum sqlite-engine-spec mysql-spec psql-spec].each do |name|
+%w[formatting lint windows-type-check preview-mt-health-spec windows-engine below-minimum sqlite-engine-spec mysql-spec psql-spec].each do |name|
   assert(!spec.fetch(name).key?("if"), "always run #{name}")
 end
 %w[sqlite-engine-spec sqlite-spec mysql-spec psql-spec].each do |name|
