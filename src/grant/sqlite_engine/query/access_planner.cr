@@ -173,7 +173,9 @@ module Grant::SQLiteEngine::Query
       steps.each_with_index do |step, index|
         available << steps[index - 1].entry.slot if index > 0
         if outer && outer[index]
-          access = choose_access(step, ExpressionWalk.conjuncts(step.on), available, context).source
+          on_terms = ExpressionWalk.conjuncts(step.on)
+          choice = choose_access(step, on_terms, available, context)
+          access = with_index_list(choice, step, on_terms, available, context)
           joined = JoinSource.new(joined || SingleRowSource.new, access, step.on, true, [step.entry.slot])
           next
         end
@@ -185,17 +187,18 @@ module Grant::SQLiteEngine::Query
           # A LIMIT stops a join only through its first entry's rows.
           choice, ordered = choose_ordered_access(step, step_terms, available, context, ordering,
             steps.size == 1 ? limit_rows : nil)
-          access = choice.source
         else
-          access = choose_access(step, step_terms, available, context).source
+          choice = choose_access(step, step_terms, available, context)
         end
+        access = choice.source
         filter_terms = seeks_first(step_terms, step.entry, available, context)
         scan = access.as?(TableScanSource)
         if scan && !filter_terms.empty? && (table = step.entry.table) && !table.without_rowid?
           slot = step.entry.slot
           scan.filter_by(filter_terms.map { |term| {term, ExpressionWalk.columns_of(term, slot)} })
+          access = with_index_list(choice, step, filter_terms, available, context, ExpressionWalk.conjunction(filter_terms))
         elsif filter = ExpressionWalk.conjunction(filter_terms)
-          access = FilterSource.new(access, filter)
+          access = FilterSource.new(with_index_list(choice, step, filter_terms, available, context), filter)
         end
         joined = joined ? JoinSource.new(joined, access, nil, false, [step.entry.slot]) : access
       end

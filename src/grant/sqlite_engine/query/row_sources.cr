@@ -30,7 +30,7 @@ module Grant::SQLiteEngine::Query
     # :nodoc:
     # The planner sets the direction before the first open. Only the
     # driving cursor follows it. A lookup by exact rowid always seeks forward.
-    setter is_reverse_scan : Bool = false
+    property? is_reverse_scan : Bool = false
 
     # The cursor on the table's rows and the one on an index (or on a
     # WITHOUT ROWID table), once made.
@@ -68,6 +68,15 @@ module Grant::SQLiteEngine::Query
       frame.list_of_pending[slot] = nil
     end
 
+    # Whether an index entry with the columns at *positions* holds all of *use*.
+    # collar: none, only the subclasses call it before they read a row from an entry; index_list_spec.cr covers it there
+    protected def entry_holds_all?(table : TableInfo, use : ColumnUse, positions : Array(Int32)) : Bool
+      alias_index = table.rowid_alias
+      !use.all? && (0...table.list_of_column_names.size).all? do |column|
+        !use.includes?(column) || column == alias_index || positions.includes?(column)
+      end
+    end
+
     # `put_restored_row` for a rowid table read through *cursor*.
     # collar: none, only the subclasses' #restore_row calls it; paused_read_spec.cr covers it there
     protected def restore_table_row(frame : Frame, slot : Int32, cursor : TableCursor, table : TableInfo, use : ColumnUse,
@@ -81,8 +90,75 @@ module Grant::SQLiteEngine::Query
     end
   end
 
+  # A source that can stop between two rows and start again from a given one, so
+  # that a list search takes its place for a while (`IndexListSource`).
+  abstract class RestartableSource < TableSource
+    # The rows it still reads before it pauses; the largest number: no pause.
+    @rows_until_pause = UInt32::MAX
+    # Whether the last `advance` ended in a pause, not at the end of the rows.
+    getter? paused = false
+
+    # Reads *rows* more rows, then `advance` answers false and `paused?` is true.
+    protected def pause_after(rows : UInt32) : Nil
+      @paused = false
+      @rows_until_pause = rows
+    end
+
+    # A write can take the row that its cursor is on. The next row it reads shows
+    # its place again, so it pauses after that one at the earliest.
+    def save_position : Nil
+      super
+      @rows_until_pause = 1 if @rows_until_pause == 0
+    end
+
+    @[AlwaysInline]
+    # collar: none, only the subclasses' #advance calls it; "keeps the limit that 17 keys are gathered" in index_list_spec.cr covers it
+    protected def pause_now? : Bool
+      return false if @rows_until_pause == UInt32::MAX
+      return @paused = true if @rows_until_pause == 0
+      @rows_until_pause -= 1
+      false
+    end
+
+    # Where the row it read last lies in its order: the key columns of the index
+    # that gives the order, then the rowid.
+    abstract def last_place : Array(Value)
+
+    # The place of the row at *rowid*, for a source that gives rowid order.
+    # collar: none, only MergedListSource asks it; "a write after each of 250 rows" in index_list_spec.cr covers it
+    protected def place_of(rowid : Int64) : Array(Value)
+      [rowid] of Value
+    end
+
+    # Starts again with the first row after *place* (see `last_place`).
+    protected abstract def resume_after(place : Array(Value)) : Nil
+
+    # Starts again with the first row at or after *rowid*, in rowid order.
+    # collar: none, the sources that MergedListSource starts again replace it, so no statement comes here
+    protected def resume_at(rowid : Int64) : Nil
+      raise UnsupportedSQL.new("a start by rowid in the order of an index")
+    end
+
+    # The rowid after *rowid* in the direction of the scan; nil past the last one.
+    # collar: none, only the sources call it; "goes on after a write between two rows" in index_list_spec.cr covers it
+    protected def rowid_beside(rowid : Int64) : Int64?
+      return if rowid == (is_reverse_scan? ? Int64::MIN : Int64::MAX)
+      is_reverse_scan? ? rowid - 1 : rowid + 1
+    end
+
+    # Whether it reads the whole table each time that it is opened.
+    def reads_whole_table? : Bool
+      false
+    end
+
+    # The lowest and the highest rowid that it reads.
+    def rowid_bounds : {Int64, Int64}
+      {Int64::MIN, Int64::MAX}
+    end
+  end
+
   # Every row of a table, in rowid (or primary key) order.
-  class TableScanSource < TableSource
+  class TableScanSource < RestartableSource
     @table_cursor : TableCursor? = nil
     @key_cursor : IndexCursor? = nil
     @started = false
@@ -104,6 +180,44 @@ module Grant::SQLiteEngine::Query
         frame.add_table_source(self)
       end
       @started = false
+      @first_rowid = nil
+      @exhausted = false
+      pause_after(UInt32::MAX)
+    end
+
+    def reads_whole_table? : Bool
+      true
+    end
+
+    # The rowid to start from; nil: the first row.
+    @first_rowid : Int64? = nil
+    @exhausted = false
+
+    # collar: none, only the sources of a list ask it; "17 keys are gathered" in index_list_spec.cr covers it
+    def last_place : Array(Value)
+      cursor = @table_cursor
+      cursor ? [cursor.rowid] of Value : [] of Value
+    end
+
+    # collar: none, only GatheredListSource calls it; "goes on after a write between two rows" in index_list_spec.cr covers it
+    protected def resume_after(place : Array(Value)) : Nil
+      rowid = place.last?
+      following = rowid.is_a?(Int64) ? rowid_beside(rowid) : nil
+      return resume_at(following) if following
+      @exhausted = true
+    end
+
+    protected def resume_at(rowid : Int64) : Nil
+      @first_rowid = rowid
+      @started = false
+    end
+
+    private def move(cursor : TableCursor) : Bool
+      return false if @exhausted
+      return cursor.advance if @started
+      @started = true
+      first_rowid = @first_rowid
+      first_rowid ? cursor.seek(first_rowid) : cursor.first
     end
 
     protected def rows_cursor : TableCursor?
@@ -169,16 +283,16 @@ module Grant::SQLiteEngine::Query
     end
 
     def advance(frame : Frame) : Bool
-      frame.session.tick
       if cursor = @table_cursor
         return advance_filtered(frame, cursor) unless @list_of_terms.empty?
-        moved = @started ? cursor.advance : cursor.first
-        @started = true
-        return false unless moved
+        return false if pause_now?
+        frame.session.tick
+        return false unless move(cursor)
         frame.list_of_rowids[@slot] = cursor.row(@table, @use, @buffer)
         frame.list_of_rows[@slot] = @buffer
         return true
       end
+      frame.session.tick
       cursor = @key_cursor
       return false unless cursor
       moved = @started ? cursor.advance : cursor.first
@@ -195,9 +309,9 @@ module Grant::SQLiteEngine::Query
       undecoded = @list_of_undecoded
       frame.list_of_pending[@slot] = nil if frame.list_of_pending.unsafe_fetch(@slot)
       loop do
-        moved = @started ? cursor.advance : cursor.first
-        @started = true
-        return false unless moved
+        return false if pause_now?
+        frame.session.tick
+        return false unless move(cursor)
         rowid = cursor.header(@header)
         # Every column a term or the query reads is written before it is
         # read, so the buffer needs clearing only when its size is wrong.
@@ -216,7 +330,6 @@ module Grant::SQLiteEngine::Query
           @table.fill_columns(@header, rowid, @rest_positions, encoding, @buffer)
           return true
         end
-        frame.session.tick
       end
     end
 
@@ -334,7 +447,7 @@ module Grant::SQLiteEngine::Query
 
   # The rows of a rowid table within rowid bounds. The bounds only narrow
   # the scan; the WHERE clause is still checked on every row.
-  class RowidRangeSource < TableSource
+  class RowidRangeSource < RestartableSource
     @cursor : TableCursor? = nil
     @started = false
     @high : Int64? = nil
@@ -355,6 +468,34 @@ module Grant::SQLiteEngine::Query
       @empty = false
       set_lower_bound(frame)
       set_upper_bound(frame)
+      pause_after(UInt32::MAX)
+    end
+
+    # collar: none, only the sources of a list ask it; "ends once, also when it is asked for another row" in index_list_spec.cr covers it
+    def last_place : Array(Value)
+      cursor = @cursor
+      cursor ? [cursor.rowid] of Value : [] of Value
+    end
+
+    # collar: none, only GatheredListSource calls it; "goes on after a write between two rows" in index_list_spec.cr covers it
+    protected def resume_after(place : Array(Value)) : Nil
+      rowid = place.last?
+      following = rowid.is_a?(Int64) ? rowid_beside(rowid) : nil
+      return resume_at(following) if following
+      @empty = true
+    end
+
+    # collar: none, only MergedListSource and #resume_after call it; "merged: a batch" in index_list_spec.cr covers it
+    protected def resume_at(rowid : Int64) : Nil
+      is_reverse_scan? ? (@high = rowid) : (@start = rowid)
+      @started = false
+    end
+
+    # collar: none, only MergedListSource asks it; "merged: beside a range of ids" in index_list_spec.cr covers it
+    def rowid_bounds : {Int64, Int64}
+      # No rowid lies between these two.
+      return {Int64::MAX, Int64::MIN} if @empty
+      {@start, @high || Int64::MAX}
     end
 
     private def set_lower_bound(frame : Frame) : Nil
@@ -395,6 +536,7 @@ module Grant::SQLiteEngine::Query
     end
 
     def advance(frame : Frame) : Bool
+      return false if pause_now?
       frame.session.tick
       return false if @empty
       cursor = @cursor
@@ -419,7 +561,7 @@ module Grant::SQLiteEngine::Query
   # first key columns, optionally bounded on the next. Values are converted
   # with the comparison's affinity before the seek, as SQLite does; the
   # WHERE clause is still checked on every row.
-  class IndexLookupSource < TableSource
+  class IndexLookupSource < RestartableSource
     @index_cursor : IndexCursor? = nil
     @table_cursor : TableCursor? = nil
     @buffer = [] of Value
@@ -448,6 +590,42 @@ module Grant::SQLiteEngine::Query
       prepare_probe(frame)
       prepare_range(frame)
       open_cursors(frame)
+      pause_after(UInt32::MAX)
+    end
+
+    # collar: none, only GatheredListSource asks it; "gathered: whole keys beside an equality" in index_list_spec.cr covers it
+    def last_place : Array(Value)
+      cursor = @index_cursor
+      cursor ? cursor.record : [] of Value
+    end
+
+    # Entries with the values of the equalities lie in rowid order.
+    # collar: none, only MergedListSource asks it; "a write after each of 250 rows" in index_list_spec.cr covers it
+    protected def place_of(rowid : Int64) : Array(Value)
+      @probe + [rowid] of Value
+    end
+
+    protected def resume_after(place : Array(Value)) : Nil
+      ValueBuffer.refill(@seek_key, place)
+      @strict_low = true
+      @started = false
+      @resume = false
+    end
+
+    # The values that its first entry holds or sorts after.
+    def first_place : Array(Value)
+      @seek_key
+    end
+
+    # Whether it starts behind the entries with these values: a `>` or `<` bound.
+    # collar: none, only AlongIndexSource asks it; "goes on within a strict bound" in index_list_spec.cr covers it
+    def skips_first_place? : Bool
+      @strict_low
+    end
+
+    # Whether no entry can match: a value to compare with is NULL.
+    def matches_nothing? : Bool
+      @empty
     end
 
     private def prepare_probe(frame : Frame) : Nil
@@ -655,14 +833,11 @@ module Grant::SQLiteEngine::Query
     private def covering_holds?(positions : Array(Int32)) : Bool
       checked = @covering_checked
       return checked unless checked.nil?
-      alias_index = @table.rowid_alias
-      holds = !@use.all? && (0...@table.list_of_column_names.size).all? do |column|
-        !@use.includes?(column) || column == alias_index || positions.includes?(column)
-      end
-      @covering_checked = holds
+      @covering_checked = entry_holds_all?(@table, @use, positions)
     end
 
     def advance(frame : Frame) : Bool
+      return false if pause_now?
       frame.session.tick
       return false if @empty
       index_cursor = @index_cursor
@@ -720,14 +895,20 @@ module Grant::SQLiteEngine::Query
 
     private def in_range?(entry : Array(Value)) : Bool
       return stop_past_key unless @probe.empty? || @order.compare(entry, @probe) == 0
-      return true unless @has_high
+      return true unless past_last?(entry)
+      @empty = true
+      false
+    end
+
+    # Whether *entry*, or the first values of one, lies past the bound at which
+    # the scan ends.
+    protected def past_last?(entry : Array(Value)) : Bool
+      return false unless @has_high
       position = @probe.size
       collation = @order.collations[position]? || Collation::Binary
       beyond = ValueSemantics.compare(entry[position]?, @high, collation)
       beyond = -beyond if @is_reverse_scan
-      return true if beyond < 0 || (!@strict_high && beyond == 0)
-      @empty = true
-      false
+      beyond > 0 || (@strict_high && beyond == 0)
     end
 
     private def put_integer_row?(frame : Frame, key : Int64, rowid : Int64) : Bool
