@@ -109,10 +109,16 @@ module Grant::SQLiteEngine::Query
       @saved = false
       return unless rowid = @given_rowid
       raise SQLError.new("abort due to ROLLBACK", SQLError::ABORT, SQLError::ABORT_ROLLBACK) if @aborted
+      put_restored_row(frame, @target.slot, rowid, row_after_write(rowid))
+    end
+
+    # The row at *rowid* as it stands in the table now; nil when it is gone.
+    # collar: none, only #restore_row calls it; "after a write on the row that a read stands on" in index_list_rules_spec.cr covers it
+    private def row_after_write(rowid : Int64) : Array(Value)?
       cursor = table_cursor
-      found = cursor.seek(rowid) && cursor.rowid == rowid
-      cursor.row(@target.table, @target.use, @buffer) if found
-      put_restored_row(frame, @target.slot, rowid, found ? @buffer : nil)
+      return unless cursor.seek(rowid) && cursor.rowid == rowid
+      cursor.row(@target.table, @target.use, @buffer)
+      @buffer
     end
 
     private def table_cursor : TableCursor
@@ -219,6 +225,17 @@ module Grant::SQLiteEngine::Query
         return true if move_to_key(frame, cursor) && put_entry?(frame)
       end
       false
+    end
+
+    # A row that its entry gave comes from the entry again, as in the plain source:
+    # nil when a write took the entry away, also if the table still has the row.
+    # collar: none, only #restore_row calls it; "after a write on the row that a read stands on" in index_list_rules_spec.cr covers it
+    private def row_after_write(rowid : Int64) : Array(Value)?
+      cursor = @index_cursor
+      covering = @target.covering
+      return super unless cursor && covering && covers?(covering)
+      return unless cursor.restore_position
+      @target.table.row_from_index(rowid, cursor.record(@entry), covering, @buffer)
     end
 
     private def put_entry?(frame : Frame) : Bool

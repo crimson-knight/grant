@@ -107,6 +107,26 @@ module IndexListRules
     end
   end
 
+  # The rows of *sql* when *write* comes after the first one. The write is undone.
+  def self.rows_around_write(session : Query::Session, sql : String, write : String) : Array(Array(Value))
+    SQLiteQueryOracle.engine_query(session, "BEGIN").error.should be_nil
+    query = session.prepare(sql)
+    session.begin_statement_read
+    session.add_open_read(query)
+    rows = [] of Array(Value)
+    while query.step
+      rows << query.row.dup
+      SQLiteQueryOracle.engine_query(session, write).error.should be_nil if rows.size == 1
+    end
+    rows
+  ensure
+    if query
+      session.forget_open_read(query)
+      session.end_statement_read
+    end
+    SQLiteQueryOracle.engine_query(session, "ROLLBACK").error.should be_nil
+  end
+
   # *sql* with `OR 0` after its lists, which no search takes.
   def self.without_search(sql : String) : String
     String.build do |text|
@@ -727,6 +747,71 @@ describe "the rules of a list search on Grant's SQLite engine" do
               {again == fresh, read}.should eq({true, reads})
             end
           end
+        end
+      end
+    end
+  end
+
+  # The inner table gives a second row beside the one that the write changes.
+  describe "after a write on the row that a read stands on" do
+    setup = <<-SQL
+      CREATE TABLE orders (id INTEGER PRIMARY KEY, shop INTEGER, name TEXT, note TEXT, owner TEXT, part INTEGER);
+      CREATE INDEX orders_shop ON orders (shop, name);
+      CREATE INDEX orders_owner ON orders (owner, part);
+      CREATE UNIQUE INDEX orders_name ON orders (name);
+      CREATE INDEX orders_note ON orders (note);
+      INSERT INTO orders VALUES (2, 1, 'a', 'n2', 'x', 1), (4, 2, 'b', 'n4', 'y', 1), (6, 1, 'c', 'n6', 'x', 1), (8, 3, 'd', 'n8', 'z', 1);
+      CREATE TABLE w (n INTEGER PRIMARY KEY);
+      INSERT INTO w VALUES (1), (2);
+      SQL
+    name_changed = "UPDATE orders SET name = 'zz' WHERE id = 2"
+    shop_changed = "UPDATE orders SET shop = 9 WHERE id = 2"
+    note_changed = "UPDATE orders SET note = 'new' WHERE id = 2"
+    deleted = "DELETE FROM orders WHERE id = 2"
+
+    # The entry (1, 'a', 2) is gone from the index after each write but that of `note`.
+    # The entry (1, 'zz', 2) lies behind the one of row 6.
+    {"in a range"           => "SELECT o.id, o.name, w.n FROM orders o CROSS JOIN w WHERE o.shop IN (1, 2) AND o.shop < 3",
+     "in the order of both" => "SELECT o.id, o.name, w.n FROM orders o CROSS JOIN w WHERE o.shop IN (1, 2) ORDER BY o.shop, o.name",
+    }.each do |place, sql|
+      it "gives NULL where the index that holds every column has lost the entry, #{place}" do
+        IndexListRules.with_file(directory, "entry_lost", setup) do |orders|
+          others = [[6, "c", 1], [6, "c", 2], [4, "b", 1], [4, "b", 2]]
+          {
+            name_changed => [[2, "a", 1], [nil, nil, 2], [6, "c", 1], [6, "c", 2], [2, "zz", 1], [2, "zz", 2], [4, "b", 1], [4, "b", 2]],
+            shop_changed => [[2, "a", 1], [nil, nil, 2]] + others,
+            deleted      => [[2, "a", 1], [nil, nil, 2]] + others,
+            note_changed => [[2, "a", 1], [2, "a", 2]] + others,
+          }.each do |write, rows|
+            IndexListRules.rows_around_write(orders, sql, write).should eq(rows)
+            IndexListRules.rows_around_write(orders, IndexListRules.without_search(sql), write).should eq(rows)
+          end
+        end
+      end
+    end
+
+    it "gives the row as the table has it where the index lacks a column" do
+      IndexListRules.with_file(directory, "row_kept", setup) do |orders|
+        sql = "SELECT o.id, o.name, o.note, w.n FROM orders o CROSS JOIN w WHERE o.shop IN (1, 2) AND o.shop < 3"
+        {name_changed => [2, "zz", "n2", 2], shop_changed => [2, "a", "n2", 2], note_changed => [2, "a", "new", 2], deleted => [nil, nil, nil, 2]}.each do |write, row|
+          rows = IndexListRules.rows_around_write(orders, sql, write)
+          rows.first(3).should eq([[2, "a", "n2", 1], row, [6, "c", "n6", 1]])
+          IndexListRules.rows_around_write(orders, IndexListRules.without_search(sql), write).should eq(rows)
+        end
+      end
+    end
+
+    # The plan without a search reads the table here, so the entry has no say.
+    it "gives the row as the table has it where the scan reads the table" do
+      IndexListRules.with_file(directory, "table_read", setup) do |orders|
+        {
+          "SELECT o.id, o.owner, o.part, w.n FROM orders o CROSS JOIN w WHERE o.owner IN ('x', 'y') AND o.part IN (1, 3)" => {"UPDATE orders SET part = 7 WHERE id = 2", [2, "x", 7, 2]},
+          "SELECT o.id, o.name, w.n FROM orders o CROSS JOIN w WHERE o.name IN ('a', 'c') ORDER BY o.note"                => {name_changed, [2, "zz", 2]},
+        }.each do |sql, (write, row)|
+          rows = IndexListRules.rows_around_write(orders, sql, write)
+          rows[1].should eq(row)
+          IndexListRules.rows_around_write(orders, IndexListRules.without_search(sql), write).should eq(rows)
+          IndexListRules.rows_around_write(orders, sql, deleted)[1].should eq(Array(IndexListRules::Value).new(row.size - 1, nil) << 2_i64)
         end
       end
     end
