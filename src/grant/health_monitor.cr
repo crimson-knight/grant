@@ -27,11 +27,15 @@ module Grant
     # enabled, `Grant.settings.health_checks_enabled?` is `false`, the
     # connection's `health_check?` option is `false`, or monitoring is already
     # running.
+    #
+    # Under `-Dpreview_mt`, background placement needs `CRYSTAL_WORKERS` of 2
+    # or more; with 1 the timer runs on the main thread, so a GUI app should
+    # use at least 2 workers or Crystal's default execution contexts.
     def start : Nil
       return if @@test_mode || !Grant.settings.health_checks_enabled? || !@config.health_check?
       return if @running.swap(true)
 
-      @check_fiber = spawn do
+      @check_fiber = spawn_timer do
         loop do
           select
           when @stop_signal.receive
@@ -121,20 +125,81 @@ module Grant
       end
     end
 
-    # Runs the probe fiber on the caller's thread under `-Dpreview_mt` so
-    # round-robin scheduling cannot strand probes on worker 0 (for example,
-    # a GUI app's main thread parked in its event loop). Under Crystal's
-    # default execution contexts, `spawn(same_thread: true)` is unsupported by
-    # `Parallel::Scheduler`, so normal `spawn` runs inside the active context.
     {% if flag?(:preview_mt) && !flag?(:execution_context) %}
+      @@next_worker_slot = Atomic(UInt16).new(0_u16)
+
+      # Computes the background worker slot to select and the next cursor value
+      # within `0...count` so rollover at `count - 1` advances cleanly to `0`
+      # without repeating slot `0`.
+      private def advance_worker_slot(current : UInt16, count : UInt16) : {UInt16, UInt16}
+        raise ArgumentError.new("worker count must be at least 1") if count == 0_u16
+
+        slot = current < count ? current : (current % count)
+        next_slot = slot + 1_u16 == count ? 0_u16 : slot + 1_u16
+        {slot, next_slot}
+      end
+
+      # Atomically claims the next round-robin slot in `0...count` via
+      # compare-and-set so the cursor stays bounded and never wraps across an
+      # integer width boundary.
+      private def claim_background_worker_slot(count : UInt16) : UInt16
+        loop do
+          current = @@next_worker_slot.get
+          slot, next_slot = advance_worker_slot(current, count)
+          _, swapped = @@next_worker_slot.compare_and_set(current, next_slot)
+          return slot if swapped
+        end
+      end
+
+      # Picks a non-main `-Dpreview_mt` scheduler worker (`CRYSTAL-MT-*`) in
+      # round-robin order so timer fibers avoid worker 0 (the main thread).
+      # Returns `nil` when `CRYSTAL_WORKERS=1` leaves only the main thread.
+      private def pick_background_worker_thread : Thread?
+        workers = [] of Thread
+        Thread.each do |thread|
+          if thread.name.try(&.starts_with?("CRYSTAL-MT-")) && thread.scheduler?
+            workers << thread
+          end
+        end
+        return nil if workers.empty?
+
+        count = workers.size.clamp(1, UInt16::MAX.to_i).to_u16
+        slot = claim_background_worker_slot(count)
+        workers[slot.to_i]
+      end
+
+      # Starts the background timer fiber on a worker thread rather than
+      # worker 0 (the main thread) under `-Dpreview_mt`, falling back to
+      # `spawn` when `CRYSTAL_WORKERS=1` leaves only the main thread.
+      private def spawn_timer(&block : ->) : Fiber
+        if target = pick_background_worker_thread
+          fiber = Fiber.new(&block)
+          fiber.set_current_thread(target)
+          fiber.enqueue
+          fiber
+        else
+          spawn(&block)
+        end
+      end
+
+      # Runs the probe fiber on the caller's thread under `-Dpreview_mt` so
+      # round-robin scheduling cannot strand probes on worker 0 (for example,
+      # a GUI app's main thread parked in its event loop). Under Crystal's
+      # default execution contexts, `spawn(same_thread: true)` is unsupported
+      # by `Parallel::Scheduler`, so normal `spawn` runs inside the active
+      # context.
       private def spawn_probe(&block : ->) : Nil
-        fiber = Fiber.new { block.call }
+        fiber = Fiber.new(&block)
         fiber.set_current_thread
         fiber.enqueue
       end
     {% else %}
+      private def spawn_timer(&block : ->) : Fiber
+        spawn(&block)
+      end
+
       private def spawn_probe(&block : ->) : Nil
-        spawn { block.call }
+        spawn(&block)
       end
     {% end %}
 
